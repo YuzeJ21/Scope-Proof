@@ -60,9 +60,6 @@ def _render_snapshot_download(
     prepare_download: Callable[[ExportRenderer], Callable[[], str]],
 ) -> None:
     review = bundle.review
-    if not any(run.head_sha == review.head_sha for run in manifest.runs):
-        st.caption("Download requires a CI manifest with at least one run for the reviewed commit.")
-        return
     snapshot = build_ci_status_snapshot(
         bundle, manifest, manifest_sha256=manifest_sha256,
         source="manual-upload" if handoff_directory is None else "configured-local",
@@ -224,20 +221,25 @@ def render_criterion_ci_status(
             return
         follow_up = summarize_ci_follow_up(statuses)
         _render_ci_follow_up(follow_up)
-        if prepare_download is not None:
-            assert manifest_sha256 is not None
-            _render_snapshot_download(
-                bundle, manifest, manifest_sha256=manifest_sha256,
+        if any(run.head_sha == review.head_sha for run in manifest.runs):
+            if prepare_download is not None:
+                assert manifest_sha256 is not None
+                _render_snapshot_download(
+                    bundle, manifest, manifest_sha256=manifest_sha256,
+                    handoff_directory=handoff_directory if uploaded is None else None,
+                    prepare_download=prepare_download,
+                )
+            assert manifest_payload is not None
+            render_ci_comparison(
+                bundle, current_payload=manifest_payload, current_upload=uploaded,
                 handoff_directory=handoff_directory if uploaded is None else None,
-                prepare_download=prepare_download,
+                widget_suffix=widget_suffix, prepare_download=prepare_download,
             )
-
-        assert manifest_payload is not None
-        render_ci_comparison(
-            bundle, current_payload=manifest_payload, current_upload=uploaded,
-            handoff_directory=handoff_directory if uploaded is None else None,
-            widget_suffix=widget_suffix, prepare_download=prepare_download,
-        )
+        else:
+            st.caption(
+                "The current manifest has no run for the exact reviewed commit. "
+                "Upload a manifest for the commit shown above to compare or download a CI snapshot."
+            )
 
         by_criterion = {item.criterion_id: item for item in statuses}
         criterion_id = st.selectbox(

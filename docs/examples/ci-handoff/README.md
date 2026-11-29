@@ -5,6 +5,9 @@ extract it to one directory, and open `index.html`. The HTML pages and local JSO
 work offline. Following an illustrative external run link requires a connection and
 does not reach a genuine CI run.
 
+After reading the example, [continue with the installed v0.2.9 release](../../evaluation-guide.md#continue-the-walkthrough-with-v029).
+Import the saved Build B review and compare the supplied manifests using the files in this ZIP.
+
 The walkthrough shows three moments at two exact constructed commits:
 
 | Moment | Category filter / AC-01 | Row access / AC-02 | CSV header / AC-03 |

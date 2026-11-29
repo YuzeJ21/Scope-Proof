@@ -17,6 +17,30 @@ The owner is not pursuing personal testing or qualifying participant reviews.
 
 ## Current priorities — 2026-11-27
 
+### Next implementation stages — 2026-11-29
+
+The public v0.2.9 release and its signed-out evaluation walkthrough are complete.
+The next Stage 2 priorities address confirmed handoff and onboarding friction.
+
+| Priority | Deliverable | Acceptance criteria |
+| --- | --- | --- |
+| P0 · Implemented in development | Publish CLI re-review comparison files atomically. | `scopeproof compare --output` uses the existing atomic writer for JSON and Markdown. A write failure leaves no partial report, and retry at the same path produces the complete report. Existing destinations and both saved reviews are preserved. The stdout command still produces the same report. |
+| P1 · Implemented in development | Guide reviewers out of a CI comparison that cannot run. | A current manifest with only older heads still shows its Stale statuses and cited runs. The workbench explains that reports require a run for the exact reviewed commit and withholds the comparison controls. Selecting a matching current manifest restores the comparison path and previously invalidated downloads stay expired. |
+| P2 · Verified locally | Give public evaluators one current onboarding route. | The README leads with v0.2.9 and distinguishes the historical artifacts. Starting from the existing ZIP, an evaluator can verify the release, import the saved B review, and reproduce the comparison with the released wheel and supplied manifests. Keep dated evidence and fixture bytes intact. |
+
+The P2 command replay used the checksum-matched v0.2.9 wheel in an isolated
+environment with existing local dependencies. It imported the original B record
+and executed the guide's comparison command from the extracted ZIP directory.
+Both input digests appeared in the output, all 14 archived files retained their
+bytes, and existing review/report destinations were refused on repeat.
+
+Independent usefulness and repeat use remain unmeasured. Evaluate Stage 3 only
+under a separately authorized plan for a source-authorized public PR and
+subsequent use. Scope broader access or integrations when that work identifies
+a recurring constraint.
+
+### Shipped and verified through v0.2.9
+
 Stage 2's CI handoff source is integrated through #308. Its main CI passed and retained the
 consolidated `0.2.9.dev0` candidate. PR #309 prepared the final-version source.
 [Published v0.2.9](https://github.com/YuzeJ21/Scope-Proof/releases/tag/v0.2.9) now has verified anonymous downloads

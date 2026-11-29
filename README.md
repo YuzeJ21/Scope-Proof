@@ -2,20 +2,24 @@
 
 **See which acceptance criteria have credible PR evidence—and which still need review.**
 
-**Start here:** [Choose a version and follow one short evaluation workflow](docs/evaluation-guide.md).
-**Follow a CI handoff without installing:** [Open the two-build walkthrough](docs/examples/ci-handoff/README.md).
-It reuses the existing `0.2.9.dev0` candidate reports, shows the next reviewer action at each
-moment, and keeps passing CI separate from acceptance. This example does not publish a package.
-Current development source can also [compare two supplied CI contexts](docs/evaluation-guide.md#compare-two-ci-contexts-for-the-same-reviewed-commit)
-in one offline report, including retained results and changed run records. The saved review and
-its acceptance gate remain unchanged.
-**Inspect the output first:** [Download the constructed report ZIP](https://github.com/YuzeJ21/Scope-Proof/raw/refs/heads/main/docs/examples/offline-handoff/constructed-v026-review.zip),
+**Start with published v0.2.9.** Download and verify the release using the
+[Quickstart](#published-v029), or begin with the
+[two-build walkthrough](docs/evaluation-guide.md#follow-the-constructed-two-build-handoff-before-installing)
+in your browser. The walkthrough shows the targeted rerun, cited results and next reviewer action.
+All three moments show **Action required** and recorded final acceptance **No**.
+
+**Continue with the installed release.** [Import the walkthrough's saved Build B review and compare its two CI manifests](docs/evaluation-guide.md#continue-the-walkthrough-with-v029)
+in one offline HTML report. The commands use the released wheel and the ZIP's existing inputs.
+The walkthrough snapshots retain their original `0.2.9.dev0` producer.
+Development source is **0.2.10.dev0**, unpublished.
+
+**Earlier v0.2.6 report example:** [Download the constructed report ZIP](https://github.com/YuzeJ21/Scope-Proof/raw/refs/heads/main/docs/examples/offline-handoff/constructed-v026-review.zip),
 extract it and open the HTML file in a browser; no ScopeProof installation is needed. It stays **Action required**.
 All actors, decisions, CI/runtime statements and source links are simulated. See the
 [sample provenance and limits](docs/examples/offline-handoff/README.md).
 It separates verified downloads from current source and the older private candidates,
 then shows how to inspect, save and hand off a constructed review.
-The published `0.2.8` evaluation release adds a criterion-level view of external CI results for
+The earlier published `0.2.8` evaluation release added a criterion-level view of external CI results for
 the reviewed commit and an offline CI snapshot. See [v0.2.8 changes](CHANGELOG.md#028--evaluation-release-build)
 and the [current roadmap](ROADMAP.md#current-priorities--2026-11-07).
 
@@ -45,7 +49,7 @@ fields remain visible with extra fields explicitly marked as not applied to that
 recorded offsets or missing timezones remain explicit. See the
 [workbench consistency assessment](docs/audits/2026-11-01-workbench-resolution-audit.md).
 
-**v0.2.8 is published and publicly verified**, built from
+**Earlier verified release v0.2.8** was built from
 `7c5603fc59b1e33b199a4f9b3219f11b47eeec7d` after PR #302. The
 [v0.2.8 Release entry](https://github.com/YuzeJ21/Scope-Proof/releases/tag/v0.2.8) records the final
 source, wheel, source archive, checksum manifest and the completed anonymous-download and
@@ -488,6 +492,10 @@ scopeproof compare PREVIOUS_REVIEW_ID CURRENT_REVIEW_ID \
   --output comparison.md \
   --storage-dir .scopeproof/reviews
 ```
+
+On development source, `compare --output` writes the report atomically. Use a new path
+in an existing local directory that supports hard links and has no symlink components.
+If writing the report fails, retry at the same path after resolving the write error.
 
 Each inspectable changed file is bound to the reviewed head. An uncited file prevents Ready until
 it has an explicit, explained reviewer decision that it falls outside the confirmed criteria.
