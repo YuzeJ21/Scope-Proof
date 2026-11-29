@@ -27,12 +27,23 @@ The next Stage 2 priorities address confirmed handoff and onboarding friction.
 | P0 · Implemented in development | Publish CLI re-review comparison files atomically. | `scopeproof compare --output` uses the existing atomic writer for JSON and Markdown. A write failure leaves no partial report, and retry at the same path produces the complete report. Existing destinations and both saved reviews are preserved. The stdout command still produces the same report. |
 | P1 · Implemented in development | Guide reviewers out of a CI comparison that cannot run. | A current manifest with only older heads still shows its Stale statuses and cited runs. The workbench explains that reports require a run for the exact reviewed commit and withholds the comparison controls. Selecting a matching current manifest restores the comparison path and previously invalidated downloads stay expired. |
 | P2 · Verified locally | Give public evaluators one current onboarding route. | The README leads with v0.2.9 and distinguishes the historical artifacts. Starting from the existing ZIP, an evaluator can verify the release, import the saved B review, and reproduce the comparison with the released wheel and supplied manifests. Keep dated evidence and fixture bytes intact. |
+| P3 · Installed browser verification | Close the Build B browser transport gap in existing CI. | Import the unchanged packet with the installed CLI. Use real browser uploads to retain stale results and citations, hide unavailable controls, restore exact-commit comparison explicitly and download its HTML. Read that report offline, verify its three effective results and saved acceptance, and preserve the saved review and all packet files. Keep expired-callback coverage in the existing AppTest regression. Record the exact CI outcome with the integration PR, then pause feature work. |
 
 The P2 command replay used the checksum-matched v0.2.9 wheel in an isolated
 environment with existing local dependencies. It imported the original B record
 and executed the guide's comparison command from the extracted ZIP directory.
 Both input digests appeared in the output, all 14 archived files retained their
 bytes, and existing review/report destinations were refused on repeat.
+
+The merged P0–P2 source in #313 also passed an
+[installed development Build B rehearsal](docs/audits/2026-11-29-installed-build-b-rehearsal.md).
+Stale results and citations remained visible, unavailable controls were hidden,
+exact-commit recovery restored comparison, and expired callbacks stayed expired.
+The comparison preserved saved acceptance and review bytes. The focused 35-test
+suite passed against source and again against the installed wheel. Local browser
+transport was blocked by the sandbox; CLI, installed AppTest and reading the
+exported HTML were verified. No product blocker was reproduced. Pause feature
+work and reopen maintenance for a specific reported blocker.
 
 Independent usefulness and repeat use remain unmeasured. Evaluate Stage 3 only
 under a separately authorized plan for a source-authorized public PR and

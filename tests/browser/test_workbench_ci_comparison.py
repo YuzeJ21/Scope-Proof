@@ -2,20 +2,25 @@
 
 import json
 import os
+import re
 from hashlib import sha256
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 from playwright.sync_api import expect, sync_playwright
 
-from tests.browser.test_ci_status import _open_ci_panel
+from tests.browser.test_ci_status import _criterion_status_table, _open_build, _open_ci_panel
 from tests.browser.test_junit_withdrawal import _reopen, _seed_installed_review
 from tests.browser.test_packaged_workbench import (
+    REPOSITORY_ROOT,
     _capture_browser_failure,
+    _choose_combobox_option,
     _download_review_state,
     _download_with_retry,
     _installed_workbench_server,
     _route_loopback_only,
+    _run,
     _run_and_wait_for_streamlit_rerun,
 )
 from tests.browser.test_packaged_workbench import installed_wheel as installed_wheel
@@ -152,4 +157,173 @@ def test_installed_workbench_exports_explicit_ci_comparison_without_saving_revie
     assert record.read_bytes() == saved_bytes
     assert prior.read_text() == json.dumps(previous)
     assert latest.read_text() == json.dumps(current)
+    assert external_requests == report_requests == []
+
+
+def test_installed_build_b_comparison_recovers_from_stale_current_upload(
+    tmp_path: Path, installed_wheel: Path,
+) -> None:
+    runtime = tmp_path / "build-b-runtime"
+    home = runtime / "home"
+    home.mkdir(parents=True)
+    packet = runtime / "walkthrough"
+    with ZipFile(REPOSITORY_ROOT / (
+        "docs/examples/ci-handoff/reader/constructed-ci-walkthrough.zip"
+    )) as archive:
+        originals = {name: archive.read(name) for name in archive.namelist()}
+        assert len(originals) == 14
+        archive.extractall(packet)
+    inputs = packet / "inputs"
+    storage = runtime / "reviews"
+    _run(
+        str(installed_wheel / "bin" / "scopeproof"), "import-review",
+        "--input", str(inputs / "B-review.json"), "--storage-dir", str(storage), cwd=packet,
+    )
+    original = json.loads(originals["inputs/B-review.json"])["state"]
+    review = original["review"]
+    record = storage / f'{review["review_id"]}.json'
+    assert record.read_bytes() == originals["inputs/B-review.json"]
+    previous = inputs / "B-scopeproof-manifest.json"
+    current = inputs / "B-targeted-scopeproof-manifest.json"
+    stale = json.loads(current.read_bytes())
+    stale["runs"] = [run for run in stale["runs"] if run["head_sha"] != review["head_sha"]]
+    older_run, = stale["runs"]
+    stale_path = runtime / "stale-only.json"
+    stale_path.write_text(json.dumps(stale), encoding="utf-8")
+    diagnostics = Path(os.environ.get(
+        "SCOPEPROOF_BROWSER_DIAGNOSTIC_DIR", str(tmp_path / "diagnostics"),
+    )) / "build-b-comparison-recovery"
+    external_requests = []
+    report_requests = []
+    mode_label = "Compare with a previous CI manifest"
+
+    with _installed_workbench_server(
+        installed_wheel, runtime, home, log_name="build-b-comparison.log",
+        storage_directory=storage,
+    ) as (url, log_path), sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(viewport={"width": 1280, "height": 900})
+            context.route("**/*", lambda route: _route_loopback_only(route, external_requests))
+            page = context.new_page()
+            with _capture_browser_failure(page, diagnostics, log_path):
+                page.goto(url, wait_until="domcontentloaded")
+                panel = _open_build(page, record, review["head_sha"])
+                current_upload = panel.get_by_test_id("stFileUploader").filter(
+                    has=page.get_by_text("CI status manifest", exact=True),
+                ).locator("input[type=file]")
+                previous_upload = panel.get_by_test_id("stFileUploader").filter(
+                    has=page.get_by_text("Previous CI status manifest", exact=True),
+                ).locator("input[type=file]")
+                _run_and_wait_for_streamlit_rerun(
+                    page, lambda: current_upload.set_input_files(current),
+                )
+                _run_and_wait_for_streamlit_rerun(
+                    page, lambda: panel.get_by_text(mode_label, exact=True).click(),
+                )
+                _run_and_wait_for_streamlit_rerun(
+                    page, lambda: previous_upload.set_input_files(previous),
+                )
+                first = _download_with_retry(page, button_name="Download CI comparison")
+                before = first.path().read_bytes()
+                _run_and_wait_for_streamlit_rerun(
+                    page, lambda: current_upload.set_input_files(stale_path),
+                )
+                summary = _criterion_status_table(page, panel)
+                expect(summary.get_by_role("cell", name="Stale", exact=True)).to_have_count(3)
+                expect(panel.get_by_role("checkbox", name=mode_label, exact=True)).to_have_count(0)
+                expect(previous_upload).to_have_count(0)
+                for name in ("Download CI snapshot", "Download CI comparison"):
+                    expect(panel.get_by_role("button", name=name, exact=True)).to_have_count(0)
+                expect(panel.get_by_text(
+                    "The current manifest has no run for the exact reviewed commit. "
+                    "Upload a manifest for the commit shown above to compare or download "
+                    "a CI snapshot.",
+                    exact=True,
+                )).to_be_visible()
+                for criterion in ("AC-01", "AC-02", "AC-03"):
+                    _choose_combobox_option(
+                        page, panel.get_by_role(
+                            "combobox", name="Inspect CI criterion", exact=True,
+                        ),
+                        option_name=criterion,
+                    )
+                    expect(panel.get_by_text(
+                        f'CI run A · {older_run["head_sha"]}', exact=True,
+                    )).to_be_visible()
+                    expect(panel.get_by_role("link", name=older_run["source_url"], exact=True))\
+                        .to_have_attribute("href", older_run["source_url"])
+
+                _run_and_wait_for_streamlit_rerun(
+                    page, lambda: current_upload.set_input_files(current),
+                )
+                mode = panel.get_by_role("checkbox", name=mode_label, exact=True)
+                expect(mode).not_to_be_checked()
+                expect(previous_upload).to_have_count(0)
+                expect(panel.get_by_role("button", name="Download CI comparison", exact=True))\
+                    .to_have_count(0)
+                _run_and_wait_for_streamlit_rerun(
+                    page, lambda: panel.get_by_text(mode_label, exact=True).click(),
+                )
+                _run_and_wait_for_streamlit_rerun(
+                    page, lambda: previous_upload.set_input_files(previous),
+                )
+                result = _download_with_retry(page, button_name="Download CI comparison")
+                destination = runtime / "restored-comparison.html"
+                result.save_as(destination)
+                assert destination.read_bytes() == before
+                digests = [sha256(path.read_bytes()).hexdigest() for path in (previous, current)]
+                assert result.suggested_filename == (
+                    f'scopeproof-ci-comparison-pr-{review["pr_number"]}-'
+                    f'{review["head_sha"][:12]}-{digests[0][:12]}-{digests[1][:12]}.html'
+                )
+                recipient = browser.new_context(offline=True)
+                report = recipient.new_page()
+                report.on("request", lambda request: report_requests.append(request.url)
+                          if request.url.startswith(("http:", "https:")) else None)
+                report.goto(destination.as_uri(), wait_until="load")
+                for value in (review["head_sha"], *digests):
+                    expect(report.get_by_text(value, exact=True).first).to_be_visible()
+                expect(report.get_by_text(
+                    "Test rows with changed status, mapping or cited context: 1.", exact=True,
+                )).to_be_visible()
+                for test_id, prior_status, status, run in (
+                    ("category_filter", "Failed", "Failed", "B"),
+                    ("csv_header", "Passed", "Passed", "B"),
+                    ("row_entitlement", "Explicitly skipped", "Failed", "B-targeted"),
+                ):
+                    row = report.locator(f'tr[data-test-id="{test_id}"]')
+                    cells = row.get_by_role("cell")
+                    expect(cells.nth(1)).to_have_text(
+                        re.compile(f"^{prior_status}\\b"), use_inner_text=True,
+                    )
+                    expect(cells.nth(2).get_by_role("link", name="B", exact=True)).to_have_count(1)
+                    expect(cells.nth(4)).to_have_text(
+                        re.compile(f"^{status}\\b"), use_inner_text=True,
+                    )
+                    source = cells.nth(5).get_by_role("link", name=run, exact=True)
+                    fragment = source.get_attribute("href")
+                    assert fragment is not None and fragment.startswith("#current-run-")
+                    cited = report.locator(fragment)
+                    expect(cited.get_by_text(review["head_sha"], exact=True)).to_be_visible()
+                    run_url = f"https://ci.example.invalid/builds/{run}"
+                    expect(cited.get_by_role("link", name=run_url, exact=True))\
+                        .to_have_attribute("href", run_url)
+                expect(report.get_by_text(
+                    "Recorded review status (unchanged): Action required.", exact=True,
+                )).to_be_visible()
+                expect(report.get_by_text(
+                    "Recorded final acceptance (unchanged): No.", exact=True,
+                )).to_be_visible()
+                expect(report.get_by_text(
+                    "Inspect the current supplied results and cited runs for "
+                    "category_filter, row_entitlement. Resolve missing mappings separately.",
+                    exact=True,
+                )).to_be_visible()
+                recipient.close()
+                assert _download_review_state(page) == original
+        finally:
+            browser.close()
+    assert record.read_bytes() == originals["inputs/B-review.json"]
+    assert {name: (packet / name).read_bytes() for name in originals} == originals
     assert external_requests == report_requests == []
