@@ -294,9 +294,13 @@ def test_installed_build_b_comparison_recovers_from_stale_current_upload(
                 ):
                     row = report.locator(f'tr[data-test-id="{test_id}"]')
                     cells = row.get_by_role("cell")
-                    expect(cells.nth(1)).to_have_text(re.compile(f"^{prior_status}\\b"))
+                    expect(cells.nth(1)).to_have_text(
+                        re.compile(f"^{prior_status}\\b"), use_inner_text=True,
+                    )
                     expect(cells.nth(2).get_by_role("link", name="B", exact=True)).to_have_count(1)
-                    expect(cells.nth(4)).to_have_text(re.compile(f"^{status}\\b"))
+                    expect(cells.nth(4)).to_have_text(
+                        re.compile(f"^{status}\\b"), use_inner_text=True,
+                    )
                     source = cells.nth(5).get_by_role("link", name=run, exact=True)
                     fragment = source.get_attribute("href")
                     assert fragment is not None and fragment.startswith("#current-run-")
