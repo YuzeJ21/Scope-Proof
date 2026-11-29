@@ -556,8 +556,11 @@ def _compare(args: argparse.Namespace) -> int:
             output_path = Path(args.output)
             if output_path.exists():
                 raise FileExistsError(f"comparison output already exists: {output_path}")
-            with output_path.open("x", encoding="utf-8") as handle:
-                handle.write(rendered)
+            if not output_path.parent.is_dir():
+                raise FileNotFoundError(
+                    f"comparison output directory does not exist: {output_path.parent}"
+                )
+            atomic_create_text(output_path, rendered)
     return 0
 
 

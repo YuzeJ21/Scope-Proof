@@ -23,19 +23,23 @@ _MODE = "Compare with a previous CI manifest"
 _DOWNLOAD = "Download CI comparison"
 
 
-@pytest.fixture
-def downloads(monkeypatch):
+def _capture_downloads(monkeypatch, button_label):
     captured = []
     original = st.download_button
 
     def capture(label, data, *args, **kwargs):
-        if label == _DOWNLOAD and not kwargs.get("disabled"):
+        if label == button_label and not kwargs.get("disabled"):
             assert callable(data)
             captured.append(data)
         return original(label, data, *args, **kwargs)
 
     monkeypatch.setattr(st, "download_button", capture)
     return captured
+
+
+@pytest.fixture
+def downloads(monkeypatch):
+    return _capture_downloads(monkeypatch, _DOWNLOAD)
 
 
 @pytest.fixture
@@ -108,6 +112,49 @@ def test_comparison_is_explicit_and_needs_both_inputs(workbench, downloads):
     app = _upload(app, previous, previous=True)
     assert _has_download(app)
     assert "ScopeProof CI Context Comparison" in downloads[-1]()
+
+
+def test_stale_current_manifest_preserves_citations_and_requires_matching_upload(
+    workbench, downloads, monkeypatch,
+):
+    snapshots = _capture_downloads(monkeypatch, "Download CI snapshot")
+    app, storage, state, previous, current = _ready(workbench)
+    record = storage / f"{state.review.review_id}.json"
+    before = record.read_bytes()
+    old_comparison, old_snapshot = downloads[-1], snapshots[-1]
+    assert "ScopeProof CI Context Comparison" in old_comparison()
+    assert state.review.head_sha in old_snapshot()
+
+    stale = json.loads(current)
+    stale["runs"] = [run for run in stale["runs"] if run["head_sha"] != state.review.head_sha]
+    older_run, = stale["runs"]
+    app = _upload(app, json.dumps(stale).encode())
+    panel = _panel(app)
+    assert panel.get("table")[0].value["CI status"].tolist() == ["Stale"] * 3
+    detail, = panel.get("dataframe")
+    assert detail.value["CI status"].tolist() == ["Stale"]
+    assert detail.value["CI runs"].tolist() == [older_run["run_id"]]
+    assert any(older_run["source_url"] in node.value for node in panel.get("markdown"))
+    assert not any(c.label == _MODE for c in panel.get("checkbox"))
+    assert [u.label for u in panel.get("file_uploader")] == ["CI status manifest"]
+    assert not any(
+        b.label in {_DOWNLOAD, "Download CI snapshot"} for b in panel.get("download_button")
+    )
+    assert any(
+        "no run for the exact reviewed commit" in c.value for c in panel.get("caption")
+    )
+    _expired(old_comparison)
+    _expired(old_snapshot)
+
+    app = _upload(app, current)
+    assert not _has_download(app)
+    app = _upload(_enable(app), previous, previous=True)
+    assert _has_download(app)
+    assert sha256(current).hexdigest() in downloads[-1]()
+    assert state.review.head_sha in snapshots[-1]()
+    _expired(old_comparison)
+    _expired(old_snapshot)
+    assert record.read_bytes() == before
 
 
 def test_comparison_displays_effective_changes_with_original_run_citations(workbench, downloads):

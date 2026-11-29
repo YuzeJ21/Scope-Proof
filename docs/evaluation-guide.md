@@ -5,7 +5,13 @@ confirmed requirements have candidate evidence, what remains unresolved, and wha
 since the recorded decision. A PM or requirements owner is the proposed report recipient.
 These roles and the value of the workflow have not been independently validated.
 
+Begin with the [two-build walkthrough](#follow-the-constructed-two-build-handoff-before-installing).
+Then [continue with the installed v0.2.9 release](#continue-the-walkthrough-with-v029) using
+the saved review and CI manifests from the same ZIP.
+
 ## Inspect a report without installing
+
+**Earlier v0.2.6 example.** The two-build walkthrough linked above is the current starting point.
 
 [Download the constructed report ZIP](https://github.com/YuzeJ21/Scope-Proof/raw/refs/heads/main/docs/examples/offline-handoff/constructed-v026-review.zip),
 extract it, then open its `.html` file in a browser. No ScopeProof installation, server or network
@@ -49,6 +55,46 @@ producer bytes are preserved beneath a documented presentation disclosure. The
 [walkthrough guide](examples/ci-handoff/README.md) explains provenance and reproducible packaging.
 These fixture results establish no target-runtime verification, human acceptance or customer use.
 The older v0.2.6 report above is unchanged. This example is separate from package and site publication.
+
+### Continue the walkthrough with v0.2.9
+
+Install the verified v0.2.9 wheel using the
+[README Quickstart](../README.md#published-v029), through the checksum, installation and version
+checks. Keep that environment active. If you started its workbench, stop it with `Ctrl+C`.
+Open a terminal in the extracted walkthrough directory containing `index.html` and `inputs/`.
+Choose a new `walkthrough-reviews` directory and a new `ci-comparison.html` output path.
+
+Import the complete saved Build B review under its original ID. The command prints a receipt
+with review ID `c643e15d-4fce-45f6-975d-eff780a093d9` and reviewed commit
+`aac2fb06cb315a392e91e432f3d862607c7e9856`.
+
+```sh
+scopeproof import-review --input ./inputs/B-review.json --storage-dir ./walkthrough-reviews
+scopeproof ci-snapshot c643e15d-4fce-45f6-975d-eff780a093d9 ./inputs/B-targeted-scopeproof-manifest.json --previous-manifest ./inputs/B-scopeproof-manifest.json --storage-dir ./walkthrough-reviews --output ./ci-comparison.html
+```
+
+Open `ci-comparison.html` in a browser. Expect one changed test row, with row access moving
+from **Explicitly skipped** in run **B** to **Failed** in **B-targeted**. The category-filter
+failure and CSV-header pass retain their **B** citations. The saved acceptance section shows
+**Action required** and recorded final acceptance **No**. Inspect the two failing checks next.
+The report also lists the previous and current manifest digests.
+
+The import preserves the saved record's bytes and rejects an existing record with the same ID.
+If you repeat the exercise, choose a new review directory and HTML output path. The run URLs
+are illustrative. Read `inputs/B-ci.json` and `inputs/B-targeted-ci.json` for the fixture's
+expected and observed values.
+
+To inspect the same review in the workbench, launch it with the imported directory.
+
+```sh
+scopeproof-web --host 127.0.0.1 --port 8501 --storage-dir ./walkthrough-reviews
+```
+
+Reopen the review ID from the receipt. In **CI status by criterion**, upload
+`inputs/B-targeted-scopeproof-manifest.json` as the current manifest. Select
+**Compare with a previous CI manifest**, then upload `inputs/B-scopeproof-manifest.json`.
+These commands use the installed release and the constructed ZIP inputs. The original
+snapshot provenance is recorded in the [walkthrough guide](examples/ci-handoff/README.md).
 
 ### Published and development packages
 
@@ -200,6 +246,12 @@ and load its current CI manifest, either by upload or from the configured local 
 Select **Compare with a previous CI manifest**, then upload **Previous CI status manifest**.
 The previous input is never selected automatically. Both inputs must match the same
 confirmed criteria and exact reviewed commit; each is limited to 1 MiB.
+
+If the current upload contains only older runs, use the **Stale** results and cited runs
+for context. Replace the **CI status manifest** upload with one containing a run for
+the reviewed commit shown in the panel. Then select **Compare with a previous CI manifest**
+and upload the previous input again. On development source, the comparison and snapshot download
+controls are hidden until the current manifest contains a run for that commit.
 
 The workbench shows each test's previous/current result, mappings and supplying runs,
 along with run-record changes and both input digests. Run records include both reported

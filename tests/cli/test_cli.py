@@ -1,6 +1,10 @@
 import csv
+import errno
 import io
 import json
+import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -1811,6 +1815,53 @@ def test_compare_command_writes_markdown_and_refuses_overwrite(
     assert error.value.code == 2
     assert "already exists" in capsys.readouterr().err
     assert output.read_bytes() == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires the POSIX file-size limit")
+@pytest.mark.parametrize(("format_name", "extension"), [("json", "json"), ("markdown", "md")])
+def test_compare_file_write_failure_leaves_no_report_and_can_be_retried(
+    tmp_path: Path, capsys, format_name: str, extension: str,
+) -> None:
+    storage, previous_id, current_id = _save_comparison_reviews(tmp_path)
+    records = [storage / f"{review_id}.json" for review_id in (previous_id, current_id)]
+    original_records = [record.read_bytes() for record in records]
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    output = reports / f"comparison.{extension}"
+    command = [
+        "compare", previous_id, current_id, "--storage-dir", str(storage),
+        "--format", format_name,
+    ]
+    assert main(command) == 0
+    expected = capsys.readouterr().out.encode("utf-8")
+    assert len(expected) > 1024
+
+    limited_process = """
+import resource
+import signal
+import sys
+
+from scopeproof_core.cli import main
+
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+raise SystemExit(main(sys.argv[1:]))
+"""
+    command.extend(("--output", str(output)))
+    failed = subprocess.run(
+        [sys.executable, "-B", "-c", limited_process, *command],
+        capture_output=True, text=True, check=False, timeout=15,
+    )
+
+    assert failed.returncode == 2, failed.stderr
+    assert os.strerror(errno.EFBIG) in failed.stderr
+    assert failed.stdout == ""
+    assert list(reports.iterdir()) == []
+    assert [record.read_bytes() for record in records] == original_records
+    assert main(command) == 0
+    assert capsys.readouterr().out == ""
+    assert output.read_bytes() == expected
+    assert [record.read_bytes() for record in records] == original_records
 
 
 def test_compare_command_rejects_review_without_active_bundle(
