@@ -20,14 +20,14 @@ The owner is not pursuing personal testing or qualifying participant reviews.
 ### Next implementation stages — 2026-11-29
 
 The public v0.2.9 release and its signed-out evaluation walkthrough are complete.
-The next Stage 2 priorities address confirmed handoff and onboarding friction.
+These Stage 2 priorities addressed confirmed handoff and onboarding friction.
 
 | Priority | Deliverable | Acceptance criteria |
 | --- | --- | --- |
 | P0 · Implemented in development | Publish CLI re-review comparison files atomically. | `scopeproof compare --output` uses the existing atomic writer for JSON and Markdown. A write failure leaves no partial report, and retry at the same path produces the complete report. Existing destinations and both saved reviews are preserved. The stdout command still produces the same report. |
 | P1 · Implemented in development | Guide reviewers out of a CI comparison that cannot run. | A current manifest with only older heads still shows its Stale statuses and cited runs. The workbench explains that reports require a run for the exact reviewed commit and withholds the comparison controls. Selecting a matching current manifest restores the comparison path and previously invalidated downloads stay expired. |
 | P2 · Verified locally | Give public evaluators one current onboarding route. | The README leads with v0.2.9 and distinguishes the historical artifacts. Starting from the existing ZIP, an evaluator can verify the release, import the saved B review, and reproduce the comparison with the released wheel and supplied manifests. Keep dated evidence and fixture bytes intact. |
-| P3 · Installed browser verification | Close the Build B browser transport gap in existing CI. | Import the unchanged packet with the installed CLI. Use real browser uploads to retain stale results and citations, hide unavailable controls, restore exact-commit comparison explicitly and download its HTML. Read that report offline, verify its three effective results and saved acceptance, and preserve the saved review and all packet files. Keep expired-callback coverage in the existing AppTest regression. Record the exact CI outcome with the integration PR, then pause feature work. |
+| P3 · Completed in [#314](https://github.com/YuzeJ21/Scope-Proof/pull/314) | Close the Build B browser transport gap in existing CI. | Import the unchanged packet with the installed CLI. Use real browser uploads to retain stale results and citations, hide unavailable controls, restore exact-commit comparison explicitly and download its HTML. Read that report offline, verify its three effective results and saved acceptance, and preserve the saved review and all packet files. Keep expired-callback coverage in the existing AppTest regression. Record the exact CI outcome with the integration PR, then pause feature work. |
 
 The P2 command replay used the checksum-matched v0.2.9 wheel in an isolated
 environment with existing local dependencies. It imported the original B record
@@ -44,6 +44,17 @@ suite passed against source and again against the installed wheel. Local browser
 transport was blocked by the sandbox; CLI, installed AppTest and reading the
 exported HTML were verified. No product blocker was reproduced. Pause feature
 work and reopen maintenance for a specific reported blocker.
+
+Subsequent [PR #314](https://github.com/YuzeJ21/Scope-Proof/pull/314) closed the
+browser transport gap and merged at `d06582fd844ff3ff51d0680d3c691253283f075b`.
+All six [PR CI jobs](https://github.com/YuzeJ21/Scope-Proof/actions/runs/46298746188)
+passed, including **5,211 source tests** with 45 skipped and **40 browser tests**
+with 15 deselected. The tested and merged trees matched. The
+[post-merge CI run](https://github.com/YuzeJ21/Scope-Proof/actions/runs/46303242557)
+also passed. The [audit's subsequent CI result](docs/audits/2026-11-29-installed-build-b-rehearsal.md#subsequent-ci-result)
+records the exact source identities. This checkpoint is complete. Stage 2 stays
+in maintenance, with feature work paused until a specific blocker is reproduced.
+Releases, outreach, social posts and Pages deployment remain outside this work.
 
 Independent usefulness and repeat use remain unmeasured. Evaluate Stage 3 only
 under a separately authorized plan for a source-authorized public PR and
