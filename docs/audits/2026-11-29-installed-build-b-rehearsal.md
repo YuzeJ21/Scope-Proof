@@ -1,5 +1,8 @@
 # Installed development Build B rehearsal
 
+The initial local rehearsal is recorded below. The
+[subsequent CI result](#subsequent-ci-result) completed browser transport verification.
+
 The installed development workflow passed the constructed Build B rehearsal.
 No product blocker was reproduced. Feature work is paused pending a specific
 reported blocker. The live workbench's browser transport remains unverified in
@@ -102,10 +105,10 @@ of independent usefulness or repeat use.
 
 ## Installed browser follow-up
 
-The next bounded verification stage adds a Build B journey to
-`tests/browser/test_workbench_ci_comparison.py`. It imports the original review
-with the installed CLI, uploads manifests through the actual workbench, replaces
-the current input with the existing Build A run, and restores exact-commit
+Completed [PR #314](https://github.com/YuzeJ21/Scope-Proof/pull/314) added a Build B
+journey to `tests/browser/test_workbench_ci_comparison.py`. It imports the
+original review with the installed CLI, uploads manifests through the actual
+workbench, replaces the current input with the existing Build A run, and restores exact-commit
 comparison through explicit input selection. It downloads the comparison through
 the browser and reads it offline. Assertions cover stale citations, unavailable
 controls, the changed and retained results, saved acceptance, input digests,
@@ -119,9 +122,36 @@ with Playwright Chromium and loopback socket access
 python -m pytest -q -m browser tests/browser/test_workbench_ci_comparison.py
 ```
 
-The integration PR records its exact commit, CI run and observed result. This
-browser journey checks the real upload and download transport. Earlier callback
-expiry remains covered by the installed AppTest regression described above.
-Preserve the original local sandbox limitation in this record. Once remote
-verification passes, pause feature work and reopen maintenance only for a
-specific reproduced blocker.
+This browser journey checks the real upload and download transport. Earlier
+callback expiry remains covered by the installed AppTest regression described
+above. The original local dependency reuse and sandbox limitations remain part
+of that earlier observation.
+
+## Subsequent CI result
+
+All six required PR CI jobs passed in
+[run 46298746188](https://github.com/YuzeJ21/Scope-Proof/actions/runs/46298746188).
+The engineering job reported **5,211 source tests passed, 45 skipped**, and
+**40 browser tests passed, 15 deselected**. The browser suite included the new
+installed Build B stale-input recovery and real-download regression. Archive
+rebuild, coverage gate, deterministic checks, installed smoke and candidate
+preparation also passed.
+
+| Identity | Value |
+| --- | --- |
+| Reviewed PR head | `aff84d85216bc62b6977b0edd8b36351476221ab` |
+| Tested merge preview | `97c1fe1b793e9edb1a84eec17496f44641fb2d7f` |
+| Reviewed, tested and merged tree | `417770f65784da402f3db0519cc6d6fad1705e0e` |
+| Merged main commit | `d06582fd844ff3ff51d0680d3c691253283f075b` |
+
+The [post-merge CI run](https://github.com/YuzeJ21/Scope-Proof/actions/runs/46303242557)
+also passed all six jobs with the same test counts. The remote browser result
+closes the transport gap left by the original local sandbox restriction. The
+browser result verifies real uploads and downloads. The earlier AppTest result
+verifies callback expiry.
+
+No product blocker was reproduced. The checkpoint is complete and feature work
+is paused. Reopen maintenance for a specific reproduced blocker. The public
+v0.2.9 release and packet remain unchanged. Releases, outreach, social posts and
+Pages deployment remain out of scope. These constructed engineering checks add
+no independent-use or repeat-use evidence.
