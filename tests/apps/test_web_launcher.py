@@ -61,12 +61,14 @@ def test_packaged_web_launcher_uses_current_interpreter_without_shell(monkeypatc
     launcher = load_launcher()
     calls: list[tuple[list[str], bool]] = []
     monkeypatch.setenv("SCOPEPROOF_WORKBENCH_STORAGE_DIR", "/unselected/reviews")
+    monkeypatch.setenv("SCOPEPROOF_PILOT_STORE_BINDING", "unselected pilot binding")
 
     def fake_run(
         command: list[str], *, check: bool, env: dict[str, str],
     ) -> subprocess.CompletedProcess[str]:
         calls.append((command, check))
         assert "SCOPEPROOF_WORKBENCH_STORAGE_DIR" not in env
+        assert "SCOPEPROOF_PILOT_STORE_BINDING" not in env
         return subprocess.CompletedProcess(command, 7)
 
     monkeypatch.setattr(launcher.subprocess, "run", fake_run)
@@ -96,6 +98,7 @@ def test_packaged_web_launcher_uses_current_interpreter_without_shell(monkeypatc
     ]
     assert Path(command[13]).resolve() == Path("apps/web/app.py").resolve()
     assert check is False
+    assert launcher.os.environ["SCOPEPROOF_PILOT_STORE_BINDING"] == "unselected pilot binding"
 
 
 def test_packaged_web_launcher_passes_explicit_storage_directory_to_child(

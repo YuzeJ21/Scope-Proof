@@ -13,6 +13,14 @@ in one offline HTML report. The commands use the released wheel and the ZIP's ex
 The walkthrough snapshots retain their original `0.2.9.dev0` producer.
 Development source is **0.2.10.dev0**, unpublished.
 
+**A protected single-owner pilot is available on development source.**
+The [pilot runbook](docs/pilot/single-owner.md) covers TLS-only owner access,
+explicit persistent storage, restart and backup recovery, and the complete
+Build B report journey. The installed browser gate passed over real loopback
+HTTPS, including protected uploads/downloads and recovery. See the
+[verification record](docs/audits/2026-12-02-pilot-browser-passed.md) for its exact
+candidate and limits. This pilot has not been deployed.
+
 **Earlier v0.2.6 report example:** [Download the constructed report ZIP](https://github.com/YuzeJ21/Scope-Proof/raw/refs/heads/main/docs/examples/offline-handoff/constructed-v026-review.zip),
 extract it and open the HTML file in a browser; no ScopeProof installation is needed. It stays **Action required**.
 All actors, decisions, CI/runtime statements and source links are simulated. See the

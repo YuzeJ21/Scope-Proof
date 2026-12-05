@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import streamlit as st
 
+from apps.pilot.storage import workbench_store
 from apps.web.ci_status import render_criterion_ci_status, retire_ci_snapshot_download
 from apps.web.decision_context_comparison import render_decision_context_comparison
 from apps.web.deferred_exports import deferred_review_export, deferred_saved_comparison_export
@@ -1314,7 +1315,7 @@ configured_storage = getenv(WORKBENCH_STORAGE_ENV)
 storage_directory = (
     Path(configured_storage) if configured_storage else default_local_review_directory()
 )
-review_store = JsonReviewStore(storage_directory)
+review_store = workbench_store(storage_directory)
 try:
     saved_review_ids = review_store.list_review_ids()
 except (OSError, UnsafeReviewStore):

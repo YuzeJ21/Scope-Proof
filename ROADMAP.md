@@ -13,6 +13,88 @@ Pages workflow.
 These engineering outcomes do not create customer validation. Stage 3 is dormant and gated.
 The owner is not pursuing personal testing or qualifying participant reviews.
 
+## Protected single-owner pilot — 2026-11-30
+
+The owner authorized a bounded implementation stage around one complete
+review-to-report journey. This prepares an opt-in pilot; it authorizes no
+deployment, multiuser access, private repositories, billing, outreach or new
+release. It adds no independent-use or repeat-use evidence and does not start
+Stage 3.
+
+| Priority | Deliverable | Acceptance criteria |
+| --- | --- | --- |
+| P0 · Implemented; locally verified | Protect one owner-controlled workbench. | One explicit credential protects every HTTP and WebSocket route, including upload and download. TLS is required, the listener remains loopback-only, and no alternate unprotected listener or forwarded-identity bypass is introduced. Preserve the core evidence and acceptance rules. |
+| P0 · Implemented; locally verified | Make storage and recovery explicit. | Require a private persistent review directory and matching store identity. Refuse a missing/replaced store and concurrent pilot maintenance. Back up only validated saved records; restore exact bytes and history into a new directory without overwriting existing data. Reopen after restart and recovery. |
+| P1 · Installed TLS browser verified | Complete the existing Build B journey through the protected boundary. | Reopen the original B record, upload current and previous manifests, download and inspect the comparison, and preserve saved bytes and **Action required / No**. Reopen/export after process restart; regenerate the comparison after backup/restore. Record in-process, AppTest and actual-browser observations separately. |
+
+The [pilot runbook](docs/pilot/single-owner.md) records setup, the changed
+server-data boundary, recovery steps and remaining usability gaps. The default
+local workbench and published v0.2.9 remain available under their existing
+boundary. The [installed-browser gate passed on 2026-12-02](docs/audits/2026-12-02-pilot-browser-passed.md)
+against `5d5c6dfa90db9d9b97af822f2b8beaddbdcbef43`: **1 passed in 58.85s**,
+exit 0, with no failures, errors or skips. Retained log and JUnit results agree.
+This completed the constructed journey over real loopback HTTPS, including
+protected uploads/downloads, restart reopening, backup recovery, exact saved
+bytes and zero attempted external requests. It does not establish public
+hosting, operator certificate trust or independent user validation.
+
+Local verification passed 511 focused source/regression tests (2 opt-in browser
+checks skipped) and all 229 pilot tests against an installed development wheel
+outside the checkout. The installed environment reused existing dependencies.
+Native ASGI transport, AppTest recovery and active-volume-loss guards passed.
+The successful normal-Terminal browser run additionally performed fresh
+dependency installation under project constraints; it was not lockfile-bound.
+
+The [2026-12-02 browser verification attempt](docs/audits/2026-12-02-pilot-browser-verification.md)
+returned 1 setup error before wheel installation because the default build
+cache was not writable. A separate loopback-bind probe was also denied. The
+attempt added no browser/recovery verification or reproduced product defect.
+The subsequent normal-Terminal run resolved this execution boundary.
+The prepared `bash scripts/verify_pilot_browser.sh` helper checks those local
+prerequisites, isolates dependencies/caches and preserves the actual gate
+result. Redirecting the build cache allowed an offline wheel build locally;
+the helper then supported the successful browser run outside the sandbox.
+
+The [first actual installed-browser run and configuration fix](docs/audits/2026-12-02-pilot-native-configuration.md)
+record a normal-Terminal run against `6c18f45`: the complete journey assertions
+passed before the final no-external-request check failed on three blocked
+Streamlit metrics-configuration requests (1 failed in 65.11s). Native ASGI
+startup now explicitly loads the intended typed Streamlit settings. A real
+WebSocket regression reproduced and verified the disabled usage-statistics flag;
+511 source/regression tests and 229 installed-wheel pilot tests passed after
+the fix. The corrected normal-Terminal rerun subsequently passed the unchanged
+no-external-request assertion and closed the gate.
+
+Pause feature work. Remaining usability gaps are operator-led installation,
+certificate setup, cached Basic credentials/rotation, backup management and
+session CI re-upload after restart. A future operating plan must identify the
+host, persistent volume, trusted TLS and off-host recovery before any separately
+approved deployment. Keep multiuser access, private repositories, billing,
+releases and outreach outside this implementation stage.
+
+## Owner operating preparation — 2026-12-04
+
+The owner selected the **current Mac only** and has **no encrypted off-host
+backup destination selected**. The [operating plan](docs/pilot/operating-plan.md)
+defines private persistent paths, trusted-localhost certificate options,
+retained CI inputs/exports, proposed retention, credential rotation and rollback.
+It starts no service and changes no system trust or data location.
+
+| Priority | Next stage | Acceptance criteria / current outcome |
+| --- | --- | --- |
+| P0 · Completed | Prepare the operating packet and rehearse offline recovery. | The [installed-product drill](docs/audits/2026-12-04-pilot-operating-rehearsal.md) passed eight grouped checks. Exact B bytes and the frozen report were recovered; corrupt/existing destinations and concurrent maintenance were refused; the new credential verifier rejected the old constructed password. All 14 packet files and **Action required / No** were preserved. No product change was needed. |
+| P1 · Helper implemented; owner setup pending | Prepare the selected Mac's persistent directory and trusted localhost HTTPS. | The [guided setup](docs/pilot/operating-plan.md#guided-owner-setup) verifies the exact artifact, creates a new private installation and uses hidden password prompts. Its 18 guard tests pass. Select the certificate method, run from a normal Terminal, then verify normal-browser trust, persistence/reopening and live credential rotation. Keep the listener loopback-only. |
+| P2 · Local copied-set drill passed; destination unselected | Rehearse complete recovery from an encrypted off-host copy. | The [local copied-set drill](docs/audits/2026-12-05-pilot-copied-set-recovery.md) checked all 17 payload files, detected a tampered manifest and restored the exact review and report using only the copied archive and inputs. Select an owner-controlled encrypted destination and authorize the transfer before repeating recovery there. Two folders on one Mac do not establish off-host resilience. |
+
+The goal prompts are recorded in the operating plan. Keep product feature work
+paused. Deployment, remote ingress, releases, multiuser access, private
+repositories, billing and outreach remain outside this preparation stage.
+
+The [owner-setup preparation record](docs/audits/2026-12-04-owner-setup-preparation.md)
+records 409 focused tests passed, 1 opt-in browser check skipped, and the
+current Terminal/socket restrictions. No actual owner directory or trust root
+was created, and P1/P2 are not marked complete by helper tests.
+
 <a id="current-priorities--2026-11-07"></a>
 
 ## Current priorities — 2026-11-27
