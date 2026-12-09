@@ -16,7 +16,7 @@ from scopeproof_core.reviews.lifecycle import append_resolution
 from scopeproof_core.schemas.models import HumanDecision, ResolutionEvent
 from scopeproof_core.storage.json_store import JsonReviewStore
 from tests.apps.test_simulated_ci_manifest_workbench import _panel, _reopen
-from tests.apps.test_streamlit_app import APP_PATH, select_saved_review
+from tests.apps.test_streamlit_app import APP_PATH
 from tests.ci_comparison_fixture import ci_comparison_inputs
 
 _MODE = "Compare with a previous CI manifest"
@@ -509,17 +509,17 @@ def test_ci_comparison_file_requires_a_local_save(workbench, downloads, monkeypa
     original_download = continuation_downloads[-1]
     original_file = original_download()
 
-    app = select_saved_review(app, review_id)
-    app = app.checkbox(key="delete_saved_review_confirmed").check().run()
-    before_delete_download = continuation_downloads[-1]
-    app = app.button(key="delete_saved_review").click().run()
+    record = storage / f"{review_id}.json"
+    original_record = record.read_bytes()
+    retired_record = record.rename(storage.parent / "previous-review.json")
+    _expired(original_download)
+    app = app.run()
 
     assert not app.exception
     with pytest.raises(FileNotFoundError):
         store.load(review_id)
+    assert retired_record.read_bytes() == original_record
     assert app.session_state["review_state"] == state
-    _expired(original_download)
-    _expired(before_delete_download)
     assert _has_download(app)
     assert downloads[-1]() == original_html
     assert not _has_download(app, _RESUME_FILE_DOWNLOAD)
@@ -534,7 +534,7 @@ def test_ci_comparison_file_requires_a_local_save(workbench, downloads, monkeypa
     assert _has_download(app, _RESUME_FILE_DOWNLOAD)
     saved_file = continuation_downloads[-1]()
     assert saved_file == original_file
-    _expired(before_delete_download)
+    _expired(original_download)
 
     reopened = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
     reopened = _reopen(reopened, review_id)
