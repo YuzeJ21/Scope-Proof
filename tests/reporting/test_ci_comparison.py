@@ -37,6 +37,27 @@ def test_report_cites_both_contexts_and_unchanged_recorded_gate():
     assert html == export_ci_comparison_html(value)
 
 
+@pytest.mark.parametrize("revision", [1, 2, "unknown"])
+def test_report_identifies_criteria_revision_for_identical_manifest_inputs(revision):
+    state, previous, current, before, after = ci_comparison_inputs()
+    assert state.bundle is not None
+    bundle = state.bundle.model_copy(update={"criteria_revision_number": revision})
+    value = compare_ci_status(bundle, before, after)
+    original = value.model_dump(mode="python")
+
+    html = export_ci_comparison_html(value)
+
+    assert f"<dt>Confirmed criteria revision</dt><dd><code>{revision}</code></dd>" in html
+    assert value.bundle.review.head_sha in html
+    assert previous.criteria_sha256 == current.criteria_sha256
+    assert previous.criteria_sha256 in html
+    assert sha256(before).hexdigest() in html and sha256(after).hexdigest() in html
+    assert "Recorded review status (unchanged): <strong>Action required</strong>" in html
+    assert "Recorded final acceptance (unchanged): <strong>No</strong>" in html
+    assert value.model_dump(mode="python") == original
+    assert export_ci_comparison_html(value) == html
+
+
 def test_report_has_one_test_row_and_resolving_citations_for_every_source():
     html = export_ci_comparison_html(comparison())
     for test_id in ("category_filter", "row_entitlement", "csv_header"):

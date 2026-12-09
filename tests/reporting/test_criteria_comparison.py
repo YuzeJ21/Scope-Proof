@@ -11,8 +11,16 @@ from scopeproof_core.storage.json_store import JsonReviewStore
 from tests.reviews.test_criteria_comparison import report_for
 from tests.saved_comparison_fixture import (
     CURRENT_HEAD,
+    CURRENT_REVIEW_ID,
     FOREIGN_HISTORY_HEAD,
+    _constructed_state,
     saved_requirements_states,
+)
+
+LITERAL_REQUIREMENTS_SOURCE = (
+    "\r\n  <code>saved &amp; literal</code> **formatted**  \r\n"
+    "\tindented | `value` & tail  \r"
+    "~~~~\n\n  \r\n"
 )
 
 
@@ -29,7 +37,7 @@ def test_json_contains_only_validated_requirements_context(tmp_path):
     assert text == exporter.export_criteria_comparison_json(report)
 
 
-def test_markdown_preserves_unknown_history_and_complete_escaped_values(tmp_path):
+def test_markdown_preserves_unknown_history_and_complete_literal_source(tmp_path):
     from tests.reviews.test_historical_analysis import history_only_state
 
     state = history_only_state()
@@ -39,7 +47,7 @@ def test_markdown_preserves_unknown_history_and_complete_escaped_values(tmp_path
     from scopeproof_core.gates.evaluator import evaluate_gate
     old = state.analysis_history[0]
     old.gate = evaluate_gate(old.review, old.criteria, old.findings, old.resolutions, old.evidence)
-    state.criteria_revision.source_text = "<img src=x onerror=bad> **CONSTRUCTED**\nsource|`value`"
+    state.criteria_revision.source_text = LITERAL_REQUIREMENTS_SOURCE
     _, _, _, _, report = report_for(tmp_path, state)
     exporter = import_module("scopeproof_core.reporting.criteria_comparison")
     text = exporter.export_criteria_comparison_markdown(report)
@@ -47,7 +55,8 @@ def test_markdown_preserves_unknown_history_and_complete_escaped_values(tmp_path
     assert "unknown" in text and "Not recorded" in text
     assert "Unconfirmed" in text
     assert "not semantic equivalence" in text
-    assert "<img src=" not in text and "&lt;img" in text
+    assert f"\n~~~~~\n{LITERAL_REQUIREMENTS_SOURCE}~~~~~\n" in text
+    assert f"\n~~~\n{report.previous.source_text}\n~~~\n" in text
     for field in ("priority", "criterion_type", "criterion_source", "source_span",
                   "required_evidence_level"):
         assert field in text
@@ -64,7 +73,11 @@ def test_export_revalidates_tampered_requirements(tmp_path, format):
 
 
 def test_saved_requirements_markdown_binds_both_records_and_selected_history(tmp_path):
-    current, baseline = saved_requirements_states()
+    _, baseline = saved_requirements_states()
+    current = _constructed_state(
+        CURRENT_REVIEW_ID, CURRENT_HEAD, added_path=True,
+        requirement_text=LITERAL_REQUIREMENTS_SOURCE,
+    )
     store = JsonReviewStore(tmp_path)
     paths = [store.save(state) for state in (current, baseline)]
     before = [path.read_bytes() for path in paths]
@@ -87,7 +100,7 @@ def test_saved_requirements_markdown_binds_both_records_and_selected_history(tmp
     assert selection.current_fingerprint in text and selection.baseline_fingerprint in text
     assert "Recorded requirements only" in text
     assert "Complete ordered criterion records" in text
-    assert "CONSTRUCTED Export XML" in text
-    assert "` CONSTRUCTED Export JSON <img src=https://example.invalid/fixture> `" in text
+    assert "\n~~~\nCONSTRUCTED Export XML\n~~~\n" in text
+    assert f"\n~~~~~\n{LITERAL_REQUIREMENTS_SOURCE}~~~~~\n" in text
     assert "## Evidence" not in text and "## Resolution History" not in text
     assert [path.read_bytes() for path in paths] == before

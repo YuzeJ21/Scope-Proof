@@ -9,6 +9,10 @@ from apps.web.deferred_exports import DeferredExportUnavailable, deferred_review
 from scopeproof_core.demo import load_demo_snapshot
 from scopeproof_core.github.client import GitHubClient, GitHubNetworkError
 from scopeproof_core.reporting.exporters import export_json
+from scopeproof_core.reviews.selected_references import (
+    append_reviewer_selected_reference,
+    selectable_reference_lines,
+)
 from scopeproof_core.schemas.models import (
     ChangedFile,
     ChangedLine,
@@ -110,7 +114,24 @@ def test_reopen_load_and_repeated_reference_saves_preserve_analysis_and_saved_co
     assert store.load(before.review.review_id) == app.session_state["review_state"]
 
 
-def test_source_contradiction_blocks_old_ready_exports_and_survives_reopen():
+def _cited_line(snapshot, path, number):
+    cited_file = next(file for file in snapshot.files if file.path == path)
+    return next(
+        line for line in cited_file.lines
+        if line.line_number == number and line.change_type is not LineChangeType.REMOVED
+    )
+
+
+def _replace_cited_line(state, snapshot):
+    citation = state.bundle.evidence[0]
+    line = _cited_line(snapshot, citation.file_path, citation.line_start)
+    assert line.content.strip() == citation.excerpt
+    line.content = "Fresh source contains different text at the cited line."
+    assert snapshot.scope_inventory() == state.review.changed_file_inventory
+
+
+@pytest.mark.parametrize("contradiction", ["ci-checks", "automatic-citation"])
+def test_source_contradiction_blocks_old_ready_exports_and_survives_reopen(contradiction):
     state = accepted_review_state()
     store = JsonReviewStore(default_local_review_directory())
     store.save(state)
@@ -128,13 +149,17 @@ def test_source_contradiction_blocks_old_ready_exports_and_survives_reopen():
     )
     assert deferred()
     snapshot = load_demo_snapshot()
-    snapshot.ci_observation = CIObservation(
-        state=CheckState.FAILING,
-        total_check_runs=1,
-        failing_check_runs=1,
-        reason="Constructed fresh CI failure",
-    )
-    snapshot.check_state = snapshot.ci_observation.state
+    if contradiction == "ci-checks":
+        snapshot.ci_observation = CIObservation(
+            state=CheckState.FAILING,
+            total_check_runs=1,
+            failing_check_runs=1,
+            reason="Constructed fresh CI failure",
+        )
+        snapshot.check_state = snapshot.ci_observation.state
+    else:
+        assert not state.bundle.reviewer_selected_references
+        _replace_cited_line(state, snapshot)
     app = load_matching(app, snapshot)
     assert not app.exception
     assert app.session_state["review_state"] == state
@@ -178,12 +203,26 @@ def test_new_current_head_path_still_requires_explicit_reanalysis():
     assert not app.session_state["criteria_confirmed"]
 
 
-def reopened_live_review_with_export():
+def reopened_live_review_with_export(*, with_selected_reference=False):
     prepared = resolve_all_criteria(analyzed_exact_head_standard_demo(new_app()))
-    prepared = prepared.button(key="record_final_acceptance").click().run()
-    state = prepared.session_state["review_state"]
     snapshot = prepared.session_state["snapshot"].model_copy(deep=True)
     store = JsonReviewStore(default_local_review_directory())
+    if with_selected_reference:
+        state = prepared.session_state["review_state"]
+        citation = state.bundle.evidence[0]
+        selected = next(
+            line for line in selectable_reference_lines(state, snapshot)
+            if (line.file_path, line.line_number) == (citation.file_path, citation.line_start)
+        )
+        state = append_reviewer_selected_reference(
+            state, snapshot=snapshot, selected=selected, criterion_id=citation.criterion_id,
+            reviewer="Constructed reviewer", rationale="Keep the exact source line.",
+            expected_state_fingerprint=store.state_fingerprint(state),
+        )
+        store.save(state)
+        prepared = reopen(state.review.review_id)
+    prepared = prepared.button(key="record_final_acceptance").click().run()
+    state = prepared.session_state["review_state"]
     path = store.directory / f"{state.review.review_id}.json"
     app = reopen(state.review.review_id)
     guard = app.session_state["source_authority_guard"]
@@ -201,10 +240,15 @@ def reopened_live_review_with_export():
 
 @pytest.mark.parametrize(
     "change",
-    ["head", "same-head-checks", "same-head-counts", "invalid-head", "unrelated", "matching"],
+    [
+        "head", "same-head-checks", "same-head-counts", "same-head-citation",
+        "same-head-selected-citation", "invalid-head", "unrelated", "matching", "matching-selected",
+    ],
 )
 def test_current_head_observation_precedes_a_failed_candidate_fetch(change):
-    app, state, snapshot, path, deferred = reopened_live_review_with_export()
+    app, state, snapshot, path, deferred = reopened_live_review_with_export(
+        with_selected_reference=change in {"same-head-selected-citation", "matching-selected"}
+    )
     before = path.read_bytes()
     app = app.text_area(key="candidate_paths").set_value("src/helper.py").run()
     if change == "head":
@@ -220,6 +264,14 @@ def test_current_head_observation_precedes_a_failed_candidate_fetch(change):
     elif change == "same-head-counts":
         snapshot.ci_observation.total_check_runs += 1
         snapshot.ci_observation.successful_check_runs += 1
+    elif change == "same-head-citation":
+        _replace_cited_line(state, snapshot)
+    elif change == "same-head-selected-citation":
+        reference, = state.bundle.reviewer_selected_references
+        line = _cited_line(snapshot, reference.file_path, reference.line_number)
+        assert line.content == reference.excerpt
+        line.content += " "
+        assert line.content.strip() == reference.excerpt.strip()
     elif change == "invalid-head":
         snapshot.head_sha = "invalid-head"
     elif change == "unrelated":
@@ -228,7 +280,7 @@ def test_current_head_observation_precedes_a_failed_candidate_fetch(change):
         ).run()
         snapshot.repository = "elsewhere/example"
         snapshot.pr_number = 23
-    elif change == "matching":
+    elif change in {"matching", "matching-selected"}:
         snapshot.repository = snapshot.repository.upper()
     explanation = {
         "head": f"Observed different head: {snapshot.head_sha}",
@@ -240,11 +292,13 @@ def test_current_head_observation_precedes_a_failed_candidate_fetch(change):
             "GitHub check details differ at the reviewed head. Both observations report Passing."
         ),
     }.get(change)
-    contradictory = explanation is not None or change == "invalid-head"
+    contradictory = explanation is not None or change in {
+        "invalid-head", "same-head-citation", "same-head-selected-citation",
+    }
 
     availability = []
 
-    def fail_candidate(*args):
+    def fail_candidate(*args, allow_missing):
         try:
             availability.append(bool(deferred()))
         except DeferredExportUnavailable:
@@ -264,7 +318,7 @@ def test_current_head_observation_precedes_a_failed_candidate_fetch(change):
 
     assert not app.exception
     fetch_candidates.assert_called_once_with(
-        snapshot.repository, snapshot.head_sha, ["src/helper.py"],
+        snapshot.repository, snapshot.head_sha, ["src/helper.py"], allow_missing=True,
     )
     assert availability == [not contradictory]
     assert app.session_state["review_state"] == state

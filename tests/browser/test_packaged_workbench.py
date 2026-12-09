@@ -54,6 +54,7 @@ from scopeproof_core.schemas.models import (
     ReviewState,
 )
 from scopeproof_core.storage.json_store import JsonReviewStore
+from scripts.stage_browser_candidate import WHEEL_ENV, WHEEL_SHA_ENV, stage_browser_candidate
 from tests.candidate_selection_fixture import selection_criteria, selection_snapshot
 from tests.historical_analysis_fixture import (
     HISTORICAL_HEAD,
@@ -1376,7 +1377,7 @@ def _exercise_junit_upload_byte_boundary(page: Page, artifact_directory: Path) -
 def installed_wheel(
     tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest,
 ) -> Path:
-    """Build and install once while keeping each browser journey's records isolated."""
+    """Install one wheel while keeping each browser journey's records isolated."""
     if "browser" not in request.config.option.markexpr:
         pytest.skip("run explicitly with -m browser after installing Playwright Chromium")
     if os.name != "posix":
@@ -1387,28 +1388,32 @@ def installed_wheel(
     environment_dir = installation_dir / "venv"
     distribution_dir.mkdir()
 
-    if find_spec("pip") is not None:
-        _run(
-            sys.executable,
-            "-m",
-            "pip",
-            "wheel",
-            ".",
-            "--no-deps",
-            "--wheel-dir",
-            str(distribution_dir),
-            cwd=REPOSITORY_ROOT,
-        )
-    else:
-        _run(
-            "uv",
-            "build",
-            "--wheel",
-            "--out-dir",
-            str(distribution_dir),
-            cwd=REPOSITORY_ROOT,
-        )
-    wheel = next(distribution_dir.glob("scopeproof-*.whl"))
+    wheel = stage_browser_candidate(
+        os.getenv(WHEEL_ENV), os.getenv(WHEEL_SHA_ENV), distribution_dir,
+    )
+    if wheel is None:
+        if find_spec("pip") is not None:
+            _run(
+                sys.executable,
+                "-m",
+                "pip",
+                "wheel",
+                ".",
+                "--no-deps",
+                "--wheel-dir",
+                str(distribution_dir),
+                cwd=REPOSITORY_ROOT,
+            )
+        else:
+            _run(
+                "uv",
+                "build",
+                "--wheel",
+                "--out-dir",
+                str(distribution_dir),
+                cwd=REPOSITORY_ROOT,
+            )
+        wheel, = distribution_dir.glob("scopeproof-*.whl")
     _run(sys.executable, "-m", "venv", str(environment_dir))
     environment_python = environment_dir / "bin" / "python"
     _run(

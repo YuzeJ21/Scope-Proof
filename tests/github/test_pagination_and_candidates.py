@@ -5,7 +5,9 @@ import base64
 import httpx
 import pytest
 
-from scopeproof_core.github.client import GitHubClient, GitHubIngestionError
+from scopeproof_core.github.client import GitHubClient, GitHubIngestionError, PullRequestNotFound
+from scopeproof_core.retrieval.engine import retrieve_evidence_with_diagnostics
+from scopeproof_core.schemas.models import Criterion, EvidenceSourceScope, RetrievedFile
 
 HEAD_SHA = "b" * 40
 PR_URL = "https://github.com/acme/widget/pull/42"
@@ -104,6 +106,59 @@ def pagination_transport(
     return httpx.MockTransport(handler), requests
 
 
+@pytest.mark.parametrize("final_response", [False, True], ids=["initial", "final"])
+def test_pull_metadata_rejects_a_different_pr_number(final_response: bool) -> None:
+    payloads = [_pull_payload(), _pull_payload()]
+    payloads[int(final_response)]["number"] = 43
+    transport, requests = pagination_transport(pull_payloads=payloads)
+
+    with pytest.raises(GitHubIngestionError, match="different pull request"):
+        GitHubClient(transport=transport).fetch_pull_request(PR_URL)
+
+    pull_path = "/repos/acme/widget/pulls/42"
+    paths = [request.url.path for request in requests]
+    if final_response:
+        assert paths[0] == paths[-1] == pull_path
+        assert paths.count(pull_path) == 2
+    else:
+        assert paths == [pull_path]
+
+
+@pytest.mark.parametrize("field", ["base", "head", "number"])
+def test_incomplete_initial_pull_identity_stops_before_related_requests(field: str) -> None:
+    payload = _pull_payload()
+    if field == "number":
+        del payload[field]
+    else:
+        del payload[field]["sha"]
+    transport, requests = pagination_transport(pull_payloads=[payload])
+
+    with pytest.raises(GitHubIngestionError, match="malformed pull request metadata"):
+        GitHubClient(transport=transport).fetch_pull_request(PR_URL)
+
+    assert [request.url.path for request in requests] == ["/repos/acme/widget/pulls/42"]
+
+
+def test_pull_snapshot_uses_canonical_url_for_the_requested_pr() -> None:
+    payload = _pull_payload()
+    payload["html_url"] = "https://github.com/acme/widget/pull/43"
+    transport, _ = pagination_transport(pull_payload=payload)
+
+    snapshot = GitHubClient(transport=transport).fetch_pull_request(f"{PR_URL}/?view=all")
+
+    assert snapshot.pr_number == 42
+    assert snapshot.html_url == PR_URL
+
+
+def test_malformed_initial_pull_json_raises_an_ingestion_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/repos/acme/widget/pulls/42"
+        return httpx.Response(200, content=b"{")
+
+    with pytest.raises(GitHubIngestionError, match="malformed pull request metadata"):
+        GitHubClient(transport=httpx.MockTransport(handler)).fetch_pull_request(PR_URL)
+
+
 def test_movement_after_paginated_files_is_rejected() -> None:
     first_page = [{"filename": "src/first.py", "patch": "@@ -1 +1 @@\n+first"}]
     second_page = [{"filename": "src/second.py", "patch": "@@ -1 +1 @@\n+second"}]
@@ -181,12 +236,12 @@ def paged_transport() -> httpx.MockTransport:
                         {
                             "filename": "src/first.py",
                             "status": "modified",
-                            "patch": "@@ -1 +1 @@\n+first",
+                            "patch": "@@ -0,0 +1 @@\n+first",
                         },
                         {
                             "filename": "src/second.py",
                             "status": "modified",
-                            "patch": "@@ -1 +1 @@\n+second",
+                            "patch": "@@ -0,0 +1 @@\n+second",
                         },
                     ],
                 }
@@ -197,7 +252,7 @@ def paged_transport() -> httpx.MockTransport:
                     {
                         "filename": "src/first.py",
                         "status": "modified",
-                        "patch": "@@ -1 +1 @@\n+first",
+                        "patch": "@@ -0,0 +1 @@\n+first",
                     }
                 ],
                 headers={
@@ -213,7 +268,7 @@ def paged_transport() -> httpx.MockTransport:
                     {
                         "filename": "src/second.py",
                         "status": "modified",
-                        "patch": "@@ -1 +1 @@\n+second",
+                        "patch": "@@ -0,0 +1 @@\n+second",
                     }
                 ]
             )
@@ -225,7 +280,9 @@ def paged_transport() -> httpx.MockTransport:
             return response({"state": "success"})
         if path == "/repos/acme/widget/contents/src/export.py":
             content = base64.b64encode(b"def export_csv(rows):\n    return rows\n").decode()
-            return response({"type": "file", "encoding": "base64", "content": content})
+            return response({
+                "type": "file", "path": "src/export.py", "encoding": "base64", "content": content,
+            })
         return httpx.Response(404, json={"message": path})
 
     return httpx.MockTransport(handler)
@@ -290,7 +347,7 @@ def test_pagination_accepts_github_numeric_repository_canonical_path(
         {
             "filename": "src/second.py",
             "status": "modified",
-            "patch": "@@ -1 +1 @@\n+second",
+            "patch": "@@ -0,0 +1 @@\n+second",
         }
         if collection == "files"
         else {
@@ -552,7 +609,7 @@ def test_file_ingestion_stops_after_smallest_observed_overflow() -> None:
         {
             "filename": f"src/{index:03d}.py",
             "status": "modified",
-            "patch": f"@@ -1 +1 @@\n+value = {index}",
+            "patch": f"@@ -0,0 +1 @@\n+value = {index}",
         }
         for index in range(3)
     ]
@@ -572,6 +629,75 @@ def test_file_ingestion_stops_after_smallest_observed_overflow() -> None:
     )
     file_requests = [request for request in requests if request.url.path.endswith("/files")]
     assert [request.url.params.get("page") for request in file_requests] == [None]
+
+    result = retrieve_evidence_with_diagnostics(
+        snapshot,
+        [Criterion(criterion_id="AC-01", text="Track `value`")],
+        unchanged_files=[RetrievedFile(
+            path="src/002.py",
+            content="value = 2\n",
+            commit_sha=snapshot.head_sha,
+            retrieval_reason="Explicit full-file candidate at the reviewed head",
+        )],
+    )
+    assert [(item.file_path, item.source_scope) for item in result.evidence] == [
+        ("src/000.py", EvidenceSourceScope.CHANGED_FILE),
+    ]
+    diagnostic, = result.diagnostics
+    assert diagnostic.searched_paths == ["src/000.py"]
+    assert diagnostic.unchanged_candidate_file_count == 0
+    assert snapshot.changed_file_list_truncated is True
+
+
+def test_patchless_rename_origin_cannot_supply_unchanged_evidence() -> None:
+    files = [
+        {
+            "filename": "src/retained.py",
+            "status": "modified",
+            "patch": "@@ -0,0 +1 @@\n+value = 1",
+        },
+        {
+            "filename": "src/renamed.py",
+            "previous_filename": "src/old.py",
+            "status": "renamed",
+            "additions": 0,
+            "deletions": 0,
+            "changes": 0,
+        },
+    ]
+    transport, _ = pagination_transport(file_pages={1: files})
+    snapshot = GitHubClient(transport=transport).fetch_pull_request(PR_URL)
+    assert snapshot.ingestion_state.value == "partial"
+    assert not snapshot.changed_file_list_truncated
+    assert snapshot.skipped_files == ["src/renamed.py"]
+
+    result = retrieve_evidence_with_diagnostics(
+        snapshot,
+        [Criterion(criterion_id="AC-01", text="Track `value`")],
+        unchanged_files=[
+            RetrievedFile(
+                path="src/old.py",
+                content="value = 2\n",
+                commit_sha=snapshot.head_sha,
+                retrieval_reason="Requested candidate path",
+            ),
+            RetrievedFile(
+                path="src/untouched.py",
+                content="value = 3\n",
+                commit_sha=snapshot.head_sha,
+                retrieval_reason="Requested candidate path",
+            ),
+        ],
+    )
+
+    assert {(item.file_path, item.source_scope) for item in result.evidence} == {
+        ("src/retained.py", EvidenceSourceScope.CHANGED_FILE),
+        ("src/untouched.py", EvidenceSourceScope.UNCHANGED_CANDIDATE),
+    }
+    diagnostic, = result.diagnostics
+    assert diagnostic.searched_paths == ["src/retained.py", "src/untouched.py"]
+    assert diagnostic.unchanged_candidate_file_count == 1
+    assert snapshot.skipped_previous_paths == ["src/old.py"]
 
 
 def test_commit_ingestion_is_bounded_and_preserves_source_order() -> None:
@@ -602,12 +728,12 @@ def test_paginated_files_and_commits_keep_github_order() -> None:
     first_file = {
         "filename": "src/first.py",
         "status": "modified",
-        "patch": "@@ -1 +1 @@\n+first",
+        "patch": "@@ -0,0 +1 @@\n+first",
     }
     second_file = {
         "filename": "src/second.py",
         "status": "modified",
-        "patch": "@@ -1 +1 @@\n+second",
+        "patch": "@@ -0,0 +1 @@\n+second",
     }
     commits = [
         {
@@ -655,6 +781,42 @@ def test_candidate_file_is_bounded_and_anchored_to_head_sha() -> None:
     assert candidates[0].content.startswith("def export_csv")
 
 
+def test_optional_candidate_fetch_keeps_files_before_and_after_a_missing_path() -> None:
+    paths = ["src/first.py", "src/absent.py", "src/last.py"]
+    observed: list[tuple[str, list[tuple[str, str]]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/repos/acme/widget/contents/")
+        observed.append((path, request.url.params.multi_items()))
+        if path == "src/absent.py":
+            return httpx.Response(404, json={"message": "Not found"})
+        content = base64.b64encode(b"value = 1\n").decode()
+        return httpx.Response(
+            200, json={"type": "file", "path": path, "encoding": "base64", "content": content},
+        )
+
+    client = GitHubClient(transport=httpx.MockTransport(handler))
+    with pytest.raises(PullRequestNotFound):
+        client.fetch_candidate_files("acme/widget", HEAD_SHA, paths)
+    assert observed == [(path, [("ref", HEAD_SHA)]) for path in paths[:2]]
+    observed.clear()
+
+    candidates = client.fetch_candidate_files("acme/widget", HEAD_SHA, paths, allow_missing=True)
+
+    assert observed == [(path, [("ref", HEAD_SHA)]) for path in paths]
+    assert [(file.path, file.commit_sha, file.content) for file in candidates] == [
+        ("src/first.py", HEAD_SHA, "value = 1\n"),
+        ("src/last.py", HEAD_SHA, "value = 1\n"),
+    ]
+
+
+def test_optional_candidate_fetch_still_rejects_other_http_errors() -> None:
+    client = GitHubClient(transport=httpx.MockTransport(lambda request: httpx.Response(503)))
+
+    with pytest.raises(GitHubIngestionError, match="HTTP 503"):
+        client.fetch_candidate_files("acme/widget", HEAD_SHA, ["src/export.py"], allow_missing=True)
+
+
 def test_empty_candidate_request_needs_no_commit_anchor() -> None:
     client = GitHubClient(transport=paged_transport())
 
@@ -689,7 +851,7 @@ def test_candidate_file_encodes_path_and_transmits_exact_head_ref(
         content = base64.b64encode(b"candidate = True\n").decode()
         return httpx.Response(
             200,
-            json={"type": "file", "encoding": "base64", "content": content},
+            json={"type": "file", "path": path, "encoding": "base64", "content": content},
         )
 
     client = GitHubClient(transport=httpx.MockTransport(handler))
@@ -735,6 +897,98 @@ def test_candidate_file_rejects_response_not_anchored_to_request() -> None:
 
     with pytest.raises(GitHubIngestionError, match="not anchored to the requested path and SHA"):
         client.fetch_candidate_files("acme/widget", HEAD_SHA, ["src/export.py"])
+
+
+def test_optional_candidate_fetch_does_not_skip_an_unanchored_404() -> None:
+    class UnanchoredMissingCandidateClient(GitHubClient):
+        def _get(self, path: str, *, params: dict[str, str] | None = None) -> httpx.Response:
+            return httpx.Response(
+                404, request=httpx.Request("GET", f"https://api.github.com{path}?ref={'c' * 40}"),
+            )
+
+    client = UnanchoredMissingCandidateClient()
+    with pytest.raises(GitHubIngestionError, match="not anchored to the requested path and SHA"):
+        client.fetch_candidate_files("acme/widget", HEAD_SHA, ["src/export.py"], allow_missing=True)
+
+
+@pytest.mark.parametrize(
+    "path_fields", [{}, {"path": "src/other.py"}, {"path": "src/Export.py"}, {"path": None}],
+)
+@pytest.mark.parametrize("allow_missing", [False, True])
+def test_candidate_response_must_identify_the_requested_file(
+    path_fields: dict[str, str | None], allow_missing: bool,
+) -> None:
+    payload = {
+        "type": "file",
+        "encoding": "base64",
+        "content": base64.b64encode(b"export_csv()\n").decode(),
+        **path_fields,
+    }
+    client = GitHubClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    )
+
+    with pytest.raises(GitHubIngestionError, match="does not identify the requested file"):
+        client.fetch_candidate_files(
+            "acme/widget", HEAD_SHA, ["src/export.py"], allow_missing=allow_missing
+        )
+
+
+@pytest.mark.parametrize(
+    ("metadata", "diagnostic"),
+    [
+        ({"size": 6}, "declared byte size"),
+        ({"sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"}, "declared blob SHA"),
+    ],
+    ids=["size", "blob-sha"],
+)
+def test_candidate_response_rejects_contradictory_content_metadata(
+    metadata: dict[str, int | str], diagnostic: str,
+) -> None:
+    path = "src/export.py"
+    payload = {
+        "type": "file",
+        "path": path,
+        "encoding": "base64",
+        "content": base64.b64encode("caf\u00e9\r\n".encode()).decode(),
+        **metadata,
+    }
+    client = GitHubClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    )
+
+    with pytest.raises(GitHubIngestionError, match=diagnostic):
+        client.fetch_candidate_files("acme/widget", HEAD_SHA, [path], allow_missing=True)
+
+
+@pytest.mark.parametrize(
+    ("content", "size", "blob_sha"),
+    [
+        ("caf\u00e9\r\n", 7, "c0631715d745523f80b7e7aedb7ec53df9268442"),
+        ("", 0, "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"),
+    ],
+    ids=["utf8-crlf", "empty"],
+)
+def test_candidate_response_accepts_matching_byte_size_and_git_blob_sha(
+    content: str, size: int, blob_sha: str,
+) -> None:
+    path = "src/export.py"
+    payload = {
+        "type": "file",
+        "path": path,
+        "encoding": "base64",
+        "content": base64.b64encode(content.encode()).decode(),
+        "size": size,
+        "sha": blob_sha,
+    }
+    client = GitHubClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)),
+        max_candidate_bytes=7,
+    )
+
+    candidate, = client.fetch_candidate_files("acme/widget", HEAD_SHA, [path])
+
+    assert (candidate.path, candidate.commit_sha, candidate.content) == (path, HEAD_SHA, content)
 
 
 @pytest.mark.parametrize(

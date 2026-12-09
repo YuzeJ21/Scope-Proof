@@ -407,7 +407,8 @@ def parse_junit_artifact(artifact_bytes: bytes) -> ParsedJUnitArtifact:
     all_cases = [item for suite in suites for item in suite.test_cases]
     totals = _totals_for_cases(all_cases)
     if root_name == "testsuites":
-        declared_mismatch = declared_mismatch or _declared_counts_differ(root, totals)
+        root_mismatch = _declared_counts_differ(root, totals)
+        declared_mismatch = declared_mismatch or root_mismatch
     warnings: list[str] = []
     if discarded:
         warnings.append(_DISCARDED_WARNING)

@@ -8,7 +8,7 @@ import re
 import stat
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -109,6 +109,23 @@ class JsonReviewStore:
 
     def __init__(self, directory: Path) -> None:
         self.directory = directory
+
+    def require_export_destination(self, output: Path) -> None:
+        """Keep named JSON exports out of the store's record namespace."""
+        if not output.name.casefold().endswith(".json"):
+            return
+        if os.path.abspath(output.parent) != os.path.abspath(self.directory):
+            try:
+                if not output.parent.samefile(self.directory):
+                    return
+            except (FileNotFoundError, NotADirectoryError):
+                return
+        if os.path.lexists(output):
+            raise FileExistsError(f"output already exists: {output}")
+        raise ValueError(
+            "The top level of the review store is reserved for saved review records. "
+            "Choose a subfolder or another directory for JSON output."
+        )
 
     def _require_safe_directory(self) -> None:
         if ".." in self.directory.parts:
@@ -316,18 +333,25 @@ class JsonReviewStore:
             yield self.load(validated_id)
 
     @contextmanager
+    def locked_review_ids(self, review_ids: Sequence[str]) -> Iterator[tuple[str, ...]]:
+        """Hold each requested review's mutation lock in sorted order without loading records."""
+
+        unique_ids = tuple(sorted({self._validate_review_id(item) for item in review_ids}))
+        with ExitStack() as stack:
+            for review_id in unique_ids:
+                stack.enter_context(self._mutation_lock(review_id))
+            yield unique_ids
+
+    @contextmanager
     def locked_load_many(
         self, review_ids: Sequence[str]
     ) -> Iterator[tuple[ReviewState, ...]]:
         """Yield validated records from one deadlock-safe mutation snapshot."""
 
-        validated_ids = tuple(self._validate_review_id(item) for item in review_ids)
-        unique_ids = sorted(set(validated_ids))
-        with ExitStack() as stack:
-            for review_id in unique_ids:
-                stack.enter_context(self._mutation_lock(review_id))
+        requested_ids = tuple(review_ids)
+        with self.locked_review_ids(requested_ids) as unique_ids:
             states = {review_id: self.load(review_id) for review_id in unique_ids}
-            yield tuple(states[review_id] for review_id in validated_ids)
+            yield tuple(states[review_id] for review_id in requested_ids)
 
     def _save_unlocked(self, validated: ReviewState) -> Path:
         """Replace one validated record while its mutation lock is already held."""
@@ -344,12 +368,26 @@ class JsonReviewStore:
         serialized_bytes = serialized.encode("utf-8")
         if len(serialized_bytes) > MAX_SAVED_RECORD_BYTES:
             raise ValueError("saved review record exceeds the byte limit")
-        with tempfile.NamedTemporaryFile(
-            "wb", dir=self.directory, prefix=f".{target.stem}-", delete=False
-        ) as handle:
-            temporary = Path(handle.name)
-            handle.write(serialized_bytes)
-        temporary.replace(target)
+        temporary: Path | None = None
+        temporary_identity: tuple[int, int] | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "wb", dir=self.directory, prefix=f".{target.stem}-", delete=False
+            ) as handle:
+                temporary = Path(handle.name)
+                opened = os.fstat(handle.fileno())
+                temporary_identity = (opened.st_dev, opened.st_ino)
+                handle.write(serialized_bytes)
+            temporary.replace(target)
+        except BaseException:
+            if temporary is not None and temporary_identity is not None:
+                with suppress(OSError):
+                    candidate = temporary.lstat()
+                    if stat.S_ISREG(candidate.st_mode) and (
+                        candidate.st_dev, candidate.st_ino,
+                    ) == temporary_identity:
+                        temporary.unlink()
+            raise
         return target
 
     def save(

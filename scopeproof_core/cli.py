@@ -97,6 +97,7 @@ from scopeproof_core.schemas.models import (
     normalize_public_https_source_uri,
     require_verified_public_origin,
 )
+from scopeproof_core.schemas.strict_json import require_unique_json_fields
 from scopeproof_core.storage.atomic_files import (
     atomic_create_text,
     atomic_create_text_with_receipt,
@@ -154,12 +155,12 @@ def _criteria_from_text(source_text: str) -> list[Criterion]:
 def _criteria_for_args(args: argparse.Namespace, source_text: str) -> list[Criterion]:
     if args.criteria is None:
         return _criteria_from_text(source_text)
-    document = NormalizedCriteriaDocument.model_validate_json(
-        _read_bounded_regular_file(
-            Path(args.criteria), max_bytes=MAX_CRITERIA_DOCUMENT_BYTES,
-            label="normalized criteria document",
-        )
+    payload = _read_bounded_regular_file(
+        Path(args.criteria), max_bytes=MAX_CRITERIA_DOCUMENT_BYTES,
+        label="normalized criteria document",
     )
+    require_unique_json_fields(payload, artifact="criteria artifact")
+    document = NormalizedCriteriaDocument.model_validate_json(payload)
     return document.criteria_for_source(source_text)
 
 
@@ -217,6 +218,10 @@ def _build_bundle(
 
 def _review(args: argparse.Namespace) -> int:
     report_target = _report_target(args.report)
+    storage_dir = Path(args.storage_dir)
+    store = JsonReviewStore(storage_dir)
+    if report_target is not None:
+        store.require_export_destination(report_target[0])
     requirements_path = Path(args.requirements)
     source_text = read_exact_utf8_text(requirements_path)
     criteria = _criteria_for_args(args, source_text)
@@ -303,8 +308,6 @@ def _review(args: argparse.Namespace) -> int:
         report_path, renderer = report_target
         report_receipt = atomic_create_text_with_receipt(report_path, renderer(state))
         metadata["report"] = str(report_path)
-    storage_dir = Path(args.storage_dir)
-    store = JsonReviewStore(storage_dir)
     try:
         path = store.save(state)
     except BaseException as save_error:
@@ -413,6 +416,15 @@ def _mutation_metadata(
     )
 
 
+def _require_criteria_revision(state: ReviewState, expected_revision: int) -> None:
+    active_revision = state.criteria_revision.number
+    if expected_revision != active_revision:
+        raise ValueError(
+            "The saved criteria revision differs from the requested revision. "
+            f"Reopen the review and supply --criteria-revision {active_revision}."
+        )
+
+
 def _resolve(args: argparse.Namespace) -> int:
     """Append one validated human criterion resolution to a saved review."""
 
@@ -428,6 +440,7 @@ def _resolve(args: argparse.Namespace) -> int:
     )
 
     def transition(state: ReviewState) -> ReviewState:
+        _require_criteria_revision(state, args.criteria_revision)
         if state.bundle is None:
             raise ValueError("Run a confirmed analysis before recording a resolution")
         criterion_by_id = {
@@ -472,6 +485,7 @@ def _verify_runtime(args: argparse.Namespace) -> int:
     )
 
     def transition(state: ReviewState) -> ReviewState:
+        _require_criteria_revision(state, args.criteria_revision)
         evidence = RuntimeEvidence(
             runtime_evidence_id=runtime_id,
             repository=state.review.repository,
@@ -500,6 +514,7 @@ def _scope_file(args: argparse.Namespace) -> int:
     event_id = str(uuid4())
 
     def transition(state: ReviewState) -> ReviewState:
+        _require_criteria_revision(state, args.criteria_revision)
         decision = FileScopeDecision(
             event_id=event_id,
             review_id=state.review.review_id,
@@ -531,10 +546,12 @@ def _final_acceptance(args: argparse.Namespace) -> int:
         comment=_read_optional_comment(args.comment_file),
         reviewer=args.reviewer.strip(),
     )
-    updated, path = store.mutate(
-        args.review_id,
-        lambda state: append_resolution(state, event),
-    )
+
+    def transition(state: ReviewState) -> ReviewState:
+        _require_criteria_revision(state, args.criteria_revision)
+        return append_resolution(state, event)
+
+    updated, path = store.mutate(args.review_id, transition)
     print(_mutation_metadata(updated, path, event.event_id).model_dump_json())
     return 0
 
@@ -556,6 +573,7 @@ def _compare(args: argparse.Namespace) -> int:
             output_path = Path(args.output)
             if output_path.exists():
                 raise FileExistsError(f"comparison output already exists: {output_path}")
+            store.require_export_destination(output_path)
             if not output_path.parent.is_dir():
                 raise FileNotFoundError(
                     f"comparison output directory does not exist: {output_path.parent}"
@@ -621,8 +639,9 @@ def _import_junit(args: argparse.Namespace) -> int:
         label="JUnit mapping",
     )
     try:
+        require_unique_json_fields(mapping_bytes, artifact="JUnit mapping document")
         mapping = JUnitMappingDocument.model_validate_json(mapping_bytes)
-    except ValidationError:
+    except ValueError:
         raise ValueError("JUnit mapping document is invalid") from None
     artifact_bytes = _read_bounded_junit_artifact(Path(args.artifact))
     if sha256(artifact_bytes).hexdigest() != mapping.artifact_sha256:
@@ -632,6 +651,7 @@ def _import_junit(args: argparse.Namespace) -> int:
 
     def transition(state: ReviewState) -> ReviewState:
         nonlocal imported
+        _require_criteria_revision(state, args.criteria_revision)
         imported = build_junit_evidence_import(
             state,
             artifact_bytes,
@@ -664,9 +684,9 @@ def _import_junit(args: argparse.Namespace) -> int:
 def _validate_action_evidence(args: argparse.Namespace) -> int:
     """Validate owner-supplied external Action evidence without contacting GitHub."""
 
-    record = ActionValidationRecord.model_validate_json(
-        Path(args.record).read_text(encoding="utf-8")
-    )
+    payload = Path(args.record).read_text(encoding="utf-8")
+    require_unique_json_fields(payload, artifact="Action evidence record")
+    record = ActionValidationRecord.model_validate_json(payload)
     print(json.dumps(record.model_dump(mode="json"), indent=2, sort_keys=True))
     return 0
 
@@ -820,6 +840,15 @@ def _owner_rehearsal_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_criteria_revision_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--criteria-revision",
+        type=int,
+        default=1,
+        help="Expected saved criteria revision from scopeproof history. Defaults to 1.",
+    )
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="scopeproof", description=__doc__)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -877,6 +906,7 @@ def _parser() -> argparse.ArgumentParser:
     delete.set_defaults(handler=_delete)
     resolve = commands.add_parser("resolve", help="Record one human criterion decision")
     resolve.add_argument("review_id")
+    _add_criteria_revision_argument(resolve)
     resolve.add_argument("--criterion-id", required=True)
     resolve.add_argument(
         "--decision",
@@ -896,6 +926,7 @@ def _parser() -> argparse.ArgumentParser:
         "scope-file", help="Record a reviewer decision for one uncited changed file"
     )
     scope_file.add_argument("review_id")
+    _add_criteria_revision_argument(scope_file)
     scope_file.add_argument("--head-sha", required=True)
     scope_file.add_argument("--path", required=True)
     scope_file.add_argument(
@@ -913,6 +944,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     verify_runtime.add_argument("review_id")
     verify_runtime.add_argument("--criterion-id", required=True)
+    _add_criteria_revision_argument(verify_runtime)
     verify_runtime.add_argument(
         "--level",
         required=True,
@@ -932,6 +964,7 @@ def _parser() -> argparse.ArgumentParser:
         help="Record or revoke final human acceptance",
     )
     final_acceptance.add_argument("review_id")
+    _add_criteria_revision_argument(final_acceptance)
     final_action = final_acceptance.add_mutually_exclusive_group(required=True)
     final_action.add_argument("--accept", action="store_true", dest="accept")
     final_action.add_argument("--revoke", action="store_false", dest="accept")
@@ -957,6 +990,7 @@ def _parser() -> argparse.ArgumentParser:
         help="Append mapped external JUnit results to one exact-head saved review",
     )
     import_junit.add_argument("review_id")
+    _add_criteria_revision_argument(import_junit)
     import_junit.add_argument("artifact", help="Explicit local JUnit XML file")
     import_junit.add_argument("--mapping", required=True, help="Strict mapping JSON file")
     import_junit.add_argument("--importer", required=True, help="Asserted importer identity")

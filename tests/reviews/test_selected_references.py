@@ -132,6 +132,51 @@ def test_unchanged_source_handles_crlf_without_reinterpreting_embedded_or_final_
     ]
 
 
+def test_truncated_changed_file_list_withholds_unchanged_references_only():
+    _, original = source_state()
+    snapshot = original.model_copy(update={
+        "ingestion_state": IngestionState.PARTIAL,
+        "skipped_files": ["src/uninspected.py"],
+    })
+    state = new_review_state(build_review(snapshot, load_demo_labels()))
+    unchanged = [
+        RetrievedFile(
+            path="src/helper.py",
+            content="helper()",
+            commit_sha=snapshot.head_sha,
+            retrieval_reason="Already ingested fixture",
+        ),
+    ]
+    module = api()
+    changed_lines = module.selectable_reference_lines(state, snapshot)
+    assert [(line.file_path, line.line_number) for line in changed_lines] == [
+        ("src/export.py", 10), ("src/export.py", 11),
+    ]
+    page = module.selectable_reference_page(
+        state, snapshot,
+        source_scope=EvidenceSourceScope.UNCHANGED_CANDIDATE,
+        file_path=unchanged[0].path, unchanged_files=unchanged,
+    )
+    selected, = page.lines
+    assert selected.excerpt == "helper()"
+
+    truncated = snapshot.model_copy(update={"changed_file_list_truncated": True})
+    truncated_state = new_review_state(build_review(truncated, load_demo_labels()))
+    before = truncated_state.model_dump_json()
+    assert module.selectable_reference_lines(truncated_state, truncated, unchanged) == changed_lines
+    with pytest.raises(ValueError, match="source or page is unavailable"):
+        module.selectable_reference_page(
+            truncated_state, truncated,
+            source_scope=selected.source_scope,
+            file_path=selected.file_path, unchanged_files=unchanged,
+        )
+    with pytest.raises(ValueError, match="available exact-head source line"):
+        append(truncated_state, truncated, selected=selected, unchanged_files=unchanged)
+    assert truncated_state.model_dump_json() == before
+    updated = append(truncated_state, truncated, selected=changed_lines[0])
+    assert updated.bundle.reviewer_selected_references[0].file_path == "src/export.py"
+
+
 @pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\f", "\v", "\x85", "\r"])
 def test_changed_source_with_ambiguous_raw_patch_cannot_supply_exact_references(separator):
     from scopeproof_core.github.client import _parse_patch

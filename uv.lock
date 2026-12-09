@@ -1317,6 +1317,11 @@ dev = [
     { name = "pytest-cov" },
     { name = "ruff" },
 ]
+pilot = [
+    { name = "starlette" },
+    { name = "streamlit" },
+    { name = "uvicorn" },
+]
 research = [
     { name = "pyarrow" },
 ]
@@ -1332,9 +1337,12 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.0.3,<10" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=6,<7" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.5,<1" },
+    { name = "starlette", marker = "extra == 'pilot'", specifier = "==1.3.1" },
+    { name = "streamlit", marker = "extra == 'pilot'", specifier = "==1.66.1" },
     { name = "streamlit", specifier = ">=1.66.1,<2" },
+    { name = "uvicorn", marker = "extra == 'pilot'", specifier = "==0.51.0" },
 ]
-provides-extras = ["dev", "research"]
+provides-extras = ["dev", "pilot", "research"]
 
 [[package]]
 name = "six"

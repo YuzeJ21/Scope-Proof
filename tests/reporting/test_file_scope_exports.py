@@ -9,6 +9,8 @@ from scopeproof_core.demo import build_review_from_paths
 from scopeproof_core.gates.evaluator import evaluate_gate
 from scopeproof_core.reporting.exporters import export_csv, export_html, export_markdown
 from scopeproof_core.schemas.models import FileScopeDecision, GateVerdict
+from scopeproof_core.storage.json_store import JsonReviewStore
+from tests.reviews.test_file_scope_lifecycle import scope_state
 
 
 def scope_bundle():
@@ -67,3 +69,37 @@ def test_unknown_historical_inventory_is_visible_in_exports() -> None:
     assert "unknown legacy inventory" in export_html(bundle)
     row = next(csv.DictReader(io.StringIO(export_csv(bundle))))
     assert row["changed_file_inventory_state"] == "unknown legacy inventory"
+
+
+def test_csv_cites_only_finding_evidence_when_reopening_a_saved_candidate_pool(tmp_path) -> None:
+    state = scope_state()
+    bundle = state.bundle
+    assert bundle is not None
+    cited = bundle.evidence[0]
+    uncited = cited.model_copy(update={
+        "evidence_id": "EV-UNCITED",
+        "file_path": "src/auth.py",
+        "permalink": (
+            "https://github.com/scopeproof/bench/blob/head-scope-001/src/auth.py#L10-L10"
+        ),
+    })
+    bundle.evidence.append(uncited)
+    bundle.retrieval_diagnostics = []
+    store = JsonReviewStore(tmp_path / "reviews")
+    path = store.save(state)
+    original = path.read_bytes()
+
+    reopened = store.load(state.review.review_id)
+    assert reopened.bundle is not None
+    assert [item.evidence_id for item in reopened.bundle.evidence] == [
+        cited.evidence_id, uncited.evidence_id,
+    ]
+    row = next(csv.DictReader(io.StringIO(export_csv(reopened))))
+    assert row["criterion_id"] == cited.criterion_id
+    assert row["evidence_count"] == "1"
+    assert [item["evidence_id"] for item in json.loads(row["candidate_evidence"])] == [
+        cited.evidence_id,
+    ]
+    assert json.loads(row["evidence_links"]) == [cited.permalink]
+    assert json.loads(row["unresolved_changed_paths"]) == [uncited.file_path]
+    assert path.read_bytes() == original

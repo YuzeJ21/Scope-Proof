@@ -7,7 +7,6 @@ import html
 import io
 import json
 import string
-from collections import defaultdict
 
 from scopeproof_core.gates.evaluator import unresolved_changed_file_paths
 from scopeproof_core.gates.guidance import gate_guidance
@@ -1239,10 +1238,10 @@ def export_markdown(bundle: ExportableReview) -> str:
         "",
         "| Field | Confirmed snapshot |",
         "|---|---|",
-        f"| Source reference | {_render_markdown_code(provenance.source_uri)} |",
+        f"| Source reference | {_escape_markdown_text(provenance.source_uri)} |",
         "| Revision | "
         + (
-            _render_markdown_code(provenance.source_revision)
+            _escape_markdown_text(provenance.source_revision)
             if provenance.source_revision is not None
             else "Not supplied"
         )
@@ -1250,7 +1249,7 @@ def export_markdown(bundle: ExportableReview) -> str:
         f"| Source-text SHA-256 | {_render_markdown_code(provenance.source_text_sha256)} |",
         "| Normalized-criteria SHA-256 | "
         f"{_render_markdown_code(provenance.normalized_criteria_sha256)} |",
-        f"| Confirmed by | {_render_markdown_code(provenance.confirmed_by)} |",
+        f"| Confirmed by | {_escape_markdown_text(provenance.confirmed_by)} |",
         f"| Confirmed at (UTC) | {_render_markdown_code(_provenance_timestamp(provenance))} |",
         "",
         *(
@@ -1435,6 +1434,7 @@ def export_markdown(bundle: ExportableReview) -> str:
                     f"result: {_escape_markdown_text(item.result)}; "
                     f"reviewer: {_escape_markdown_text(item.reviewer)}; "
                     f"level: {_escape_markdown_text(item.evidence_level.value)}",
+                    f"  - Recorded at: {_render_markdown_code(item.timestamp.isoformat())}",
                     "  - Limitations: "
                     f"{_escape_markdown_text(', '.join(item.limitations) or 'None recorded')}",
                 ]
@@ -1544,9 +1544,7 @@ def export_csv(bundle: ExportableReview) -> str:
     diagnostic_by_id = {
         diagnostic.criterion_id: diagnostic for diagnostic in bundle.retrieval_diagnostics
     }
-    evidence_by_criterion: dict[str, list[EvidenceItem]] = defaultdict(list)
-    for item in bundle.evidence:
-        evidence_by_criterion[item.criterion_id].append(item)
+    evidence_by_id = {item.evidence_id: item for item in bundle.evidence}
 
     fieldnames = [
         "review_id",
@@ -1595,6 +1593,7 @@ def export_csv(bundle: ExportableReview) -> str:
         "requirements_source_text",
         "verdict",
         "review_status",
+        "recorded_final_acceptance",
         "criterion_id",
         "criterion",
         "criterion_source",
@@ -1645,15 +1644,24 @@ def export_csv(bundle: ExportableReview) -> str:
         }.items()
     }
     fieldnames.extend(gate_context)
-    fieldnames.append("junit_import_audit")
+    fieldnames.extend(("junit_import_audit", "manual_verification_gap"))
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=fieldnames, lineterminator="\r\n")
     writer.writeheader()
     coverage_by_id = {row.criterion_id: row for row in criterion_coverage_rows(bundle)}
     scope_status, changed_paths, unresolved_paths = _scope_summary(bundle)
+    below_required = set(below_required_manual_verification_ids(bundle))
     for criterion in bundle.criteria:
         finding = finding_by_id[criterion.criterion_id]
+        candidates = [evidence_by_id[item_id] for item_id in finding.evidence_ids]
         resolution = resolution_by_id.get(criterion.criterion_id)
+        manual_verification_gap = None
+        if criterion.criterion_id in below_required:
+            assert resolution is not None and resolution.claimed_evidence_level is not None
+            manual_verification_gap = {
+                "recorded_evidence_level": resolution.claimed_evidence_level.value,
+                "required_evidence_level": criterion.required_evidence_level.value,
+            }
         coverage = coverage_by_id[criterion.criterion_id]
         runtime_items = [
             item for item in bundle.runtime_evidence if item.criterion_id == criterion.criterion_id
@@ -1752,6 +1760,7 @@ def export_csv(bundle: ExportableReview) -> str:
                 "requirements_source_text": _csv_text(bundle.source_text),
                 "verdict": bundle.gate.verdict.value,
                 "review_status": review_status_label(bundle.gate.verdict),
+                "recorded_final_acceptance": json.dumps(bundle.review.final_acceptance),
                 "criterion_id": _csv_text(criterion.criterion_id),
                 "criterion": _csv_text(criterion.text),
                 "criterion_source": criterion.criterion_source.value,
@@ -1768,7 +1777,7 @@ def export_csv(bundle: ExportableReview) -> str:
                             "level": item.evidence_level.value,
                             "boundary": _candidate_evidence_label(item),
                         }
-                        for item in evidence_by_criterion[criterion.criterion_id]
+                        for item in candidates
                     ],
                     ensure_ascii=False,
                 ),
@@ -1776,7 +1785,7 @@ def export_csv(bundle: ExportableReview) -> str:
                 "evidence_count": len(finding.evidence_ids),
                 "concern": _csv_text(finding.reason),
                 "evidence_links": json.dumps(
-                    [item.permalink for item in evidence_by_criterion[criterion.criterion_id]],
+                    [item.permalink for item in candidates],
                     ensure_ascii=False,
                 ),
                 "retrieval_diagnostic": json.dumps(
@@ -1913,6 +1922,7 @@ def export_csv(bundle: ExportableReview) -> str:
                     for corrections in [junit_mapping_correction_events(bundle, item.import_id)]
                 ], ensure_ascii=False, sort_keys=True),
                 **gate_context,
+                "manual_verification_gap": json.dumps(manual_verification_gap),
             }
         )
     return output.getvalue()

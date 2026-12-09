@@ -2,10 +2,9 @@
 
 import json
 import re
-from collections.abc import Callable
 
 from scopeproof_core.build_identity import current_core_source_identity
-from scopeproof_core.reporting.exporters import _escape_markdown_text, _render_markdown_code
+from scopeproof_core.reporting.exporters import _escape_markdown_text
 from scopeproof_core.reviews.criteria_comparison import (
     CRITERIA_COMPARISON_BOUNDARY,
     CriteriaRevisionComparison,
@@ -28,7 +27,7 @@ def export_criteria_comparison_json(report: CriteriaRevisionComparison) -> str:
 def export_criteria_comparison_markdown(report: CriteriaRevisionComparison) -> str:
     report = _validated(report)
     historical = report.selection.historical
-    code = _render_markdown_code
+    code = _literal_markdown_code
     lines = [
         "# ScopeProof Criteria Revision Changes", "", f"> {report.boundary}", "",
         f"- Owning saved record: {code(historical.review_id)}",
@@ -43,7 +42,7 @@ def export_criteria_comparison_markdown(report: CriteriaRevisionComparison) -> s
         f"- Validation ruleset: {code(report.validation_ruleset_version)}",
         f"- Validation core source: {code(report.validation_source_identity.sha256)}",
     ]
-    return "\n".join([*lines, *_requirements_lines(report, code)])
+    return "\n".join([*lines, *_requirements_lines(report)])
 
 
 def _literal_markdown_code(value: str) -> str:
@@ -51,6 +50,14 @@ def _literal_markdown_code(value: str) -> str:
     normalized = value.replace("\r", " ").replace("\n", " ")
     delimiter = "`" * (max(map(len, re.findall(r"`+", normalized)), default=0) + 1)
     return f"{delimiter} {normalized} {delimiter}"
+
+
+def _literal_source_block(source_text: str) -> str:
+    """Enclose the saved source without changing its text or line endings."""
+    longest_tilde_run = max(map(len, re.findall(r"~+", source_text)), default=0)
+    fence = "~" * max(3, longest_tilde_run + 1)
+    closing_separator = "" if source_text.endswith(("\r", "\n")) else "\n"
+    return f"{fence}\n{source_text}{closing_separator}{fence}"
 
 
 def export_saved_requirements_markdown(report: SavedRequirementsReport) -> str:
@@ -77,10 +84,11 @@ def export_saved_requirements_markdown(report: SavedRequirementsReport) -> str:
         f"- Validation ruleset: {code(RULESET_VERSION)}",
         f"- Validation core source: {code(current_core_source_identity().sha256)}",
     ]
-    return "\n".join([*lines, *_requirements_lines(report, code)])
+    return "\n".join([*lines, *_requirements_lines(report)])
 
 
-def _requirements_lines(report: RecordedCriteriaDiff, code: Callable[[str], str]) -> list[str]:
+def _requirements_lines(report: RecordedCriteriaDiff) -> list[str]:
+    code = _literal_markdown_code
     lines = [
         "", "## Recorded changes", "",
         f"- Exact source text changed: {report.source_text_changed}",
@@ -104,9 +112,7 @@ def _requirements_lines(report: RecordedCriteriaDiff, code: Callable[[str], str]
             "- Confirmation: " + ("Confirmed (asserted)" if snapshot.confirmed else "Unconfirmed"),
             "", "### Complete source text (line order preserved)", "",
         ])
-        # Escape each physical line separately, preserving blank lines and CR/LF distinctions
-        # in the exact JSON snapshot; rendered prose does not claim byte-identical whitespace.
-        lines.extend(f"> {code(line)}" for line in snapshot.source_text.splitlines())
+        lines.append(_literal_source_block(snapshot.source_text))
         lines.extend(["", "### Recorded source provenance", ""])
         if snapshot.source_provenance is None:
             lines.extend(["Not recorded; provenance remains unknown.", ""])

@@ -15,11 +15,15 @@ from scopeproof_core.schemas.models import (
     ChangedLine,
     CheckState,
     Criterion,
+    EvidenceLevel,
     EvidenceType,
+    FindingStatus,
     LineChangeType,
     PullRequestSnapshot,
+    RetrievalOutcome,
     RetrievedFile,
 )
+from scopeproof_core.verification.service import build_findings
 
 
 def r001_structural_snapshot() -> PullRequestSnapshot:
@@ -96,6 +100,53 @@ def test_retrieval_links_identifier_and_excludes_deleted_lines() -> None:
     assert evidence[0].matching_rule == "exact_identifier"
 
 
+@pytest.mark.parametrize(
+    ("required", "lookalike"),
+    [
+        ("export_csv", "_export_csv"),
+        ("_export_csv", "export_csv"),
+        ("_helper", "helper"),
+        ("export_csv", "éexport_csv"),
+        ("éexport_csv", "export_csv"),
+    ],
+)
+def test_exact_identifier_retrieval_requires_the_complete_token(
+    required: str, lookalike: str,
+) -> None:
+    criteria = [Criterion(criterion_id="AC-01", text=f"Expose `{required}` for callers")]
+    lookalike_source = changed_file(
+        "src/report.py", [(LineChangeType.ADDED, 7, f"def {lookalike}(rows):")]
+    )
+    without_match = retrieval_engine.retrieve_evidence_with_diagnostics(
+        snapshot_with_files([lookalike_source]), criteria,
+    )
+    diagnostic, = without_match.diagnostics
+    assert diagnostic.exact_identifiers == [required]
+    assert diagnostic.outcome is RetrievalOutcome.EXACT_IDENTIFIER_NOT_FOUND
+    assert without_match.evidence == []
+
+    lookalike_source.lines.append(ChangedLine(
+        change_type=LineChangeType.ADDED, line_number=8, content=f"def {required}(rows):",
+    ))
+    match = retrieval_engine.retrieve_evidence_with_diagnostics(
+        snapshot_with_files([lookalike_source]), criteria,
+    )
+    item, = match.evidence
+    assert item.line_start == 8
+    assert item.matching_rule == "exact_identifier"
+
+
+def test_underscore_placeholders_do_not_create_a_required_identifier() -> None:
+    criteria = [Criterion(criterion_id="AC-01", text="Export printable receipts ___")]
+    snapshot = snapshot_with_files([
+        changed_file("src/report.py", [(LineChangeType.ADDED, 7, "Export printable receipts")])
+    ])
+    result = retrieval_engine.retrieve_evidence_with_diagnostics(snapshot, criteria)
+
+    assert result.diagnostics[0].exact_identifiers == []
+    assert result.evidence[0].matching_rule == "keyword_overlap"
+
+
 def test_test_filename_alone_does_not_create_test_evidence() -> None:
     snapshot = snapshot_with_files(
         [
@@ -126,6 +177,33 @@ def test_matching_test_line_is_e2_candidate_evidence() -> None:
     assert evidence[0].evidence_type is EvidenceType.TEST
     assert evidence[0].evidence_level.value == "E2"
     assert "Candidate test evidence requires reviewer confirmation" in evidence[0].limitations
+
+
+@pytest.mark.parametrize("path", ["tests/README.md", "test_guide.rst", "EVALS/guide.SPEC.MD"])
+@pytest.mark.parametrize("unchanged", [False, True])
+def test_documentation_preserves_the_test_evidence_gap(path: str, unchanged: bool) -> None:
+    text = "Export printable receipts"
+    snapshot = snapshot_with_files(
+        [] if unchanged else [changed_file(path, [(LineChangeType.ADDED, 1, text)])]
+    )
+    candidates = []
+    if unchanged:
+        candidates.append(RetrievedFile(
+            path=path, content=text, commit_sha=snapshot.head_sha, retrieval_reason="Fixture",
+        ))
+    criteria = [
+        Criterion(criterion_id="AC-01", text=text, required_evidence_level=EvidenceLevel.E2)
+    ]
+
+    evidence = retrieve_evidence(snapshot, criteria, unchanged_files=candidates)
+    item, = evidence
+    finding, = build_findings(criteria, evidence, snapshot.ingestion_state)
+
+    assert item.file_path == path
+    assert item.evidence_type is EvidenceType.DOCUMENTATION
+    assert item.evidence_level is EvidenceLevel.E1
+    assert finding.status is FindingStatus.PARTIAL
+    assert finding.missing_evidence == ["Evidence at required level E2"]
 
 
 def test_path_segment_classification_is_casefolded_but_not_substring_matched() -> None:

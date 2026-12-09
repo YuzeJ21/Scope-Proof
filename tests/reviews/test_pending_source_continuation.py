@@ -8,7 +8,12 @@ from scopeproof_core.criteria.confirmation import build_criteria_source_provenan
 from scopeproof_core.gates.evaluator import evaluate_gate
 from scopeproof_core.gates.validation import validated_review_state
 from scopeproof_core.retrieval.engine import retrieve_evidence_with_diagnostics
-from scopeproof_core.reviews.lifecycle import append_resolution, confirm_criteria, revise_criteria
+from scopeproof_core.reviews.lifecycle import (
+    append_resolution,
+    confirm_criteria,
+    new_review_state,
+    revise_criteria,
+)
 from scopeproof_core.schemas.models import HumanDecision, ResolutionEvent, ReviewBundle
 from scopeproof_core.storage.json_store import JsonReviewStore
 from scopeproof_core.verification.service import build_findings
@@ -20,8 +25,11 @@ from tests.reviews.test_source_attachment import (
 )
 
 
-def pending_source(tmp_path, *, paths=()):
+def pending_source(tmp_path, *, paths=(), with_automatic_evidence=False):
     store, original, snapshot = saved_source(tmp_path)
+    if with_automatic_evidence:
+        snapshot.files[0].lines[1].content = original.criteria_revision.criteria[0].text
+        original = new_review_state(fresh_bundle(original, snapshot))
     original, candidates = unchanged_reference_state(original, snapshot, list(paths))
     original = append_resolution(
         original,
@@ -122,6 +130,24 @@ def test_atomic_fresh_analysis_preserves_identity_and_history_without_prior_cont
         assert getattr(after.bundle, field) == []
     assert store.load(original.review.review_id) == after
     assert pending.bundle is None
+
+
+def test_pending_analysis_can_recompute_an_archived_automatic_citation(tmp_path):
+    store, original, pending, snapshot, candidates = pending_source(
+        tmp_path, with_automatic_evidence=True,
+    )
+    historical_citation = original.bundle.evidence[0]
+    line = snapshot.files[0].lines[1]
+    assert historical_citation.excerpt == line.content
+    line.content = pending.criteria_revision.criteria[0].text
+    assert line.content != historical_citation.excerpt
+
+    receipt = prepare(store, pending, snapshot, candidates)
+    updated = complete(store, pending, snapshot, candidates, receipt)
+
+    assert updated.review.review_id == original.review.review_id
+    assert updated.bundle.evidence[0].excerpt == line.content
+    assert updated.analysis_history == [original.bundle]
 
 
 def changed_audit(pending):

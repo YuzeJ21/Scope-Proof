@@ -170,7 +170,7 @@ def test_csv_appends_audit_per_affected_criterion_and_preserves_retained_columns
     reader = csv.DictReader(io.StringIO(export_csv(state)))
     rows = list(reader)
 
-    assert reader.fieldnames[-1] == "junit_import_audit"
+    assert reader.fieldnames[-2:] == ["junit_import_audit", "manual_verification_gap"]
     assert [row["criterion_id"] for row in rows] == ["AC-01", "AC-02"]
     retained_columns = (
         "junit_artifact_digests", "junit_mapped_cases", "junit_evidence_boundary",

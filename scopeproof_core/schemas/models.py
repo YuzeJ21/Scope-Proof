@@ -821,9 +821,11 @@ class PullRequestSnapshot(BaseModel):
     ingestion_state: IngestionState = IngestionState.COMPLETE
     fetched_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     files: list[ChangedFile] = Field(default_factory=list)
+    changed_file_list_truncated: bool = False
     commits: list[CommitInfo] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     skipped_files: list[str] = Field(default_factory=list)
+    skipped_previous_paths: list[str] = Field(default_factory=list)
 
     @field_validator("base_sha", "head_sha")
     @classmethod
@@ -851,7 +853,10 @@ class PullRequestSnapshot(BaseModel):
         if self.check_state is not self.ci_observation.state:
             raise ValueError("check_state must agree with ci_observation.state")
         if self.ingestion_state is IngestionState.COMPLETE and (
-            self.warnings or self.skipped_files
+            self.warnings
+            or self.skipped_files
+            or self.skipped_previous_paths
+            or self.changed_file_list_truncated
         ):
             raise ValueError("complete ingestion cannot include limitations")
         return self
@@ -1121,6 +1126,19 @@ class ReviewerSelectedReference(SelectableReferenceLine):
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("selected reference timestamp must be timezone-aware")
         return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def require_derived_static_type_and_level(self) -> ReviewerSelectedReference:
+        # Saved references retain the classification recorded when they were selected.
+        from scopeproof_core.retrieval.engine import is_legacy_test_documentation_path
+
+        if not (
+            self.evidence_type is EvidenceType.TEST
+            and self.evidence_level is EvidenceLevel.E2
+            and is_legacy_test_documentation_path(self.file_path)
+        ):
+            super().require_derived_static_type_and_level()
+        return self
 
     @model_validator(mode="after")
     def require_exact_reference_provenance(self) -> ReviewerSelectedReference:

@@ -37,6 +37,7 @@ from scopeproof_core.schemas.models import (
 )
 
 _EXACT_GIT_HEAD = re.compile(r"^[0-9a-f]{40}$")
+_GITHUB_BLOB_PREFIX = re.compile(r"\Ahttps://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/blob/")
 GATE_REASON_COMPARISON_BOUNDARY = (
     "These are the reasons reported for each analysis under the installed policy. "
     "A reason may stop appearing when another condition takes priority."
@@ -442,7 +443,7 @@ class ReviewComparison(BaseModel):
                         event.criteria_revision_number, event.confirmed_criteria_sha256,
                         event.criteria_source_provenance,
                     ) != (
-                        owner.review_id, context.repository, context.pr_number, owner.head_sha,
+                        owner.review_id, owner.repository, owner.pr_number, owner.head_sha,
                         owner.criteria_revision_number,
                         owner.criteria_source_provenance.normalized_criteria_sha256,
                         owner.criteria_source_provenance,
@@ -525,6 +526,10 @@ class ReviewComparison(BaseModel):
                 (context.repository, context.pr_number) != (selected.repository, selected.pr_number)
                 or snapshot.criteria_source_provenance
                 != getattr(selected, f"{side}_criteria_source_provenance")
+                or any(
+                    reference.repository != snapshot.repository
+                    for reference in getattr(selected, side)
+                )
             ):
                 raise ValueError("decision context must match owning repository and provenance")
         old = {item.criterion_id: item.decision for item in context.previous.resolutions}
@@ -672,22 +677,26 @@ def _reference_sort_key(reference: EvidenceReference) -> tuple:
 
 
 def _exact_signature(reference: EvidenceReference) -> tuple:
+    # Only the GitHub repository slug is case-insensitive. Keep the cited file path exact.
+    permalink = _GITHUB_BLOB_PREFIX.sub(lambda match: match[0].casefold(), reference.permalink)
     return (
         reference.commit_sha,
         reference.file_path,
         reference.line_start,
         reference.line_end,
         _normalized_excerpt(reference.excerpt),
+        reference.context_excerpt,
         reference.evidence_type,
         reference.source_scope,
         reference.matching_rule,
-        reference.permalink,
+        permalink,
     )
 
 
 def _relocated_signature(reference: EvidenceReference) -> tuple:
     return (
         _normalized_excerpt(reference.excerpt),
+        reference.context_excerpt,
         reference.evidence_type,
         reference.source_scope,
         reference.matching_rule,
@@ -727,8 +736,8 @@ def _change(
     reasons = {
         EvidenceChangeKind.UNCHANGED: "Candidate reference is unchanged between the two reviews.",
         EvidenceChangeKind.MODIFIED: (
-            "Candidate excerpt changed at the same deterministic file identity; review the "
-            "current evidence before a new decision."
+            "The recorded candidate excerpt or surrounding context changed in the same file. "
+            "Review the current evidence before recording a decision."
         ),
         EvidenceChangeKind.ADDED: "Candidate appears only in the current review.",
         EvidenceChangeKind.REMOVED: "Candidate appears only in the previous review.",
@@ -995,7 +1004,7 @@ def validate_comparison_relationship(
 
     previous = validated_review_bundle(previous)
     current = validated_review_bundle(current)
-    if previous.review.repository != current.review.repository:
+    if previous.review.repository.casefold() != current.review.repository.casefold():
         raise ComparisonIncompatible(
             ComparisonRejectionReason.DIFFERENT_REPOSITORY,
             "comparison requires the same repository",

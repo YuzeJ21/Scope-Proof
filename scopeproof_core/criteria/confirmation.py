@@ -14,6 +14,7 @@ from scopeproof_core.schemas.models import (
     normalized_criteria_sha256,
     source_text_sha256,
 )
+from scopeproof_core.schemas.strict_json import require_unique_json_fields
 
 __all__ = [
     "CONSTRUCTED_DEMO_CRITERIA_SOURCE_URI",
@@ -87,9 +88,9 @@ def validate_criteria_source_confirmation(
 ) -> CriteriaSourceProvenance:
     """Validate one typed artifact against an already parsed source snapshot."""
 
-    confirmation = CriteriaSourceProvenance.model_validate_json(
-        confirmation_path.read_text(encoding="utf-8")
-    )
+    payload = confirmation_path.read_text(encoding="utf-8")
+    require_unique_json_fields(payload, artifact="criteria artifact")
+    confirmation = CriteriaSourceProvenance.model_validate_json(payload)
     if confirmation.source_text_sha256 != source_text_sha256(source_text):
         raise ValueError(
             "confirmation source_text_sha256 does not match the requirements file"

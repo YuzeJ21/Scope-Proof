@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -47,6 +48,7 @@ from scopeproof_core.schemas.models import (
     normalized_criteria_sha256,
     source_text_sha256,
 )
+from scopeproof_core.storage.json_store import JsonReviewStore
 
 
 def candidate_evidence() -> EvidenceItem:
@@ -1201,7 +1203,7 @@ def test_final_acceptance_must_be_revoked_before_invalidating_a_decision() -> No
     )
 
     with pytest.raises(
-        ValueError, match="final acceptance requires accepted current resolutions"
+        ValueError, match="Revoke final acceptance before changing a criterion decision"
     ):
         append_resolution(
             accepted,
@@ -1228,6 +1230,100 @@ def test_final_acceptance_must_be_revoked_before_invalidating_a_decision() -> No
     assert changed.review.final_acceptance is False
     assert changed.bundle is not None
     assert changed.bundle.gate.verdict is GateVerdict.BLOCKED
+
+
+def _conditionally_accepted_state() -> ReviewState:
+    exception = append_resolution(
+        initial_state(),
+        ResolutionEvent(
+            event_id="criterion-exception",
+            criterion_id="AC-01",
+            decision=HumanDecision.ACCEPTED_EXCEPTION,
+            comment="Reviewer accepted the named exception.",
+        ),
+    )
+    return append_resolution(
+        exception,
+        ResolutionEvent(event_id="review-accepted-with-exception", final_acceptance=True),
+    )
+
+
+@pytest.mark.parametrize(
+    "decision", [HumanDecision.ACCEPTED, HumanDecision.MANUALLY_VERIFIED],
+)
+def test_changing_an_accepted_exception_requires_revoking_final_acceptance(
+    decision: HumanDecision,
+) -> None:
+    signed_off = _conditionally_accepted_state()
+    assert signed_off.review.final_acceptance is True
+    assert signed_off.bundle is not None
+    assert signed_off.bundle.gate.verdict is GateVerdict.CONDITIONAL
+    original = signed_off.model_copy(deep=True)
+
+    decision_event = ResolutionEvent(
+        event_id="criterion-accepted",
+        criterion_id="AC-01",
+        decision=HumanDecision.ACCEPTED,
+    )
+    runtime_evidence = scoped_runtime_evidence()
+
+    def replace_decision(state: ReviewState) -> ReviewState:
+        if decision is HumanDecision.MANUALLY_VERIFIED:
+            return append_external_verification(state, runtime_evidence, linked_manual_event())
+        return append_resolution(state, decision_event)
+
+    with pytest.raises(
+        ValueError, match="Revoke final acceptance before changing a criterion decision",
+    ):
+        replace_decision(signed_off)
+
+    assert signed_off == original
+    revoked = append_resolution(
+        signed_off,
+        ResolutionEvent(event_id="review-revoked", final_acceptance=False),
+    )
+    updated = replace_decision(revoked)
+    assert updated.bundle is not None
+    assert updated.bundle.resolutions[0].decision is decision
+    assert updated.review.final_acceptance is False
+    assert updated.bundle.gate.verdict is GateVerdict.NEEDS_REVIEW
+    assert updated.bundle.runtime_evidence == (
+        [runtime_evidence] if decision is HumanDecision.MANUALLY_VERIFIED else []
+    )
+
+    accepted = append_resolution(
+        updated,
+        ResolutionEvent(event_id="review-accepted-after-change", final_acceptance=True),
+    )
+    assert accepted.review.final_acceptance is True
+    assert accepted.bundle is not None
+    assert accepted.bundle.gate.verdict is GateVerdict.READY
+    assert accepted.resolution_events[:2] == original.resolution_events
+    assert accepted.resolution_events[2].final_acceptance is False
+    assert accepted.resolution_events[3].decision is decision
+
+
+def test_old_criterion_change_after_acceptance_remains_readable(tmp_path: Path) -> None:
+    state = _conditionally_accepted_state()
+    assert state.bundle is not None
+    # This event order was allowed before new decisions required explicit revocation.
+    state.resolution_events.append(ResolutionEvent(
+        event_id="historical-criterion-accepted",
+        criterion_id="AC-01",
+        decision=HumanDecision.ACCEPTED,
+        criteria_revision_number=state.criteria_revision.number,
+    ))
+    bundle = state.bundle
+    bundle.resolutions = current_resolutions(
+        state.resolution_events, state.criteria_revision.number,
+    )
+    bundle.gate = evaluate_gate(
+        bundle.review, bundle.criteria, bundle.findings, bundle.resolutions, bundle.evidence,
+    )
+
+    store = JsonReviewStore(tmp_path)
+    store.save(state)
+    assert store.load(state.review.review_id) == state
 
 
 def test_runtime_evidence_is_append_only_and_does_not_change_gate() -> None:
@@ -1387,7 +1483,7 @@ def test_external_verification_requires_final_acceptance_revocation_before_repla
 
     with pytest.raises(
         ValueError,
-        match="final acceptance must be revoked before replacing manual verification",
+        match="Revoke final acceptance before changing a criterion decision",
     ):
         append_external_verification(
             accepted,
@@ -1417,7 +1513,7 @@ def test_runtime_manual_verification_requires_revocation_before_decision_replace
 
     with pytest.raises(
         ValueError,
-        match="final acceptance must be revoked before replacing manual verification",
+        match="Revoke final acceptance before changing a criterion decision",
     ):
         append_resolution(
             accepted,

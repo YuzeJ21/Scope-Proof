@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
+from collections.abc import Iterable
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
@@ -23,8 +25,10 @@ from scopeproof_core.schemas.models import (
 )
 from scopeproof_core.source_lines import split_git_source_lines
 
-_WORD = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+# Match complete word tokens, including identifiers starting with an underscore.
+_WORD = re.compile(r"\b[^\W\d]\w*\b")
 _CANDIDATE_LIMIT = 8
+_DOCUMENTATION_SUFFIXES = {".md", ".rst"}
 _STOP_WORDS = {
     "a",
     "all",
@@ -61,7 +65,7 @@ def _stem(word: str) -> str:
 
 def _criterion_terms(text: str) -> tuple[set[str], set[str]]:
     raw = [match.group(0).casefold() for match in _WORD.finditer(text)]
-    identifiers = {token for token in raw if "_" in token}
+    identifiers = {token for token in raw if "_" in token and token.strip("_")}
     expanded: set[str] = set()
     for token in raw:
         for part in token.split("_"):
@@ -82,22 +86,32 @@ def _line_terms(content: str) -> set[str]:
     return terms
 
 
-def classify_changed_path_evidence_type(path_value: str) -> EvidenceType:
-    """Classify a changed path using the established retrieval rules."""
-    path = PurePosixPath(path_value)
-    normalized_parts = tuple(part.casefold() for part in path.parts)
-    lower_path = path_value.casefold()
+def _matches_test_path(path: PurePosixPath) -> bool:
     name = path.name.casefold()
-    if (
-        any(part in {"test", "tests"} for part in normalized_parts)
-        or any(part in {"eval", "evals"} for part in normalized_parts)
+    return (
+        any(part.casefold() in {"test", "tests", "eval", "evals"} for part in path.parts)
         or name.startswith("test_")
         or ".test." in name
         or ".spec." in name
-    ):
-        return EvidenceType.TEST
-    if path.suffix.casefold() in {".md", ".rst"} or "docs" in normalized_parts:
+    )
+
+
+def is_legacy_test_documentation_path(path_value: str) -> bool:
+    """Identify documentation paths previously recorded as test references."""
+    path = PurePosixPath(path_value)
+    return path.suffix.casefold() in _DOCUMENTATION_SUFFIXES and _matches_test_path(path)
+
+
+def classify_changed_path_evidence_type(path_value: str) -> EvidenceType:
+    """Classify a changed path using the retrieval rules."""
+    path = PurePosixPath(path_value)
+    if path.suffix.casefold() in _DOCUMENTATION_SUFFIXES:
         return EvidenceType.DOCUMENTATION
+    if _matches_test_path(path):
+        return EvidenceType.TEST
+    if any(part.casefold() == "docs" for part in path.parts):
+        return EvidenceType.DOCUMENTATION
+    lower_path = path_value.casefold()
     if "migration" in lower_path or "alembic" in lower_path:
         return EvidenceType.CONTRACT
     if any(marker in lower_path for marker in ("openapi", "schema", "contract")):
@@ -116,6 +130,38 @@ def _permalink(
     commit = quote(commit_sha, safe="")
     path = quote(file_path, safe="/")
     return f"https://github.com/{repository}/blob/{commit}/{path}#L{line_number}-L{line_number}"
+
+
+def eligible_unchanged_candidate_paths(
+    snapshot: PullRequestSnapshot, paths: Iterable[str],
+) -> list[str]:
+    """Keep requested paths outside all observed changes, in input order."""
+    if snapshot.changed_file_list_truncated:
+        return []
+    excluded_paths = {
+        *snapshot.skipped_files,
+        *snapshot.skipped_previous_paths,
+        *(file.path for file in snapshot.files),
+        *(file.previous_path for file in snapshot.files if file.previous_path is not None),
+    }
+    return [path for path in paths if path not in excluded_paths]
+
+
+def _eligible_unchanged_candidates(
+    snapshot: PullRequestSnapshot, supplied: list[RetrievedFile] | None,
+) -> list[RetrievedFile]:
+    """Keep unambiguous full-file inputs for untouched paths at the reviewed head."""
+    if not supplied:
+        return []
+    path_counts = Counter(file.path for file in supplied)
+    eligible_paths = set(eligible_unchanged_candidate_paths(snapshot, path_counts))
+    return [
+        file for file in supplied
+        if file.source_scope is EvidenceSourceScope.UNCHANGED_CANDIDATE
+        and file.commit_sha == snapshot.head_sha
+        and file.path in eligible_paths
+        and path_counts[file.path] == 1
+    ]
 
 
 def _candidate_file(retrieved: RetrievedFile) -> ChangedFile:
@@ -159,10 +205,10 @@ def retrieve_evidence_with_diagnostics(
     criteria: list[Criterion],
     unchanged_files: list[RetrievedFile] | None = None,
 ) -> EvidenceRetrievalResult:
-    """Return unchanged evidence candidates plus separate deterministic search metadata."""
+    """Return eligible evidence candidates and deterministic search metadata."""
     evidence: list[EvidenceItem] = []
     diagnostics: list[CriterionRetrievalDiagnostic] = []
-    unchanged_candidates = unchanged_files or []
+    unchanged_candidates = _eligible_unchanged_candidates(snapshot, unchanged_files)
     inputs = [
         (file, EvidenceSourceScope.CHANGED_FILE, snapshot.head_sha)
         for file in snapshot.files
