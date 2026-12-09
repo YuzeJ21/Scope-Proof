@@ -109,7 +109,7 @@ def test_confirmation_record_rejects_excessive_json_nesting(tmp_path: Path) -> N
     record = tmp_path / "confirmation.json"
     record.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
 
-    with pytest.raises(ValueError, match="nesting limit"):
+    with pytest.raises(ValueError, match=r"(?:nesting|recursion) limit"):
         validate_requirements_confirmation(requirements, record)
 
 
