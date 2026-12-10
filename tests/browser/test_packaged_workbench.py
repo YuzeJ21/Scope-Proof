@@ -1470,7 +1470,7 @@ def _installed_workbench_server(
             head_check_fixture = (
                 "from scopeproof_core.github.client import GitHubClient, GitHubNetworkError\n"
                 "GitHubClient.fetch_pull_request = lambda self, url: constructed_snapshot()\n"
-                "def fail_candidates(self, repository, head_sha, paths):\n"
+                "def fail_candidates(self, repository, head_sha, paths, *, allow_missing=False):\n"
                 "    if not paths:\n"
                 "        return []\n"
                 "    assert paths == ['src/helper.py']\n"
