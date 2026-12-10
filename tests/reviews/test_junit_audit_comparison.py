@@ -5,16 +5,19 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
+from scopeproof_core.importers.junit import JUnitMappingSelection, build_junit_evidence_import
+from scopeproof_core.reporting.exporters import export_comparison_json
 from scopeproof_core.reviews.comparison import (
     JUnitImportReference,
     ReviewComparison,
     compare_reviews,
 )
 from scopeproof_core.reviews.junit_audit import withdraw_junit_evidence_import
-from scopeproof_core.reviews.lifecycle import append_resolution
+from scopeproof_core.reviews.lifecycle import append_junit_evidence_import, append_resolution
 from scopeproof_core.schemas.models import HumanDecision, ResolutionEvent
 from scopeproof_core.storage.json_store import JsonReviewStore
-from tests.junit_audit_fixture import junit_audit_state
+from tests.junit_audit_fixture import JUNIT_AUDIT_XML, junit_audit_state
+from tests.saved_comparison_fixture import _constructed_state
 
 _ACTIVE_CONTEXT_SHA256 = "3a3f316e7bcebe7ce6e8ede90290d2f2f728362587c37e1a61dc4d45df79ff15"
 _OCCURRED_AT = datetime(2026, 11, 1, 13, 14, 15, tzinfo=UTC)
@@ -77,6 +80,54 @@ def test_withdrawal_is_context_modified_and_never_removes_the_retained_artifact(
     assert comparison.criteria_requiring_decision_review == []
     assert previous.model_dump(mode="json") == previous_before
     assert current.model_dump(mode="json") == current_before
+
+
+def test_repository_casing_preserves_each_side_of_audited_evidence_comparison():
+    head = "a" * 40
+
+    def reviewed_state(side, repository):
+        state = _constructed_state(
+            f"case-{side}", head, added_path=False, repository=repository, selected_context=side,
+        )
+        imported = build_junit_evidence_import(
+            state, JUNIT_AUDIT_XML, [
+                JUnitMappingSelection(scope_id="suite-0001", criterion_id="AC-01"),
+            ],
+            importer="Fixture reviewer", imported_at=_OCCURRED_AT,
+            import_id="constructed-junit-import",
+        )
+        return append_junit_evidence_import(state, imported)
+
+    previous = _withdraw(reviewed_state("previous", "Acme/Widget"))
+    current = reviewed_state("current", "acme/widget")
+    before = previous.model_dump_json(), current.model_dump_json()
+
+    comparison = compare_reviews(previous.bundle, current.bundle)
+    exported = ReviewComparison.model_validate_json(export_comparison_json(comparison))
+
+    reference_comparison = exported.selected_reference_comparison
+    assert reference_comparison.previous == previous.bundle.reviewer_selected_references
+    assert reference_comparison.current == current.bundle.reviewer_selected_references
+    assert reference_comparison.previous[0].permalink == (
+        f"https://github.com/Acme/Widget/blob/{head}/notes.md#L1-L1"
+    )
+    assert reference_comparison.current[0].permalink == (
+        f"https://github.com/acme/widget/blob/{head}/notes.md#L1-L1"
+    )
+    assert {change.kind for change in reference_comparison.record_changes} == {
+        "only_previous", "only_current",
+    }
+    junit_change, = exported.junit_import_changes
+    assert junit_change.kind.value == "context_modified"
+    assert junit_change.current.status == "active"
+    assert junit_change.previous.withdrawal_event == previous.bundle.junit_import_events[0]
+    assert junit_change.previous.withdrawal_event.repository == "Acme/Widget"
+    assert before == (previous.model_dump_json(), current.model_dump_json())
+
+    forged = exported.model_dump(mode="json")
+    forged["junit_import_changes"][0]["previous"]["withdrawal_event"]["repository"] = "acme/widget"
+    with pytest.raises(ValidationError, match="JUnit audit must match the full owning analysis"):
+        ReviewComparison.model_validate(forged)
 
 
 def test_explicit_withdrawn_projection_matches_the_complete_owned_event():

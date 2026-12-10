@@ -12,7 +12,16 @@ import streamlit as st
 
 from apps.web.deferred_exports import DeferredExportUnavailable, ExportRenderer, ExportSource
 from scopeproof_core.reporting.ci_comparison import export_ci_comparison_html
-from scopeproof_core.reviews.ci_comparison import CI_COMPARISON_BOUNDARY, compare_ci_status
+from scopeproof_core.reviews.ci_comparison import (
+    CI_COMPARISON_BOUNDARY,
+    CIStatusComparison,
+    compare_ci_status,
+)
+from scopeproof_core.reviews.ci_continuation import (
+    MAX_CI_CONTINUATION_BYTES,
+    export_ci_continuation,
+    load_ci_continuation,
+)
 from scopeproof_core.reviews.ci_handoff import load_exact_ci_manifest_with_payload
 from scopeproof_core.reviews.ci_status import CI_STATUS_LABELS, MAX_CI_STATUS_BYTES
 from scopeproof_core.schemas.models import ReviewBundle, ReviewState
@@ -42,6 +51,7 @@ def render_ci_comparison(
     handoff_directory: Path | None,
     widget_suffix: str,
     prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None,
+    review_saved: bool,
 ) -> None:
     if not st.checkbox(
         "Compare with a previous CI manifest", key=f"ci_comparison_mode_{widget_suffix}",
@@ -73,6 +83,75 @@ def render_ci_comparison(
         )
         return
 
+    def require_current_inputs(authoritative: ReviewBundle) -> None:
+        if previous_upload.getvalue() != previous_payload:
+            raise DeferredExportUnavailable(_EXPIRED)
+        if current_upload is not None:
+            payload = current_upload.getvalue()
+        elif handoff_directory is not None:
+            _, payload = load_exact_ci_manifest_with_payload(handoff_directory, authoritative)
+        else:
+            raise DeferredExportUnavailable(_EXPIRED)
+        if payload != current_payload:
+            raise DeferredExportUnavailable(_EXPIRED)
+
+    _render_comparison(
+        comparison, require_current_inputs, prepare_download, review_saved=review_saved,
+    )
+
+
+def render_ci_continuation(
+    bundle: ReviewBundle,
+    *,
+    widget_suffix: str,
+    prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None,
+    review_saved: bool,
+) -> None:
+    """Attach an explicitly selected manifest pair to the current review for this session."""
+    if prepare_download is None:
+        st.caption(
+            "Use a current review with confirmed criteria and resolve any pending inputs "
+            "before attaching a saved CI comparison file."
+        )
+        return
+    uploaded = st.file_uploader(
+        "Saved CI comparison file", type=["json"],
+        key=f"ci_continuation_upload_{widget_suffix}",
+        max_upload_size=(MAX_CI_CONTINUATION_BYTES + 2**20 - 1) // 2**20,
+        help="Upload a ScopeProof comparison file for this review and exact commit.",
+        on_change=retire_ci_comparison_download,
+    )
+    if uploaded is None:
+        return
+    if uploaded.size > MAX_CI_CONTINUATION_BYTES:
+        st.error("The saved CI comparison file exceeds the size limit.")
+        return
+    try:
+        payload = uploaded.getvalue()
+        comparison = load_ci_continuation(bundle, payload)
+    except (OSError, ValueError):
+        st.error(
+            "The saved CI comparison file is invalid or belongs to another review, "
+            "criteria revision, or reviewed commit."
+        )
+        return
+
+    def require_current_inputs(authoritative: ReviewBundle) -> None:
+        if uploaded.getvalue() != payload or authoritative != comparison.bundle:
+            raise DeferredExportUnavailable(_EXPIRED)
+
+    _render_comparison(
+        comparison, require_current_inputs, prepare_download, review_saved=review_saved,
+    )
+
+
+def _render_comparison(
+    comparison: CIStatusComparison,
+    require_current_inputs: Callable[[ReviewBundle], None],
+    prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None,
+    *,
+    review_saved: bool,
+) -> None:
     st.subheader("CI context comparison")
     st.caption(CI_COMPARISON_BOUNDARY)
     st.text(f"Previous input SHA-256 · {comparison.previous_sha256}")
@@ -131,37 +210,44 @@ def render_ci_comparison(
         if lease.is_set() or authoritative is None:
             raise DeferredExportUnavailable(_EXPIRED)
         try:
-            if previous_upload.getvalue() != previous_payload:
-                raise DeferredExportUnavailable(_EXPIRED)
-            if current_upload is not None:
-                if current_upload.getvalue() != current_payload:
-                    raise DeferredExportUnavailable(_EXPIRED)
-            elif handoff_directory is not None:
-                _, payload = load_exact_ci_manifest_with_payload(handoff_directory, authoritative)
-                if payload != current_payload:
-                    raise DeferredExportUnavailable(_EXPIRED)
-            else:
-                raise DeferredExportUnavailable(_EXPIRED)
+            require_current_inputs(authoritative)
         except (OSError, ValueError):
             raise DeferredExportUnavailable(_EXPIRED) from None
         if lease.is_set():
             raise DeferredExportUnavailable(_EXPIRED)
         return authoritative
 
-    def render(source: ExportSource) -> str:
-        authoritative = require_current(source)
-        report = export_ci_comparison_html(
-            compare_ci_status(authoritative, previous_payload, current_payload),
-        )
-        require_current(source)
-        return report
+    def guarded(renderer: Callable[[CIStatusComparison], str]) -> ExportRenderer:
+        def render(source: ExportSource) -> str:
+            authoritative = require_current(source)
+            result = renderer(
+                compare_ci_status(
+                    authoritative, comparison.previous_payload, comparison.current_payload,
+                ),
+            )
+            require_current(source)
+            return result
 
+        return render
+
+    review = comparison.bundle.review
+    filename = (
+        f"scopeproof-ci-comparison-pr-{review.pr_number}-{review.head_sha[:12]}-"
+        f"{comparison.previous_sha256[:12]}-{comparison.current_sha256[:12]}"
+    )
     st.download_button(
-        "Download CI comparison", data=prepare_download(render),
-        file_name=(
-            f"scopeproof-ci-comparison-pr-{bundle.review.pr_number}-"
-            f"{bundle.review.head_sha[:12]}-{comparison.previous_sha256[:12]}-"
-            f"{comparison.current_sha256[:12]}.html"
-        ),
+        "Download CI comparison",
+        data=prepare_download(guarded(lambda value: export_ci_comparison_html(value))),
+        file_name=f"{filename}.html",
         mime="application/octet-stream", key="download_ci_comparison", on_click="ignore",
+    )
+    if not review_saved:
+        st.caption("Save this review locally to download a CI comparison file for a later session.")
+        return
+    st.download_button(
+        "Download CI comparison file",
+        data=prepare_download(guarded(lambda value: export_ci_continuation(value))),
+        file_name=f"{filename}.json",
+        help="Keep this file with the saved review to reattach both manifests in a later session.",
+        mime="application/octet-stream", key="download_ci_continuation", on_click="ignore",
     )

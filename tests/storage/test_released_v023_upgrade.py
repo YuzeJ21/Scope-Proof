@@ -173,9 +173,13 @@ def test_native_old_writer_exports_keep_preserved_decisions_and_cautious_gate(
     assert len(csv_rows) == 4
     assert {row["verdict"] for row in csv_rows} == {"needs_review"}
     assert {row["changed_file_inventory_state"] for row in csv_rows} == {"unknown legacy inventory"}
-    for rendered in (export_markdown(reopened), export_html(reopened)):
+    markdown = export_markdown(reopened)
+    html = export_html(reopened)
+    for rendered in (markdown, html):
         assert "unknown legacy inventory" in rendered
-        assert BOUNDARY in rendered
+    markdown_boundary = BOUNDARY.replace(".", r"\.")
+    assert f"| Confirmed by | {markdown_boundary} |" in markdown
+    assert f"<td>Confirmed by</td><td><code>{BOUNDARY}</code></td>" in html
     assert copied_record.read_bytes() == original
 
 

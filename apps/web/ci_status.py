@@ -12,7 +12,11 @@ from threading import Event
 
 import streamlit as st
 
-from apps.web.ci_comparison import render_ci_comparison, retire_ci_comparison_download
+from apps.web.ci_comparison import (
+    render_ci_comparison,
+    render_ci_continuation,
+    retire_ci_comparison_download,
+)
 from apps.web.deferred_exports import DeferredExportUnavailable, ExportRenderer, ExportSource
 from apps.web.launcher import CI_MANIFEST_DIR_ENV, is_ci_loopback_host
 from scopeproof_core.reporting.ci_snapshot import (
@@ -127,6 +131,7 @@ def _render_ci_follow_up(follow_up: CIFollowUpSummary) -> None:
 def render_criterion_ci_status(
     bundle: ReviewBundle, *, available: bool,
     prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None = None,
+    review_saved: bool = False,
 ) -> None:
     """Display a session upload scoped to the confirmed criteria and reviewed commit."""
     review = bundle.review
@@ -154,6 +159,17 @@ def render_criterion_ci_status(
         st.text(f"Reviewed pull request · {review.repository} #{review.pr_number}")
         st.text(f"Reviewed commit · {review.head_sha}")
         st.text(f"Confirmed criteria SHA-256 · {criteria_digest}")
+        if st.toggle(
+            "Resume from a saved CI comparison file",
+            key=f"ci_resume_mode_{widget_suffix}",
+            on_change=retire_ci_snapshot_download,
+        ):
+            render_ci_continuation(
+                bundle, widget_suffix=widget_suffix, prepare_download=prepare_download,
+                review_saved=review_saved,
+            )
+            return
+
         configured_directory = (
             getenv(CI_MANIFEST_DIR_ENV) if is_ci_loopback_host(st.get_option("server.address"))
             else None
@@ -234,6 +250,7 @@ def render_criterion_ci_status(
                 bundle, current_payload=manifest_payload, current_upload=uploaded,
                 handoff_directory=handoff_directory if uploaded is None else None,
                 widget_suffix=widget_suffix, prepare_download=prepare_download,
+                review_saved=review_saved,
             )
         else:
             st.caption(

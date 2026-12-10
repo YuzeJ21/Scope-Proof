@@ -198,6 +198,7 @@ def deferred_review_export(
     authority_check: Callable[[], bool] | None = None,
     expired_by_acceptance_note: Callable[[], bool] | None = None,
     expired_by_review_draft: Callable[[], bool] | None = None,
+    expired_by_review_change: Callable[[], bool] | None = None,
 ) -> Callable[[], str]:
     """Return a click-time renderer that refuses stale persisted review state."""
 
@@ -217,6 +218,10 @@ def deferred_review_export(
         if authority_check is not None and not authority_check():
             raise DeferredExportUnavailable(
                 "ScopeProof export was blocked because fresh source observations require re-review."
+            )
+        if expired_by_review_change is not None and expired_by_review_change():
+            raise DeferredExportUnavailable(
+                "This download expired when the review changed. Use the current download button."
             )
 
     def render() -> str:

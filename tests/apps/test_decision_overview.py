@@ -8,6 +8,7 @@ from streamlit.testing.v1 import AppTest
 from apps.web import deferred_exports
 from scopeproof_core.reporting.exporters import export_html
 from scopeproof_core.reviews.lifecycle import (
+    append_file_scope_decision,
     append_resolution,
     can_record_final_acceptance,
     revise_criteria,
@@ -31,6 +32,7 @@ from tests.apps.test_streamlit_app import (
     scope_key,
     select_saved_review,
 )
+from tests.reviews.test_file_scope_lifecycle import scope_decision, scope_state
 
 
 def test_overview_excludes_unsubmitted_file_scope_draft_from_save_status() -> None:
@@ -143,6 +145,78 @@ def test_file_scope_draft_pauses_current_downloads_until_discarded_or_saved(
     assert decision.note == "Reviewed file against the criteria."
 
 
+def test_signed_off_file_scope_is_read_only_until_final_acceptance_is_revoked() -> None:
+    state = append_resolution(
+        scope_state(),
+        ResolutionEvent(
+            criterion_id="AC-01", decision=HumanDecision.ACCEPTED,
+            reviewer="Fixture reviewer", comment="Reviewed the CSV candidate.",
+        ),
+    )
+    original_decision = scope_decision(state)
+    scoped = append_file_scope_decision(state, original_decision)
+    signed_off = append_resolution(
+        scoped, ResolutionEvent(final_acceptance=True, reviewer="Fixture reviewer"),
+    )
+    store = JsonReviewStore(default_local_review_directory())
+    record = store.save(signed_off)
+    original_bytes = record.read_bytes()
+    app = select_saved_review(new_app(), signed_off.review.review_id)
+    app = app.button(key="reopen_review").click().run()
+    guidance = "Revoke final acceptance before changing file scope."
+
+    picker = app.selectbox(key=scope_key(app, "scope_file_path"))
+    assert not picker.disabled
+    app = picker.set_value(original_decision.path).run()
+    assert not app.exception
+    picker = app.selectbox(key=scope_key(app, "scope_file_path"))
+    assert picker.value == original_decision.path and not picker.disabled
+    assert any(original_decision.note in item.value for item in app.text)
+    assert not app.button(key="revoke_final_acceptance").disabled
+    assert not any(button.label == "Discard file-scope draft" for button in app.button)
+    assert {button.key for button in app.download_button if not button.disabled} == {
+        "download_markdown", "download_json", "download_csv", "download_html",
+    }
+    assert app.session_state["review_state"] == signed_off
+    assert record.read_bytes() == original_bytes
+    assert app.selectbox(key=scope_key(app, "scope_disposition")).disabled
+    assert app.text_area(key=scope_key(app, "scope_note")).disabled
+    assert app.button(key=scope_key(app, "save_scope_decision")).disabled
+    assert guidance in [item.value for item in app.caption]
+
+    app = app.button(key="revoke_final_acceptance").click().run()
+    assert not app.exception
+    revoked = store.load(signed_off.review.review_id)
+    assert not revoked.review.final_acceptance
+    assert revoked.resolution_events[:-1] == signed_off.resolution_events
+    assert revoked.resolution_events[-1].final_acceptance is False
+    assert revoked.bundle.file_scope_decisions == [original_decision]
+    assert guidance not in [item.value for item in app.caption]
+
+    app = app.selectbox(key=scope_key(app, "scope_file_path")).set_value(
+        original_decision.path,
+    ).run()
+    disposition = app.selectbox(key=scope_key(app, "scope_disposition"))
+    note = app.text_area(key=scope_key(app, "scope_note"))
+    assert not disposition.disabled
+    assert not note.disabled
+    disposition.set_value("outside_confirmed_criteria")
+    new_note = "Reviewed scope again after revoking acceptance."
+    note.set_value(new_note)
+    app = app.run()
+    save = app.button(key=scope_key(app, "save_scope_decision"))
+    assert not save.disabled
+    app = save.click().run()
+    assert not app.exception
+    saved = store.load(signed_off.review.review_id)
+    assert saved.resolution_events == revoked.resolution_events
+    prior, appended = saved.bundle.file_scope_decisions
+    assert prior == original_decision
+    assert appended.path == original_decision.path
+    assert appended.disposition == "outside_confirmed_criteria"
+    assert appended.note == new_note
+
+
 def test_file_scope_draft_expires_an_already_rendered_current_download(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -205,15 +279,18 @@ def test_review_draft_retires_earlier_current_downloads(
 
     monkeypatch.setattr(deferred_exports, "deferred_review_export", capture_download)
     app = resolve_all_criteria(analyzed_demo(new_app()))
-    app = app.button(key="record_final_acceptance").click().run()
+    is_runtime_draft = widget_key == "runtime_artifact_reference"
+    if not is_runtime_draft:
+        app = app.button(key="record_final_acceptance").click().run()
+    expected_status = "Review incomplete" if is_runtime_draft else "Review complete"
     before = app.session_state["review_state"].model_copy(deep=True)
     record = storage / f"{before.review.review_id}.json"
     saved_bytes = record.read_bytes()
     old_downloads = downloads.copy()
     assert len(old_downloads) == 4
-    assert "<strong>Review status:</strong> Review complete" in old_downloads[export_html]()
+    assert f"<strong>Review status:</strong> {expected_status}" in old_downloads[export_html]()
 
-    if widget_key == "runtime_artifact_reference":
+    if is_runtime_draft:
         widget_key = runtime_key(app, widget_key)
     widget = getattr(app, widget_type)(key=widget_key)
     assert not widget.disabled
@@ -234,7 +311,7 @@ def test_review_draft_retires_earlier_current_downloads(
     for download in old_downloads.values():
         with pytest.raises(deferred_exports.DeferredExportUnavailable, match="review draft"):
             download()
-    assert "<strong>Review status:</strong> Review complete" in downloads[export_html]()
+    assert f"<strong>Review status:</strong> {expected_status}" in downloads[export_html]()
     assert app.session_state["review_state"] == before
     assert record.read_bytes() == saved_bytes
 

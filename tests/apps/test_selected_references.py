@@ -9,7 +9,7 @@ from scopeproof_core.storage.json_store import JsonReviewStore, default_local_re
 from tests.apps.test_streamlit_app import load_demo, new_app
 
 
-def reference_app():
+def reference_app(excerpt: str = "    return 17"):
     app = load_demo(new_app())
     app.session_state["snapshot"].files.append(
         ChangedFile(
@@ -17,7 +17,7 @@ def reference_app():
             status="modified",
             lines=[
                 ChangedLine(
-                    change_type=LineChangeType.ADDED, line_number=7, content="    return 17"
+                    change_type=LineChangeType.ADDED, line_number=7, content=excerpt,
                 )
             ],
         )
@@ -50,6 +50,47 @@ def complete_reference(app):
         .set_value("Constructed omitted-line reference for explicit inspection.")
         .run()
     )
+
+
+def test_missing_candidate_offers_source_search_in_evidence_column() -> None:
+    excerpt = '    emit_toast("Unable to finish the download.")'
+    app = reference_app(excerpt)
+    app = app.selectbox(key="selected_criterion").set_value("AC-03").run()
+    before = app.session_state["review_state"]
+    finding = next(item for item in before.bundle.findings if item.criterion_id == "AC-03")
+    assert not finding.evidence_ids
+
+    evidence_column = next(
+        column for column in app.get("column")
+        if any(item.value == "### Evidence" for item in column.markdown)
+    )
+    assert any(item.label == "Select a source reference" for item in evidence_column.expander)
+    app = app.selectbox(key="selected_reference_source").set_value(
+        "changed_file:src/reference_only.py",
+    ).run()
+    app = app.text_input(key="selected_reference_query").set_value("finish the download").run()
+    assert app.selectbox(key="selected_reference_line").options == ["7"]
+    assert app.selectbox(key="selected_reference_line").value is None
+    assert app.button(key="save_selected_reference").disabled
+    app = app.selectbox(key="selected_reference_line").set_value(7).run()
+    app = app.text_input(key="selected_reference_reviewer").set_value("Constructed owner").run()
+    app = app.text_area(key="selected_reference_rationale").set_value(
+        "The displayed message is a static clue about the failure path.",
+    ).run()
+    app = app.button(key="save_selected_reference").click().run()
+
+    assert not app.exception
+    after = app.session_state["review_state"]
+    reference, = after.bundle.reviewer_selected_references
+    assert reference.criterion_id == "AC-03"
+    assert reference.head_sha == before.review.head_sha
+    assert reference.line_number == 7
+    assert reference.excerpt == excerpt
+    assert after.bundle.findings == before.bundle.findings
+    assert after.bundle.evidence == before.bundle.evidence
+    assert after.bundle.gate == before.bundle.gate
+    assert after.bundle.runtime_evidence == before.bundle.runtime_evidence
+    assert after.review.final_acceptance == before.review.final_acceptance
 
 
 def test_omitted_line_requires_explicit_choice_then_saves_without_upgrading_review() -> None:

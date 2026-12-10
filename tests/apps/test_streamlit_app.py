@@ -20,7 +20,13 @@ from scopeproof_core.alpha.storage import (
 )
 from scopeproof_core.demo import load_demo_snapshot
 from scopeproof_core.gates.evaluator import evaluate_gate
-from scopeproof_core.github.client import GitHubNetworkError, GitHubPaginationError
+from scopeproof_core.github.client import (
+    GitHubClient,
+    GitHubIngestionError,
+    GitHubNetworkError,
+    GitHubPaginationError,
+    PullRequestNotFound,
+)
 from scopeproof_core.importers.junit import (
     MAX_JUNIT_BYTES,
     JUnitMappingSelection,
@@ -47,11 +53,13 @@ from scopeproof_core.schemas.models import (
     RepositoryVisibility,
     ResearchContext,
     ResolutionEvent,
+    RetrievedFile,
     ReviewState,
     RuntimeEvidence,
 )
 from scopeproof_core.storage.json_store import (
     JsonReviewStore,
+    StaleReviewState,
     default_local_review_directory,
 )
 from scopeproof_core.verification.service import build_findings
@@ -1727,8 +1735,107 @@ def test_explicit_candidate_paths_are_normalized_and_fetched() -> None:
         "acme/widget",
         snapshot.head_sha,
         ["src/context.py", "docs/requirements.md"],
+        allow_missing=True,
     )
     assert app.session_state["candidate_files"] == []
+
+
+def test_unchanged_candidate_fetch_excludes_changed_and_skipped_paths() -> None:
+    eligible = ["src/z-context.py", "docs/a-context.md"]
+    requested = [
+        "src/removed.py",
+        eligible[0],
+        "src/current.py",
+        "src/old.py",
+        "src/skipped-current.py",
+        eligible[1],
+        "src/skipped-prior.py",
+    ]
+    snapshot = load_demo_snapshot().model_copy(update={
+        "repository": "acme/widget",
+        "repository_visibility": RepositoryVisibility.VERIFIED_PUBLIC,
+        "pr_number": 42,
+        "head_sha": "a" * 40,
+        "ingestion_state": IngestionState.PARTIAL,
+        "files": [
+            ChangedFile(path="src/removed.py", status="removed"),
+            ChangedFile(path="src/current.py", status="renamed", previous_path="src/old.py"),
+        ],
+        "skipped_files": ["src/skipped-current.py"],
+        "skipped_previous_paths": ["src/skipped-prior.py"],
+    })
+
+    def fetch_contents(
+        _repository: str, head_sha: str, paths: list[str], *, allow_missing: bool = False,
+    ) -> list[RetrievedFile]:
+        if any(path not in eligible for path in paths):
+            raise GitHubIngestionError("Constructed optional candidate is unavailable.")
+        return [
+            RetrievedFile(
+                path=path, commit_sha=head_sha, content="Constructed context",
+                retrieval_reason="Requested unchanged candidate",
+            )
+            for path in paths
+        ]
+
+    app = new_app()
+    app.text_input(key="pr_url").set_value("https://github.com/acme/widget/pull/42")
+    app = app.text_area(key="candidate_paths").set_value("\n".join(requested)).run()
+    with (
+        patch.object(GitHubClient, "fetch_pull_request", return_value=snapshot),
+        patch.object(GitHubClient, "fetch_candidate_files", side_effect=fetch_contents)
+        as fetch_candidates,
+    ):
+        app = app.button(key="fetch_pr").click().run()
+
+    assert not app.exception
+    assert app.session_state["snapshot"] == snapshot
+    fetch_candidates.assert_called_once_with(
+        snapshot.repository, snapshot.head_sha, eligible, allow_missing=True,
+    )
+    assert [item.path for item in app.session_state["candidate_files"]] == eligible
+
+
+def test_missing_optional_candidate_does_not_discard_the_loaded_review() -> None:
+    requested = ["src/missing.py", "src/context.py"]
+    snapshot = load_demo_snapshot().model_copy(update={
+        "repository": "acme/widget",
+        "repository_visibility": RepositoryVisibility.VERIFIED_PUBLIC,
+        "pr_number": 42,
+        "head_sha": "a" * 40,
+    })
+    available = RetrievedFile(
+        path="src/context.py", commit_sha=snapshot.head_sha, content="Constructed context",
+        retrieval_reason="Requested unchanged candidate",
+    )
+
+    def fetch_contents(
+        _repository: str, _head_sha: str, _paths: list[str], *, allow_missing: bool = False,
+    ) -> list[RetrievedFile]:
+        if not allow_missing:
+            raise PullRequestNotFound("Constructed optional candidate was not found.")
+        return [available]
+
+    app = new_app()
+    app.text_input(key="pr_url").set_value("https://github.com/acme/widget/pull/42")
+    app = app.text_area(key="candidate_paths").set_value("\n".join(requested)).run()
+    with (
+        patch.object(GitHubClient, "fetch_pull_request", return_value=snapshot),
+        patch.object(GitHubClient, "fetch_candidate_files", side_effect=fetch_contents)
+        as fetch_candidates,
+    ):
+        app = app.button(key="fetch_pr").click().run()
+
+    assert not app.exception
+    assert app.session_state["snapshot"] == snapshot
+    assert app.session_state["candidate_files"] == [available]
+    fetch_candidates.assert_called_once_with(
+        snapshot.repository, snapshot.head_sha, requested, allow_missing=True,
+    )
+    assert any(
+        "The optional source request returned 1 of 2 files at this commit." in item.value
+        for item in [*app.info, *app.success, *app.warning, *app.caption]
+    )
 
 
 def test_first_use_flow_labels_five_stages_and_defaults_to_standard_review() -> None:
@@ -3473,6 +3580,74 @@ def test_failed_persisted_review_revalidation_blocks_status_and_exports(
     )
 
 
+def test_saved_read_failure_blocks_previously_rendered_final_acceptance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    app = resolve_all_criteria(analyzed_demo(new_app()))
+    before = app.session_state["review_state"]
+    store = JsonReviewStore(default_local_review_directory())
+    record = store.directory / f"{before.review.review_id}.json"
+    original_bytes = record.read_bytes()
+    assert store.load(before.review.review_id) == before
+    accept = app.button(key="record_final_acceptance")
+    assert not accept.disabled
+
+    with (
+        patch.object(JsonReviewStore, "load", side_effect=OSError("synthetic local read failure")),
+        patch.object(JsonReviewStore, "save", autospec=True, side_effect=JsonReviewStore.save)
+        as save,
+    ):
+        app = accept.click().run()
+
+    assert not app.exception
+    buffered = app.session_state["review_state"]
+    assert buffered.review.final_acceptance is False
+    assert buffered.resolution_events == before.resolution_events
+    assert "**Review status: Refresh required**" in [item.value for item in app.markdown]
+    assert app.button(key="record_final_acceptance").disabled
+    assert app.button(key="add_final_acceptance_note").disabled
+    assert app.button(key="save_review").disabled
+    assert all(button.disabled for button in app.download_button)
+    save.assert_not_called()
+    assert record.read_bytes() == original_bytes
+
+    app = select_saved_review(app, before.review.review_id)
+    app = app.checkbox(key="replace_unsaved_review_confirmed").check().run()
+    app = app.button(key="reopen_review").click().run()
+
+    assert not app.exception
+    assert app.session_state["review_state"] == before
+    assert not app.button(key="record_final_acceptance").disabled
+    assert all(not button.disabled for button in app.download_button)
+    assert record.read_bytes() == original_bytes
+
+
+def test_saved_final_acceptance_is_not_adopted_when_save_rejects_stale_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    app = resolve_all_criteria(analyzed_demo(new_app()))
+    before = app.session_state["review_state"]
+    store = JsonReviewStore(default_local_review_directory())
+    record = store.directory / f"{before.review.review_id}.json"
+    original_bytes = record.read_bytes()
+    accept = app.button(key="record_final_acceptance")
+    assert not accept.disabled
+
+    with patch.object(
+        JsonReviewStore, "save", autospec=True, side_effect=StaleReviewState("synthetic save race"),
+    ) as save:
+        app = accept.click().run()
+
+    assert not app.exception
+    assert app.session_state["review_state"] == before
+    save.assert_called_once()
+    assert save.call_args.kwargs["expected_fingerprint"] == store.state_fingerprint(before)
+    assert store.load(before.review.review_id) == before
+    assert record.read_bytes() == original_bytes
+
+
 def test_unavailable_saved_review_store_blocks_status_and_exports(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3504,19 +3679,19 @@ def test_external_update_preserves_pending_input_and_blocks_stale_exports(
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     app = resolve_all_criteria(analyzed_demo(new_app()))
-    app = app.button(key="record_final_acceptance").click().run()
-    accepted = app.session_state["review_state"]
+    original = app.session_state["review_state"]
+    assert original.review.final_acceptance is False
     app = app.text_input(key=runtime_key(app, "runtime_artifact_reference")).set_value(
         "pending-runtime-artifact"
     ).run()
     JsonReviewStore(default_local_review_directory()).mutate(
-        accepted.review.review_id,
+        original.review.review_id,
         lambda state: append_resolution(
             state,
             ResolutionEvent(
-                event_id="external-revocation-with-pending-input",
-                final_acceptance=False,
-                comment="External revocation while workbench input was pending",
+                event_id="external-acceptance-with-pending-input",
+                final_acceptance=True,
+                comment="External acceptance while workbench input was pending",
                 reviewer="CLI reviewer",
             ),
         ),
@@ -3524,7 +3699,7 @@ def test_external_update_preserves_pending_input_and_blocks_stale_exports(
 
     app = app.run()
 
-    assert app.session_state["review_state"] == accepted
+    assert app.session_state["review_state"] == original
     assert app.text_input(key=runtime_key(app, "runtime_artifact_reference")).value == (
         "pending-runtime-artifact"
     )
@@ -3812,7 +3987,7 @@ def test_reopened_refresh_only_stages_the_matching_saved_revision(source: str) -
         ).run()
     store = JsonReviewStore(default_local_review_directory())
 
-    def load_candidates(*args):
+    def load_candidates(*_args, **_kwargs):
         if source == "changed-record":
             store.mutate(
                 previous.review.review_id,
@@ -5394,15 +5569,7 @@ def test_reopened_legacy_verification_can_reverify_but_not_reaccept_without_inve
     ).run()
     assert reopened.button(key="revoke_final_acceptance").disabled is False
     artifact = runtime_key(reopened, "runtime_artifact_reference")
-    reopened = reopened.text_input(key=artifact).set_value(
-        "pending-artifact"
-    ).run()
-    assert reopened.button(key="revoke_final_acceptance").disabled is True
-    reopened = reopened.button(key="clear_criterion_detail_drafts").click().run()
-    reopened = reopened.text_input(key="decision_reviewer").set_value(
-        "  Recovery reviewer  "
-    ).run()
-    assert reopened.button(key="revoke_final_acceptance").disabled is False
+    assert reopened.text_input(key=artifact).disabled
 
     event_count_before_recovery = len(
         reopened.session_state["review_state"].resolution_events

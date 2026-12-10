@@ -238,7 +238,9 @@ class DecisionContextComparison(BaseModel):
     @model_validator(mode="after")
     def _compatible_owners(self) -> DecisionContextComparison:
         for snapshot in (self.previous, self.current):
-            if (snapshot.repository, snapshot.pr_number) != (self.repository, self.pr_number):
+            if (snapshot.repository.casefold(), snapshot.pr_number) != (
+                self.repository.casefold(), self.pr_number,
+            ):
                 raise ValueError("decision context must match repository and pull request")
         if self.previous.criterion_ids != self.current.criterion_ids or _provenance_identity(
             self.previous.criteria_source_provenance

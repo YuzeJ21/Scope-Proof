@@ -80,6 +80,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     environment = os.environ.copy()
+    # The local launcher never inherits the opt-in pilot's volume binding.
+    environment.pop("SCOPEPROOF_PILOT_STORE_BINDING", None)
     environment.pop(CI_MANIFEST_DIR_ENV, None)
     if args.ci_manifest_dir is not None:
         if not is_ci_loopback_host(args.host):
@@ -95,6 +97,7 @@ def main(argv: list[str] | None = None) -> int:
             result = subprocess.run(
                 [
                     sys.executable,
+                    "-P",
                     "-m",
                     "streamlit",
                     "run",

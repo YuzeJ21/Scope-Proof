@@ -75,6 +75,16 @@ def _tests(
     return tests, {test: tuple(ids) for test, ids in criteria.items()}
 
 
+def _cited_run_details(
+    test: CITestStatus, runs: dict[str, CIStatusRun],
+) -> tuple[tuple[str, str, str], ...]:
+    cited_runs = (runs[run_id] for run_id in test.run_ids)
+    return tuple(
+        (run.head_sha, run.source_url, run.outcomes[test.test_id])
+        for run in cited_runs
+    )
+
+
 class CIStatusComparison(BaseModel):
     """Validated inputs; all comparison rows are derived rather than trusted on import."""
 
@@ -170,8 +180,8 @@ class CIStatusComparison(BaseModel):
             if (
                 before is not None and after is not None and change == "unchanged"
                 and (before_ids != after_ids or (
-                    tuple(previous_runs[run_id] for run_id in before.run_ids)
-                    != tuple(current_runs[run_id] for run_id in after.run_ids)
+                    _cited_run_details(before, previous_runs)
+                    != _cited_run_details(after, current_runs)
                 ))
             ):
                 change = "changed"

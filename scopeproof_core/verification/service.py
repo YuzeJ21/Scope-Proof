@@ -58,10 +58,17 @@ def build_findings(
             )
             continue
 
-        score = max(item.relevance_score for item in candidates)
         best_level = max((item.evidence_level for item in candidates), key=lambda level: level.rank)
-        level_sufficient = best_level.rank >= criterion.required_evidence_level.rank
-        if score >= 0.75 and level_sufficient:
+        required_level = criterion.required_evidence_level
+        required_level_score = max(
+            (
+                item.relevance_score
+                for item in candidates
+                if item.evidence_level.rank >= required_level.rank
+            ),
+            default=None,
+        )
+        if required_level_score is not None and required_level_score >= 0.75:
             status = FindingStatus.EVIDENCE_FOUND
             reason = "Strong candidate evidence was found; a reviewer must still judge sufficiency."
             missing: list[str] = []
@@ -74,12 +81,16 @@ def build_findings(
                 "Candidate evidence covers only part of the wording or is below the required level."
             )
             missing = []
-            if not level_sufficient:
-                required_level = criterion.required_evidence_level.value
-                missing.append(f"Evidence at required level {required_level}")
+            if required_level_score is None:
+                missing.append(f"Evidence at required level {required_level.value}")
             else:
-                missing.append("Stronger evidence covering the remaining criterion terms")
+                missing.append(
+                    f"Stronger evidence at level {required_level.value} covering the criterion"
+                )
             action = "Review the candidate and provide stronger or additional evidence."
+        score = required_level_score
+        if score is None:
+            score = max(item.relevance_score for item in candidates)
         findings.append(
             Finding(
                 criterion_id=criterion.criterion_id,

@@ -107,6 +107,26 @@ def test_export_and_import_do_not_overwrite(saved, tmp_path):
     assert original.read_bytes() == before
 
 
+def test_export_cannot_create_a_record_in_its_source_store(saved):
+    store, state, original = saved
+    before = original.read_bytes()
+    original_ids = store.list_review_ids()
+    reserved = store.directory / "handoff.json"
+    assert not reserved.exists()
+
+    with pytest.raises(ValueError, match="reserved for saved review records"):
+        transfer.export_review(store, state.review.review_id, reserved)
+
+    assert not reserved.exists()
+    assert original.read_bytes() == before
+    assert store.list_review_ids() == original_ids
+    for allowed in (store.directory / "exports" / "handoff.json", store.directory / "handoff.bak"):
+        receipt = transfer.export_review(store, state.review.review_id, allowed)
+        assert allowed.read_bytes() == before
+        assert receipt.record_sha256 == sha256(before).hexdigest()
+    assert store.list_review_ids() == original_ids
+
+
 def test_concurrent_imports_create_exactly_once(saved, tmp_path):
     _, state, path = saved
     target = JsonReviewStore(tmp_path / "target")

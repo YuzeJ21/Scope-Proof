@@ -68,7 +68,7 @@ def test_each_manifest_must_match_the_same_exact_confirmed_review(side, field):
         )
 
 
-def test_reused_run_id_with_modified_assertions_is_not_retained_context():
+def test_reused_run_id_with_a_changed_source_marks_its_citations_changed():
     state, previous, _ = comparison_inputs()
     current = previous.model_copy(deep=True)
     current.runs[-1].source_url = "https://ci.example.invalid/changed-run-reference"
@@ -77,6 +77,44 @@ def test_reused_run_id_with_modified_assertions_is_not_retained_context():
     assert rows["category_filter"].previous == rows["category_filter"].current
     assert rows["category_filter"].change == "changed"
     assert comparison.run_changes()[-1].change == "changed"
+
+
+def test_changing_one_outcome_leaves_other_tests_from_the_same_run_unchanged():
+    state, previous, _ = comparison_inputs()
+    current = previous.model_copy(deep=True)
+    current.runs[-1].outcomes["row_entitlement"] = "failed"
+
+    comparison = _compare(state.bundle, previous, current)
+    rows = {row.test_id: row for row in comparison.test_changes()}
+    assert {key: row.change for key, row in rows.items()} == {
+        "category_filter": "unchanged", "csv_header": "unchanged", "row_entitlement": "changed",
+    }
+    assert rows["row_entitlement"].previous.status == "skipped"
+    assert rows["row_entitlement"].current.status == "failed"
+    assert comparison.run_changes()[-1].change == "changed"
+
+
+def test_changed_outcomes_remain_visible_when_the_same_cited_runs_still_conflict():
+    state, previous, _ = comparison_inputs()
+    previous.runs[-1].outcomes["row_entitlement"] = "failed"
+    previous.runs.append(CIStatusRun(
+        run_id="B-second", head_sha=state.review.head_sha,
+        source_url="https://ci.example.invalid/second-build-report",
+        outcomes={"row_entitlement": "passed"},
+    ))
+    current = previous.model_copy(deep=True)
+    current.runs[-2].outcomes["row_entitlement"] = "passed"
+    current.runs[-1].outcomes["row_entitlement"] = "failed"
+
+    comparison = _compare(state.bundle, previous, current)
+    rows = {row.test_id: row for row in comparison.test_changes()}
+    assert {key: row.change for key, row in rows.items()} == {
+        "category_filter": "unchanged", "csv_header": "unchanged", "row_entitlement": "changed",
+    }
+    row = rows["row_entitlement"]
+    assert row.previous == row.current
+    assert row.current.status == "unknown"
+    assert row.current.run_ids == ("B", "B-second")
 
 
 def test_conflicting_exact_build_reports_stay_unknown():

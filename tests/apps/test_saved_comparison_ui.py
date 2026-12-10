@@ -562,6 +562,7 @@ def test_pending_scope_draft_blocks_applying_criteria_edits_until_discarded() ->
 
 def test_scope_draft_blocks_stale_acceptance_note_action() -> None:
     app, store = reopened_comparison_app(final_acceptance_context=True)
+    app = app.button(key="revoke_final_acceptance").click().run()
     before = {path.name: path.read_bytes() for path in store.directory.glob("*.json")}
     app = app.selectbox(key=scope_key(app, "scope_file_path")).set_value("notes.md").run()
     assert not app.button(key="add_final_acceptance_note").disabled
@@ -570,7 +571,7 @@ def test_scope_draft_blocks_stale_acceptance_note_action() -> None:
     app = app.button(key="add_final_acceptance_note").click().run()
     assert not app.exception
     assert not any(area.key == "final_acceptance_note" for area in app.text_area)
-    assert app.button(key="revoke_final_acceptance").disabled
+    assert app.button(key="record_final_acceptance").disabled
     assert app.text_area(key=scope_key(app, "scope_note")).value == draft
     assert {path.name: path.read_bytes() for path in store.directory.glob("*.json")} == before
 

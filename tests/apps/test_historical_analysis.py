@@ -169,6 +169,7 @@ def test_historical_ready_does_not_create_current_acceptance_or_edit_controls(tm
     assert "**Historical review status (installed policy):** Review complete" in (
         values(app.markdown)
     )
+    assert "- Recorded final acceptance: Yes" in values(app.markdown)
     assert "not current-head verification" in values(app.warning)
     assert app.session_state["opened"].bundle is None
     assert not app.session_state["opened"].review.final_acceptance

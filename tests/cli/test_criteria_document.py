@@ -104,6 +104,34 @@ def test_prepare_criteria_emits_unconfirmed_complete_draft(tmp_path, capsys):
     assert not (tmp_path / "confirmation.json").exists()
 
 
+def test_prepare_confirmation_rejects_duplicate_criterion_fields_before_writing(tmp_path, capsys):
+    source, document, _ = handoff_inputs(tmp_path)
+    original = document.read_text(encoding="utf-8")
+    repeated = original.replace(
+        '"required_evidence_level": "E4"',
+        '"required_evidence_level": "E4", "required_evidence_level": "E1"',
+        1,
+    )
+    assert repeated != original
+    document.write_text(repeated, encoding="utf-8")
+    output = tmp_path / "confirmation.json"
+
+    with pytest.raises(SystemExit) as raised:
+        main([
+            "prepare-requirements-confirmation",
+            "--requirements", str(source),
+            "--criteria", str(document),
+            "--source-uri", "https://example.test/constructed",
+            "--confirmed-by", "Constructed requirements owner",
+            "--output", str(output),
+        ])
+
+    assert raised.value.code == 2
+    assert "duplicate JSON field" in capsys.readouterr().err
+    assert not output.exists()
+    assert document.read_text(encoding="utf-8") == repeated
+
+
 def test_typed_handoff_preserves_complete_criteria_in_saved_review(tmp_path, capsys):
     source, document, payload = handoff_inputs(tmp_path)
     confirmation = confirm(source, document, tmp_path)

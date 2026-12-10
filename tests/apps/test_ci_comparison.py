@@ -21,6 +21,9 @@ from tests.ci_comparison_fixture import ci_comparison_inputs
 
 _MODE = "Compare with a previous CI manifest"
 _DOWNLOAD = "Download CI comparison"
+_RESUME_FILE_DOWNLOAD = "Download CI comparison file"
+_RESUME = "Resume from a saved CI comparison file"
+_RESUME_FILE_UPLOAD = "Saved CI comparison file"
 
 
 def _capture_downloads(monkeypatch, button_label):
@@ -91,8 +94,22 @@ def _ready(workbench):
     return _upload(app, previous, previous=True), storage, state, previous, current
 
 
-def _has_download(app):
-    return any(b.label == _DOWNLOAD and not b.disabled for b in app.get("download_button"))
+def _has_download(app, label=_DOWNLOAD):
+    return any(b.label == label and not b.disabled for b in app.get("download_button"))
+
+
+def _resume(app):
+    mode, = (toggle for toggle in _panel(app).get("toggle") if toggle.label == _RESUME)
+    app = mode.set_value(True).run()
+    assert not app.exception
+    return app
+
+
+def _upload_resume_file(app, payload):
+    uploader, = (u for u in _panel(app).get("file_uploader") if u.label == _RESUME_FILE_UPLOAD)
+    app = uploader.set_value(("comparison.json", payload, "application/json")).run()
+    assert not app.exception
+    return app
 
 
 def _expired(callback):
@@ -454,3 +471,158 @@ def test_manual_current_selection_does_not_keep_following_configured_input(
     _expired(configured)
     path.unlink()
     assert sha256(current + b"\n").hexdigest() in downloads[-1]()
+
+
+def test_saved_comparison_reopens_from_one_file_in_a_new_session(workbench, downloads, monkeypatch):
+    continuation_downloads = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    _, storage, state, previous, current = _ready(workbench)
+    original_comparison = downloads[-1]()
+    continuation = continuation_downloads[-1]()
+    record = storage / f"{state.review.review_id}.json"
+    before = record.read_bytes()
+    identity = json.loads(continuation)
+    assert identity["review"]["review_id"] == state.review.review_id
+    assert identity["previous"]["sha256"] == sha256(previous).hexdigest()
+    assert identity["current"]["sha256"] == sha256(current).hexdigest()
+
+    reopened = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    reopened = _reopen(reopened, state.review.review_id)
+    assert not _has_download(reopened)
+    resumed = _resume(reopened)
+    assert [u.label for u in _panel(resumed).get("file_uploader")] == [_RESUME_FILE_UPLOAD]
+    assert not _has_download(resumed)
+    resumed = _upload_resume_file(resumed, continuation.encode())
+    assert _has_download(resumed)
+    assert _has_download(resumed, _RESUME_FILE_DOWNLOAD)
+    assert downloads[-1]() == original_comparison
+    assert continuation_downloads[-1]() == continuation
+    assert record.read_bytes() == before
+    assert resumed.session_state["review_state"] == state
+
+
+def test_ci_comparison_file_requires_a_local_save(workbench, downloads, monkeypatch):
+    continuation_downloads = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app, storage, state, _, _ = _ready(workbench)
+    review_id = state.review.review_id
+    store = JsonReviewStore(storage)
+    original_html = downloads[-1]()
+    original_download = continuation_downloads[-1]
+    original_file = original_download()
+
+    record = storage / f"{review_id}.json"
+    original_record = record.read_bytes()
+    retired_record = record.rename(storage.parent / "previous-review.json")
+    _expired(original_download)
+    app = app.run()
+
+    assert not app.exception
+    with pytest.raises(FileNotFoundError):
+        store.load(review_id)
+    assert retired_record.read_bytes() == original_record
+    assert app.session_state["review_state"] == state
+    assert _has_download(app)
+    assert downloads[-1]() == original_html
+    assert not _has_download(app, _RESUME_FILE_DOWNLOAD)
+    assert any(
+        caption.value.startswith("Save this review locally to download a CI comparison file")
+        for caption in _panel(app).get("caption")
+    )
+
+    app = app.button(key="save_review").click().run()
+    assert not app.exception
+    assert store.load(review_id) == state
+    assert _has_download(app, _RESUME_FILE_DOWNLOAD)
+    saved_file = continuation_downloads[-1]()
+    assert saved_file == original_file
+    _expired(original_download)
+
+    reopened = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    reopened = _reopen(reopened, review_id)
+    resumed = _upload_resume_file(_resume(reopened), saved_file.encode())
+    assert _has_download(resumed)
+    assert downloads[-1]() == original_html
+    assert store.load(review_id) == state
+
+
+@pytest.mark.parametrize("invalid", ["malformed", "other-review"])
+def test_resume_mode_refuses_invalid_replacement_and_expires_downloads(
+    workbench, downloads, monkeypatch, invalid,
+):
+    continuation_downloads = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app, _, _, _, _ = _ready(workbench)
+    manual_html = downloads[-1]
+    manual_file = continuation_downloads[-1]
+    raw = manual_file().encode()
+    app = _resume(app)
+    _expired(manual_html)
+    _expired(manual_file)
+    app = _upload_resume_file(app, raw)
+    resumed_html, resumed_file = downloads[-1], continuation_downloads[-1]
+    if invalid == "other-review":
+        value = json.loads(raw)
+        value["review"]["review_id"] = "00000000-0000-4000-8000-000000000001"
+        raw = json.dumps(value).encode()
+    else:
+        raw = b"{"
+    app = _upload_resume_file(app, raw)
+    assert any("saved CI comparison file is invalid" in error.value for error in app.error)
+    assert not _has_download(app)
+    assert not _has_download(app, _RESUME_FILE_DOWNLOAD)
+    _expired(resumed_html)
+    _expired(resumed_file)
+
+
+def test_pending_review_draft_prevents_reattachment_and_retires_downloads(
+    workbench, downloads, monkeypatch,
+):
+    continuation_downloads = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app, storage, state, _, _ = _ready(workbench)
+    record = storage / f"{state.review.review_id}.json"
+    before = record.read_bytes()
+    raw = continuation_downloads[-1]().encode()
+    app = _upload_resume_file(_resume(app), raw)
+    resumed_html, resumed_file = downloads[-1], continuation_downloads[-1]
+    app = app.text_input(key="criterion_text_AC-01").set_value("Unsubmitted edit").run()
+    assert not app.exception
+    assert not _panel(app).get("file_uploader")
+    assert not _has_download(app)
+    assert not _has_download(app, _RESUME_FILE_DOWNLOAD)
+    _expired(resumed_html)
+    _expired(resumed_file)
+    app = app.button(key="discard_criteria_draft").click().run()
+    assert not _has_download(app)
+    assert _has_download(_upload_resume_file(app, raw))
+    _expired(resumed_html)
+    _expired(resumed_file)
+    assert record.read_bytes() == before
+
+
+@pytest.mark.parametrize("during", [False, True])
+def test_resumed_upload_byte_drift_is_checked_before_and_after_rendering(
+    workbench, downloads, live_uploads, monkeypatch, during,
+):
+    from apps.web import ci_comparison
+
+    continuation_downloads = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app, _, _, _, _ = _ready(workbench)
+    raw = continuation_downloads[-1]().encode()
+    _upload_resume_file(_resume(app), raw)
+    uploaded = live_uploads[_RESUME_FILE_UPLOAD]
+
+    def drift():
+        uploaded.seek(0, 2)
+        uploaded.write(b"\n")
+
+    if during:
+        export = ci_comparison.export_ci_comparison_html
+
+        def change_after_render(comparison):
+            html = export(comparison)
+            drift()
+            return html
+
+        monkeypatch.setattr(ci_comparison, "export_ci_comparison_html", change_after_render)
+    else:
+        drift()
+    _expired(downloads[-1])
+    _expired(continuation_downloads[-1])

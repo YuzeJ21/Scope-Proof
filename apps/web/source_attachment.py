@@ -17,13 +17,19 @@ from scopeproof_core.github.client import (
 from scopeproof_core.reviews.source_attachment import (
     SourceAttachmentUnavailable,
     prepare_saved_source_attachment,
+    require_matching_selected_references,
     required_source_candidate_paths,
     review_source_context_fingerprint,
     validate_recorded_review_snapshot,
     validate_review_source_snapshot,
     validate_source_attachment,
 )
-from scopeproof_core.schemas.models import PullRequestSnapshot, ReviewInputOrigin, ReviewState
+from scopeproof_core.schemas.models import (
+    EvidenceSourceScope,
+    PullRequestSnapshot,
+    ReviewInputOrigin,
+    ReviewState,
+)
 from scopeproof_core.storage.json_store import JsonReviewStore
 
 
@@ -132,10 +138,14 @@ def observe_current_head(state: ReviewState, snapshot: PullRequestSnapshot) -> N
     ):
         return
     try:
-        validate_recorded_review_snapshot(
+        observed = validate_recorded_review_snapshot(
             state.review,
             snapshot.model_copy(update={"repository": state.review.repository}),
             source_origin=ReviewInputOrigin.LIVE_PUBLIC_GITHUB,
+            active_evidence=state.bundle.evidence if state.bundle is not None else (),
+        )
+        require_matching_selected_references(
+            state, observed, source_scope=EvidenceSourceScope.CHANGED_FILE,
         )
     except SourceAttachmentUnavailable as unavailable:
         if unavailable.observed_conflict:

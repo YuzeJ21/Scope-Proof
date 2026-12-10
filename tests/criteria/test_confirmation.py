@@ -91,6 +91,28 @@ def test_confirmation_record_rejects_changed_requirements(tmp_path: Path) -> Non
         validate_requirements_confirmation(requirements, record)
 
 
+def test_confirmation_record_rejects_a_duplicate_confirmer(tmp_path: Path) -> None:
+    requirements = tmp_path / "requirements.txt"
+    source = "Original requirement.\n"
+    requirements.write_text(source, encoding="utf-8")
+    record = tmp_path / "confirmation.json"
+    payload = json.dumps(confirmation_payload(source))
+    record.write_text(payload[:-1] + ', "confirmed_by": "Another owner"}', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="duplicate JSON field"):
+        validate_requirements_confirmation(requirements, record)
+
+
+def test_confirmation_record_rejects_excessive_json_nesting(tmp_path: Path) -> None:
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("Original requirement.\n", encoding="utf-8")
+    record = tmp_path / "confirmation.json"
+    record.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"(?:nesting|recursion) limit"):
+        validate_requirements_confirmation(requirements, record)
+
+
 @pytest.mark.parametrize("confirmed_by", ["", "   ", "\t\n"])
 def test_confirmation_record_rejects_blank_confirmer(
     tmp_path: Path, confirmed_by: str

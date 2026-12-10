@@ -5,19 +5,24 @@ from __future__ import annotations
 from importlib import import_module
 
 import pytest
+from pydantic import ValidationError
 
 from scopeproof_core.gates.validation import validated_review_state
 from scopeproof_core.reviews.lifecycle import append_resolution, revise_criteria
 from scopeproof_core.schemas.models import (
     CheckState,
     CIObservation,
+    EvidenceLevel,
     EvidenceSourceScope,
+    EvidenceType,
     HumanDecision,
     IngestionState,
     RepositoryVisibility,
     ResolutionEvent,
     RetrievedFile,
     ReviewInputOrigin,
+    ReviewState,
+    SelectableReferenceLine,
 )
 from scopeproof_core.storage.json_store import JsonReviewStore
 from tests.reviews.test_selected_references import append, source_state
@@ -104,6 +109,45 @@ def test_same_head_selected_reference_excerpt_contradiction_blocks_attachment(tm
     assert caught.value.observed_conflict is True
     assert path.read_bytes() == before
     assert state.bundle.reviewer_selected_references == [saved_reference]
+
+
+def test_historical_documentation_reference_stays_readable_and_reattachable(tmp_path):
+    _, original = source_state()
+    documentation = original.files[0].model_copy(update={"path": "tests/README.md"})
+    state, snapshot = source_state([documentation])
+    state = append(state, snapshot)
+    saved = state.model_dump(mode="python")
+    original_reference, = saved["bundle"]["reviewer_selected_references"]
+    assert original_reference["evidence_type"] is EvidenceType.DOCUMENTATION
+    assert original_reference["evidence_level"] is EvidenceLevel.E1
+
+    original_reference.update(evidence_type=EvidenceType.TEST, evidence_level=EvidenceLevel.E2)
+    with pytest.raises(ValidationError, match="must derive from its static source path"):
+        SelectableReferenceLine.model_validate({
+            field: original_reference[field] for field in SelectableReferenceLine.model_fields
+        })
+    historical = ReviewState.model_validate(saved)
+    store = JsonReviewStore(tmp_path / "reviews")
+    path = store.save(historical)
+    saved_bytes = path.read_bytes()
+    reopened = store.load(historical.review.review_id)
+
+    receipt = prepare(store, reopened, snapshot)
+
+    assert api().validate_source_attachment(reopened, receipt, snapshot, []) is None
+    assert reopened.bundle.gate == state.bundle.gate
+    reference, = reopened.bundle.reviewer_selected_references
+    assert (reference.evidence_type, reference.evidence_level) == (
+        EvidenceType.TEST, EvidenceLevel.E2,
+    )
+    assert path.read_bytes() == saved_bytes
+
+    altered = snapshot.model_copy(deep=True)
+    altered.files[0].lines[1].content = "The recorded source line changed."
+    with pytest.raises(api().SourceAttachmentUnavailable) as caught:
+        prepare(store, reopened, altered)
+    assert caught.value.observed_conflict
+    assert path.read_bytes() == saved_bytes
 
 
 def test_matching_metadata_cannot_restore_selected_reference_from_ambiguous_patch(tmp_path):
@@ -267,6 +311,16 @@ def test_candidate_paths_union_automatic_and_selected_sources_without_duplicates
     state = validated_review_state(state)
     state, selected_candidates = unchanged_reference_state(state, snapshot, ["src/selected.py"])
     candidates = [automatic, selected_candidates[0]]
+    store.save(state)
+    assert prepare(store, state, snapshot, candidates).review_id == state.review.review_id
+    altered = automatic.model_copy(update={"content": "Different text at the cited line."})
+    record = store.directory / f"{state.review.review_id}.json"
+    before = record.read_bytes()
+    with pytest.raises(api().SourceAttachmentUnavailable) as caught:
+        prepare(store, state, snapshot, [altered, selected_candidates[0]])
+    assert caught.value.observed_conflict
+    assert record.read_bytes() == before
+
     selected = next(
         line
         for line in import_module(

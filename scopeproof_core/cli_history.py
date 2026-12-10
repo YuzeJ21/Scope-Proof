@@ -58,7 +58,9 @@ def _export_history(args: argparse.Namespace) -> int:
         if args.output is None:
             print(rendered, end="")
         else:
-            atomic_create_text_with_receipt(Path(args.output), rendered)
+            output = Path(args.output)
+            store.require_export_destination(output)
+            atomic_create_text_with_receipt(output, rendered)
     return 0
 
 
@@ -80,7 +82,9 @@ def _export_criteria_changes(args: argparse.Namespace) -> int:
         if args.output is None:
             print(rendered, end="")
         else:
-            atomic_create_text_with_receipt(Path(args.output), rendered)
+            output = Path(args.output)
+            store.require_export_destination(output)
+            atomic_create_text_with_receipt(output, rendered)
     return 0
 
 

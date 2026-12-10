@@ -1,7 +1,5 @@
 """Explicit read-only saved requirements changes, separate from evidence comparison."""
 
-from collections.abc import Callable
-
 import streamlit as st
 
 from apps.web.deferred_exports import (
@@ -34,7 +32,6 @@ def render_criteria_comparison(
     historical: HistoricalAnalysisSelection,
     *,
     store: JsonReviewStore,
-    readable_markdown: Callable[[str], str],
 ) -> None:
     if "criteria_comparison_export_lease" not in st.session_state:
         st.session_state["criteria_comparison_export_lease"] = CriteriaComparisonExportLease()
@@ -62,7 +59,7 @@ def render_criteria_comparison(
             st.markdown("### Saved criteria revision changes")
             st.warning(CRITERIA_COMPARISON_BOUNDARY)
             with st.container(key="criteria_comparison_preview"):
-                st.markdown(readable_markdown(export_criteria_comparison_markdown(report)))
+                st.markdown(export_criteria_comparison_markdown(report))
             for label, renderer, suffix, mime in (
                 ("JSON", export_criteria_comparison_json, "json", "application/json"),
                 ("Markdown", export_criteria_comparison_markdown, "md", "text/markdown"),

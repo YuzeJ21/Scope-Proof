@@ -14,9 +14,11 @@ from scopeproof_core.github.client import (
     PullRequestNotFound,
     parse_pr_url,
 )
+from scopeproof_core.retrieval.engine import retrieve_evidence
 from scopeproof_core.schemas.models import (
     CheckState,
     CIObservation,
+    Criterion,
     IngestionState,
     LineChangeType,
 )
@@ -34,9 +36,9 @@ def fixture_transport(
     files_override: list[dict] | None = None,
     pull_status: int = 200,
     pull_headers: dict[str, str] | None = None,
-    check_data: dict | None = None,
+    check_data: dict | bytes | None = None,
     check_status: int = 200,
-    status_data: dict | None = None,
+    status_data: dict | bytes | None = None,
     status_status: int = 200,
     requested_urls: list[httpx.URL] | None = None,
     pull_repository: object = _DEFAULT_PULL_REPOSITORY,
@@ -125,6 +127,8 @@ def fixture_transport(
                 ],
             )
         if path.endswith("/check-runs"):
+            if isinstance(check_data, bytes):
+                return httpx.Response(check_status, content=check_data)
             return _response(
                 check_status,
                 check_data
@@ -132,6 +136,8 @@ def fixture_transport(
                 else {"check_runs": [{"status": "completed", "conclusion": "success"}]},
             )
         if path.endswith("/status"):
+            if isinstance(status_data, bytes):
+                return httpx.Response(status_status, content=status_data)
             return _response(
                 status_status,
                 status_data if status_data is not None else {"state": "success"},
@@ -192,6 +198,23 @@ def test_fetch_fails_closed_when_immutable_comparison_is_unavailable() -> None:
         GitHubClient(transport=fixture_transport(compare_status=503)).fetch_pull_request(
             "https://github.com/acme/widget/pull/42"
         )
+
+
+@pytest.mark.parametrize(
+    "invalid_name", [None, [], 42, ""], ids=["null", "list", "number", "empty"],
+)
+def test_fetch_rejects_malformed_files_in_a_truncated_immutable_comparison(
+    invalid_name: object,
+) -> None:
+    files = [{"filename": f"src/export_{index}.py"} for index in range(3)]
+    comparison = [*files[:2], {"filename": invalid_name}]
+    client = GitHubClient(
+        transport=fixture_transport(files_override=files, compare_files_override=comparison),
+        max_files=1,
+    )
+
+    with pytest.raises(GitHubIngestionError, match="immutable comparison"):
+        client.fetch_pull_request("https://github.com/acme/widget/pull/42")
 
 
 def test_parse_pr_url_accepts_only_github_pull_urls() -> None:
@@ -352,6 +375,198 @@ def test_client_maps_patch_lines_and_keeps_removed_lines_distinct() -> None:
     ]
 
 
+@pytest.mark.parametrize("cut", ["after-lf", "inside-identifier", "inside-utf8"])
+def test_patch_byte_limit_cannot_create_a_cited_identifier(cut: str) -> None:
+    complete_lines = "@@ -1 +1,3 @@\n existing\n+audit_counters = 1\n"
+    patch = complete_lines + "+track('batch_completed_v2')  # café"
+    limits = {
+        "after-lf": len(complete_lines.encode()),
+        "inside-identifier": len((complete_lines + "+track('batch_completed").encode()),
+        "inside-utf8": len(patch.encode()) - 1,
+    }
+    files = [{
+        "filename": "src/processor.py",
+        "status": "modified",
+        "additions": 2,
+        "changes": 2,
+        "patch": patch,
+    }]
+    url = "https://github.com/acme/widget/pull/42"
+    complete = GitHubClient(transport=fixture_transport(files_override=files)).fetch_pull_request(
+        url
+    )
+    clipped = GitHubClient(
+        transport=fixture_transport(files_override=files),
+        max_patch_bytes=limits[cut],
+    ).fetch_pull_request(url)
+    criteria = [
+        Criterion(criterion_id="AC-01", text="Track batch_completed"),
+        Criterion(criterion_id="AC-02", text="Record audit_counters"),
+    ]
+
+    assert clipped.ingestion_state is IngestionState.PARTIAL
+    assert clipped.warnings == ["Patch truncated for src/processor.py."]
+    assert clipped.files[0].truncated
+    expected, = retrieve_evidence(complete, criteria)
+    observed, = retrieve_evidence(clipped, criteria)
+    assert observed.criterion_id == expected.criterion_id == "AC-02"
+    assert observed.permalink == expected.permalink
+    assert observed.excerpt == expected.excerpt == "audit_counters = 1"
+    assert clipped.files[0].patch == complete_lines
+
+
+@pytest.mark.parametrize(
+    ("remaining_bytes_offset", "retains_clipped_file"),
+    [(0, True), (-1, False)],
+    ids=["complete-prefix-fits", "one-byte-too-small"],
+)
+def test_total_diff_limit_is_charged_for_retained_patch_bytes(
+    remaining_bytes_offset: int, retains_clipped_file: bool,
+) -> None:
+    first_patch = "@@ -8 +8 @@\n-old_export()\n+prepare_export()\n"
+    retained_prefix = "@@ -20 +20,3 @@\n context()\n+audit_counters = 1\n"
+    second_patch = retained_prefix + "+track('batch_completed_v2')  # café"
+    files = [
+        {
+            "filename": "src/export.py",
+            "status": "modified",
+            "additions": 1,
+            "deletions": 1,
+            "changes": 2,
+            "patch": first_patch,
+        },
+        {
+            "filename": "src/processor.py",
+            "status": "modified",
+            "additions": 2,
+            "deletions": 0,
+            "changes": 2,
+            "patch": second_patch,
+        },
+    ]
+    total_cap = len((first_patch + retained_prefix).encode()) + remaining_bytes_offset
+    snapshot = GitHubClient(
+        transport=fixture_transport(files_override=files),
+        max_patch_bytes=len(retained_prefix.encode()) + 8,
+        max_total_diff_bytes=total_cap,
+    ).fetch_pull_request("https://github.com/acme/widget/pull/42")
+
+    assert snapshot.ingestion_state is IngestionState.PARTIAL
+    retained_bytes = sum(len(file.patch.encode()) for file in snapshot.files)
+    assert retained_bytes <= total_cap
+    first, *remaining = snapshot.files
+    assert first.path == "src/export.py" and first.patch == first_patch
+    assert not first.truncated
+    assert [(line.change_type, line.line_number, line.content) for line in first.lines] == [
+        (LineChangeType.REMOVED, 8, "old_export()"),
+        (LineChangeType.ADDED, 8, "prepare_export()"),
+    ]
+
+    if retains_clipped_file:
+        second, = remaining
+        assert second.path == "src/processor.py" and second.patch == retained_prefix
+        assert second.truncated
+        assert [(line.change_type, line.line_number, line.content) for line in second.lines] == [
+            (LineChangeType.CONTEXT, 20, "context()"),
+            (LineChangeType.ADDED, 21, "audit_counters = 1"),
+        ]
+        assert retained_bytes == total_cap
+        assert snapshot.warnings == ["Patch truncated for src/processor.py."]
+        assert snapshot.skipped_files == []
+    else:
+        assert remaining == []
+        assert snapshot.warnings == ["Total diff limit reached; skipped 1 changed files."]
+        assert snapshot.skipped_files == ["src/processor.py"]
+
+
+@pytest.mark.parametrize(
+    "processor_patch",
+    [
+        pytest.param(
+            "@@ -10 +10,2 @@ process()\n-before()\n+track('batch_completed",
+            id="incomplete-hunk",
+        ),
+        pytest.param(
+            "@@ -10 +10 @@ process()\n-before()\n+track('batch_completed')",
+            id="omitted-hunk",
+        ),
+    ],
+)
+def test_incomplete_api_patch_is_excluded_from_evidence(processor_patch: str) -> None:
+    files = [
+        {
+            "filename": "src/processor.py",
+            "status": "modified",
+            "additions": 2,
+            "deletions": 1,
+            "changes": 3,
+            "patch": processor_patch,
+        },
+        {
+            "filename": "src/audit.py",
+            "status": "modified",
+            "additions": 2,
+            "deletions": 2,
+            "changes": 4,
+            "patch": (
+                "@@ -1,2 +1,2 @@ audit()\n context()\n-old_audit = 1\n+audit_counters = 1\n"
+                "@@ -8 +8 @@ close()\n-close_old()\n+close_new()"
+            ),
+        },
+    ]
+    snapshot = GitHubClient(transport=fixture_transport(files_override=files)).fetch_pull_request(
+        "https://github.com/acme/widget/pull/42"
+    )
+
+    assert snapshot.ingestion_state is IngestionState.PARTIAL
+    assert snapshot.skipped_files == ["src/processor.py"]
+    assert snapshot.warnings == [
+        "Patch incomplete or malformed for src/processor.py. The file was excluded."
+    ]
+    assert [file.path for file in snapshot.files] == ["src/audit.py"]
+    evidence, = retrieve_evidence(snapshot, [
+        Criterion(criterion_id="AC-01", text="Track batch_completed"),
+        Criterion(criterion_id="AC-02", text="Record audit_counters"),
+    ])
+    assert evidence.criterion_id == "AC-02"
+    assert evidence.file_path == "src/audit.py"
+    assert evidence.line_start == 2
+    assert evidence.excerpt == "audit_counters = 1"
+
+
+@pytest.mark.parametrize(
+    ("boundary", "keep_last_line"),
+    [("", False), ("\\ No new", False), ("\\ No newline at end of file\n", True)],
+)
+def test_patch_byte_limit_keeps_only_lines_with_original_endings(
+    boundary: str, keep_last_line: bool,
+) -> None:
+    complete_lines = "@@ -1,2 +1,3 @@\n existing\r\n"
+    annotated_line = "-last_line()\r\n"
+    marker = "\\ No newline at end of file\n"
+    patch = complete_lines + annotated_line + marker + "+audit_counters = 1\r\n+new"
+    snapshot = GitHubClient(
+        transport=fixture_transport(files_override=[{
+            "filename": "src/processor.py",
+            "status": "modified",
+            "additions": 2,
+            "deletions": 1,
+            "changes": 3,
+            "patch": patch,
+        }]),
+        max_patch_bytes=len((complete_lines + annotated_line + boundary).encode()),
+    ).fetch_pull_request("https://github.com/acme/widget/pull/42")
+
+    changed_file, = snapshot.files
+    expected_lines = ["existing"]
+    if keep_last_line:
+        expected_lines.append("last_line()\r")
+    assert [line.content for line in changed_file.lines] == expected_lines
+    assert changed_file.patch == (
+        complete_lines + annotated_line + marker if keep_last_line else complete_lines
+    )
+
+
 @pytest.mark.parametrize(
     ("include_patch", "patch_value"),
     [
@@ -390,10 +605,10 @@ def test_unavailable_patch_does_not_discard_available_text_patches() -> None:
     available_patch = {
         "filename": "src/export.py",
         "status": "modified",
-        "additions": 1,
+        "additions": 2,
         "deletions": 0,
-        "changes": 1,
-        "patch": "@@ -1 +1 @@\n+def export_csv():\n+    return rows",
+        "changes": 2,
+        "patch": "@@ -0,0 +1,2 @@\n+def export_csv():\n+    return rows",
     }
     unavailable_patch = {
         "filename": "assets/logo.bin",
@@ -456,6 +671,74 @@ def test_check_runs_and_commit_status_aggregate_to_passing() -> None:
         "https://github.com/acme/widget/pull/42"
     )
     assert snapshot.check_state is CheckState.PASSING
+
+
+@pytest.mark.parametrize("state", ["success", "failure"])
+@pytest.mark.parametrize("lane", ["check runs", "legacy status response"])
+def test_ci_from_another_commit_cannot_describe_the_reviewed_head(lane: str, state: str) -> None:
+    use_check_runs = lane == "check runs"
+    snapshot = GitHubClient(
+        transport=fixture_transport(
+            check_data={
+                "total_count": int(use_check_runs),
+                "check_runs": (
+                    [{"head_sha": "other123", "status": "completed", "conclusion": state}]
+                    if use_check_runs
+                    else []
+                ),
+            },
+            status_data={
+                "sha": "head123" if use_check_runs else "other123",
+                "total_count": int(not use_check_runs),
+                "statuses": [] if use_check_runs else [{"state": state}],
+            },
+        )
+    ).fetch_pull_request("https://github.com/acme/widget/pull/42")
+
+    assert snapshot.head_sha == "head123"
+    assert snapshot.check_state is CheckState.UNAVAILABLE
+    assert snapshot.ingestion_state is IngestionState.COMPLETE
+    observation = snapshot.ci_observation
+    assert observation.collection_complete is False
+    assert observation.total_check_runs == 0
+    assert observation.concrete_legacy_status_count == 0
+    assert len(observation.collection_notes) == 1
+    assert lane in observation.collection_notes[0]
+    assert "different commit" in observation.collection_notes[0]
+
+
+@pytest.mark.parametrize(
+    ("reviewed_conclusion", "other_conclusion", "expected_state"),
+    [
+        ("success", None, CheckState.PASSING),
+        ("success", "failure", CheckState.UNAVAILABLE),
+        ("failure", "success", CheckState.FAILING),
+    ],
+)
+def test_ci_retains_only_observations_for_the_reviewed_head(
+    reviewed_conclusion: str, other_conclusion: str | None, expected_state: CheckState
+) -> None:
+    check_runs = [
+        {"head_sha": "head123", "status": "completed", "conclusion": reviewed_conclusion}
+    ]
+    if other_conclusion is not None:
+        check_runs.append(
+            {"head_sha": "other123", "status": "completed", "conclusion": other_conclusion}
+        )
+    snapshot = GitHubClient(
+        transport=fixture_transport(
+            check_data={"total_count": len(check_runs), "check_runs": check_runs},
+            status_data={"sha": "head123", "total_count": 1, "statuses": [{"state": "success"}]},
+        )
+    ).fetch_pull_request("https://github.com/acme/widget/pull/42")
+
+    assert snapshot.check_state is expected_state
+    observation = snapshot.ci_observation
+    assert observation.collection_complete is (other_conclusion is None)
+    assert observation.total_check_runs == 1
+    assert observation.successful_legacy_statuses == 1
+    assert observation.successful_check_runs == int(reviewed_conclusion == "success")
+    assert observation.failing_check_runs == int(reviewed_conclusion == "failure")
 
 
 def test_client_requests_maximum_bounded_ci_observation_pages() -> None:
@@ -575,6 +858,45 @@ def test_unavailable_ci_endpoint_fails_closed_when_remaining_endpoint_succeeds(
         "CI observation collection is incomplete. Passing cannot be concluded."
     )
     assert "passing cannot be concluded" in snapshot.ci_observation.reason.lower()
+
+
+@pytest.mark.parametrize("malformed_body", [b"{", b"null", b"[]"], ids=["json", "null", "list"])
+@pytest.mark.parametrize("lane", ["check-runs", "legacy status"])
+@pytest.mark.parametrize(
+    ("other_state", "expected_state"),
+    [
+        ("success", CheckState.UNAVAILABLE),
+        ("pending", CheckState.PENDING),
+        ("failure", CheckState.FAILING),
+    ],
+)
+def test_malformed_ci_response_preserves_pr_source_and_observed_peer_state(
+    malformed_body: bytes, lane: str, other_state: str, expected_state: CheckState,
+) -> None:
+    pending = other_state == "pending"
+    snapshot = GitHubClient(
+        transport=fixture_transport(
+            check_data=malformed_body if lane == "check-runs" else {
+                "total_count": 1,
+                "check_runs": [{
+                    "head_sha": "head123",
+                    "status": "in_progress" if pending else "completed",
+                    "conclusion": None if pending else other_state,
+                }],
+            },
+            status_data=malformed_body if lane == "legacy status" else {
+                "sha": "head123", "total_count": 1, "statuses": [{"state": other_state}],
+            },
+        )
+    ).fetch_pull_request("https://github.com/acme/widget/pull/42")
+
+    assert snapshot.check_state is expected_state
+    assert snapshot.ingestion_state is IngestionState.COMPLETE
+    assert [file.path for file in snapshot.files] == ["src/export_0.py"]
+    assert snapshot.ci_observation.collection_complete is False
+    assert snapshot.ci_observation.collection_notes == [
+        f"GitHub {lane} response was not a valid JSON object"
+    ]
 
 
 def test_empty_legacy_pending_does_not_override_completed_successful_check_run() -> None:
