@@ -20,7 +20,7 @@ from scopeproof_core.reviews.ci_continuation import (
     export_ci_continuation,
     load_ci_continuation,
 )
-from scopeproof_core.reviews.ci_status import CI_STATUS_LABELS, MAX_CI_STATUS_BYTES
+from scopeproof_core.reviews.ci_status import CI_STATUS_LABELS, MAX_CI_STATUS_BYTES, CITestStatus
 from scopeproof_core.schemas.models import ReviewBundle
 
 _LEASE_KEY = "ci_comparison_download_expired"
@@ -134,6 +134,17 @@ def render_ci_continuation(
     )
 
 
+def _result_label(test: CITestStatus | None) -> str:
+    if test is None:
+        return "Not mapped"
+    label = CI_STATUS_LABELS[test.status]
+    if test.status == "unknown":
+        # The projection cites both sides of a conflict and no runs for a missing result.
+        reason = "conflicting results" if test.run_ids else "no result supplied"
+        return f"{label} · {reason}"
+    return label
+
+
 def _render_comparison(
     comparison: CIStatusComparison,
     require_current_inputs: Callable[[ReviewBundle], None],
@@ -167,10 +178,8 @@ def _render_comparison(
             "Context change": _CHANGES[row.change],
             "Previous criteria": ", ".join(row.previous_criterion_ids),
             "Current criteria": ", ".join(row.current_criterion_ids),
-            "Previous result": (
-                CI_STATUS_LABELS[row.previous.status] if row.previous else "Not mapped"
-            ),
-            "Current result": CI_STATUS_LABELS[row.current.status] if row.current else "Not mapped",
+            "Previous result": _result_label(row.previous),
+            "Current result": _result_label(row.current),
             "Previous runs": (
                 ", ".join(f"`{run}`" for run in row.previous.run_ids) if row.previous else ""
             ),

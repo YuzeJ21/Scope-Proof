@@ -252,7 +252,52 @@ def test_previous_mapping_gap_is_distinct_from_a_current_missing_result(workbenc
     assert not panel.get("warning")
     table, = (t for t in panel.get("table") if "Previous result" in t.value.columns)
     row, = [r for r in table.value.to_dict(orient="records") if r["Current criteria"] == "AC-01"]
-    assert (row["Previous result"], row["Current result"]) == ("Not mapped", "Unknown")
+    assert (row["Previous result"], row["Current result"]) == (
+        "Not mapped", "Unknown · no result supplied",
+    )
+
+
+def test_comparison_distinguishes_conflicts_from_missing_results_after_reopening(
+    workbench, downloads, monkeypatch,
+):
+    files = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app, storage, state, previous, _ = workbench
+    record = storage / f"{state.review.review_id}.json"
+    original = record.read_bytes()
+
+    def conflicting_runs(test_id):
+        manifest = json.loads(previous)
+        manifest["runs"] = [
+            {
+                "run_id": run_id, "head_sha": state.review.head_sha,
+                "source_url": f"https://ci.example.invalid/runs/{run_id}",
+                "outcomes": {test_id: outcome},
+            }
+            for run_id, outcome in (("B", "failed"), ("B-retry", "passed"))
+        ]
+        return json.dumps(manifest).encode()
+
+    def check_results(app):
+        table, = (t for t in _panel(app).get("table") if "Previous result" in t.value.columns)
+        rows = table.value.set_index("Expected test")
+        conflict = ("Unknown · conflicting results", "`B`, `B-retry`")
+        missing = ("Unknown · no result supplied", "")
+        for test, before, after in (
+            ("`category_filter`", conflict, missing), ("`csv_header`", missing, conflict),
+        ):
+            row = rows.loc[test]
+            assert (row["Previous result"], row["Previous runs"]) == before
+            assert (row["Current result"], row["Current runs"]) == after
+
+    app = _enable(_upload(app, conflicting_runs("csv_header")))
+    app = _upload(app, conflicting_runs("category_filter"), previous=True)
+    check_results(app)
+    html, pair = downloads[-1](), files[-1]()
+    reopened = _upload_resume_file(_resume(app), pair.encode())
+    check_results(reopened)
+    assert downloads[-1]() == html
+    assert files[-1]() == pair
+    assert record.read_bytes() == original
 
 
 def test_run_outcome_changes_are_visible_when_effective_test_result_is_retained(workbench):
