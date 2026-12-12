@@ -104,6 +104,23 @@ def test_active_marker_and_private_directory_changes_fail_closed(volume, damage,
     assert (directory / f"{state.review.review_id}.json").read_bytes() == raw
 
 
+@pytest.mark.parametrize("source", ["marker", "binding"])
+def test_duplicate_storage_identity_blocks_live_access(volume, monkeypatch, source):
+    directory, binding, state, raw = volume
+    marker = directory / MARKER
+    prefix = '{"storage_id":"' + "0" * 32 + '",'
+    payload = binding.model_dump_json()
+    if source == "marker":
+        marker.write_text(prefix + marker.read_text()[1:])
+    else:
+        payload = prefix + payload[1:]
+    monkeypatch.setenv(PILOT_BINDING_ENV, payload)
+
+    with pytest.raises(PilotStoreUnavailable):
+        workbench_store(directory)
+    assert (directory / f"{state.review.review_id}.json").read_bytes() == raw
+
+
 def test_workbench_binding_is_explicit_and_never_falls_back(volume, tmp_path, monkeypatch):
     directory, binding, state, _ = volume
     monkeypatch.delenv(PILOT_BINDING_ENV, raising=False)

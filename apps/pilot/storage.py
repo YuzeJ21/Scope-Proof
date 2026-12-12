@@ -11,14 +11,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from apps.pilot.config import (
-    MARKER,
     PilotConfig,
-    StoreIdentity,
     _absolute_path,
     _private_directory,
+    read_store_identity,
     validate_storage,
 )
-from scopeproof_core.storage.atomic_files import read_text_no_follow
+from scopeproof_core.schemas.strict_json import require_unique_json_fields
 from scopeproof_core.storage.json_store import JsonReviewStore, UnsafeReviewStore
 
 PILOT_BINDING_ENV = "SCOPEPROOF_PILOT_STORE_BINDING"
@@ -53,9 +52,7 @@ class PilotStoreBinding(BaseModel):
                 or stat.S_IMODE(metadata.st_mode) != 0o700
             ):
                 raise ValueError("pilot volume differs")
-            marker = StoreIdentity.model_validate_json(read_text_no_follow(
-                directory / MARKER, max_bytes=1024,
-            ))
+            marker = read_store_identity(directory)
             if (marker.storage_id, marker.owner_username) != (
                 self.storage_id, self.owner_username,
             ):
@@ -99,6 +96,7 @@ def workbench_store(directory: Path) -> JsonReviewStore:
     try:
         if len(raw.encode("utf-8")) > _MAX_BINDING_BYTES:
             raise ValueError("pilot binding exceeds its bound")
+        require_unique_json_fields(raw, artifact="pilot store binding")
         binding = PilotStoreBinding.model_validate_json(raw)
         if str(directory) != binding.storage_dir:
             raise ValueError("workbench path differs from bound pilot volume")

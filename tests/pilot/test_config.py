@@ -48,6 +48,32 @@ def test_initialize_persists_private_hash_and_reloads_exact_volume(initialized):
     assert value.hostname == "localhost" and value.port == 8443
 
 
+def test_conflicting_configuration_is_refused_without_exposing_values(initialized):
+    path, _, _ = initialized
+    conflicting = '{"password_hash":"CONSTRUCTED_PRIVATE_VALUE",' + path.read_text()[1:]
+    path.write_text(conflicting)
+
+    with pytest.raises(ValueError, match="duplicate JSON field") as error:
+        config.load_config(path)
+    assert "CONSTRUCTED_PRIVATE_VALUE" not in str(error.value)
+    assert path.read_text() == conflicting
+
+
+def test_ambiguous_store_owner_blocks_startup_and_credential_rotation(initialized, tmp_path):
+    path, store, _ = initialized
+    marker = store / config.MARKER
+    conflicting = '{"owner_username":"another-owner",' + marker.read_text()[1:]
+    marker.write_text(conflicting)
+    rotated = tmp_path / "rotated.json"
+
+    with pytest.raises(ValueError, match="duplicate JSON field"):
+        config.load_config(path)
+    with pytest.raises(ValueError, match="duplicate JSON field"):
+        config.initialize_pilot(rotated, store, password=_PASSWORD)
+    assert not rotated.exists()
+    assert marker.read_text() == conflicting
+
+
 @pytest.mark.parametrize("candidate", [None, b"not-text", [], "", "x" * 19, "x" * 257,
     "\ud800" * 20, "valid-length-but\x00wrong-password"])
 def test_malformed_password_candidate_is_false_without_exception(initialized, candidate):

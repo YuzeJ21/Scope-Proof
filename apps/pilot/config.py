@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from scopeproof_core.schemas.strict_json import require_unique_json_fields
 from scopeproof_core.storage.atomic_files import (
     atomic_create_text,
     atomic_create_text_with_receipt,
@@ -134,12 +135,16 @@ class PilotConfig(BaseModel):
         return hmac.compare_digest(derived.hex(), self.password_hash)
 
 
+def read_store_identity(directory: Path) -> StoreIdentity:
+    raw = read_text_no_follow(directory / MARKER, max_bytes=1024)
+    require_unique_json_fields(raw, artifact="pilot store marker")
+    return StoreIdentity.model_validate_json(raw)
+
+
 def validate_storage(config: PilotConfig) -> Path:
     """Refuse a missing/replaced volume instead of creating an empty fallback."""
     directory = _private_directory(Path(config.storage_dir))
-    marker = StoreIdentity.model_validate_json(read_text_no_follow(
-        directory / MARKER, max_bytes=1024,
-    ))
+    marker = read_store_identity(directory)
     if (marker.storage_id, marker.owner_username) != (
         config.storage_id, config.owner_username,
     ):
@@ -156,6 +161,7 @@ def load_config(path: Path) -> PilotConfig:
         stat.S_IMODE(metadata.st_mode) & 0o077
     ):
         raise ValueError("pilot configuration must be owner-owned with mode 0600")
+    require_unique_json_fields(raw, artifact="pilot configuration")
     config = PilotConfig.model_validate_json(raw)
     validate_storage(config)
     return config
@@ -191,7 +197,7 @@ def initialize_pilot(
     marker_path = directory / MARKER
     new_marker = None
     if marker_path.exists() or marker_path.is_symlink():
-        marker = StoreIdentity.model_validate_json(read_text_no_follow(marker_path, max_bytes=1024))
+        marker = read_store_identity(directory)
         if marker.owner_username != owner_username:
             raise ValueError("an existing pilot store cannot change owner")
         config = config.model_copy(update={"storage_id": marker.storage_id})
