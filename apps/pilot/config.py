@@ -8,7 +8,7 @@ import os
 import re
 import secrets
 import stat
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -225,6 +225,11 @@ def initialize_pilot(
             raise ValueError("an existing pilot store cannot change owner")
         config = config.model_copy(update={"storage_id": marker.storage_id})
     else:
+        # A restored archive never includes a process lock. A lock without its
+        # marker may belong to a running pilot that has lost its store identity.
+        lock = directory / LOCK
+        if lock.exists() or lock.is_symlink():
+            raise ValueError("pilot store is missing its owner marker")
         # Adoption of a restored store validates every discovered record first.
         store = JsonReviewStore(directory)
         ids = pilot_review_ids(directory)
@@ -233,14 +238,19 @@ def initialize_pilot(
         if pilot_review_ids(directory) != ids:
             raise ValueError("review inventory changed during owner setup")
         new_marker = StoreIdentity(storage_id=config.storage_id, owner_username=owner_username)
-    receipt = atomic_create_text_with_receipt(config_path, config.model_dump_json(indent=2) + "\n")
-    if new_marker is not None:
+    # New stores use exclusive marker creation. Reissuing credentials instead
+    # requires the same stopped-pilot lease as every other maintenance operation.
+    with exclusive_pilot_store(config) if new_marker is None else nullcontext():
+        receipt = atomic_create_text_with_receipt(
+            config_path, config.model_dump_json(indent=2) + "\n",
+        )
         try:
-            atomic_create_text(marker_path, new_marker.model_dump_json() + "\n")
+            if new_marker is not None:
+                atomic_create_text(marker_path, new_marker.model_dump_json() + "\n")
+            validate_storage(config)
         except BaseException:
             rollback_created_file(receipt)
             raise
-    validate_storage(config)
     return config
 
 

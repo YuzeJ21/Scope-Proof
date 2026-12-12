@@ -465,6 +465,59 @@ def test_concurrent_initializers_publish_only_the_winning_configuration(tmp_path
     assert result.owner_username == winner
 
 
+def test_reissuing_credentials_requires_a_stopped_pilot(initialized, tmp_path):
+    path, store, value = initialized
+    original = path.read_bytes()
+    rotated = tmp_path / "rotated.json"
+    replacement = "CONSTRUCTED-replacement-password-1234"
+    with config.exclusive_pilot_store(value):
+        with pytest.raises(ValueError, match="stop the active pilot"):
+            config.initialize_pilot(rotated, store, password=replacement)
+        assert not rotated.exists()
+        assert path.read_bytes() == original
+
+    reissued = config.initialize_pilot(rotated, store, password=replacement)
+    assert reissued.storage_id == value.storage_id
+    assert config.load_config(rotated).verify_password(replacement)
+    assert not reissued.verify_password(_PASSWORD)
+    assert path.read_bytes() == original
+
+
+def test_rotation_holds_store_until_publication_and_rolls_back_on_marker_loss(
+    initialized, tmp_path, monkeypatch,
+):
+    path, store, value = initialized
+    rotated = tmp_path / "rotated.json"
+    publish = config.atomic_create_text_with_receipt
+
+    def lose_marker(target, text):
+        with (
+            pytest.raises(ValueError, match="stop the active pilot"),
+            config.exclusive_pilot_store(value),
+        ):
+            pytest.fail("rotation released the store before publication")
+        receipt = publish(target, text)
+        (store / config.MARKER).unlink()
+        return receipt
+
+    monkeypatch.setattr(config, "atomic_create_text_with_receipt", lose_marker)
+    with pytest.raises(FileNotFoundError):
+        config.initialize_pilot(rotated, store, password=_PASSWORD)
+    assert path.exists()
+    assert not rotated.exists()
+
+
+def test_missing_active_store_marker_cannot_be_reclaimed_as_a_restore(initialized, tmp_path):
+    _, store, value = initialized
+    marker = store / config.MARKER
+    other = tmp_path / "other.json"
+    with config.exclusive_pilot_store(value):
+        marker.unlink()
+        with pytest.raises(ValueError, match="missing its owner marker"):
+            config.initialize_pilot(other, store, password=_PASSWORD, owner_username="other")
+    assert not other.exists() and not marker.exists()
+
+
 def test_exclusive_store_lease_blocks_other_maintenance_and_releases_cleanly(initialized):
     _, store, value = initialized
     with (
