@@ -195,6 +195,57 @@ def test_wrong_localhost_certificate_stops_preflight_and_installation(
     assert not owner.exists()
 
 
+@pytest.mark.parametrize("method", ["provided", "mkcert"])
+@pytest.mark.parametrize("wrong_host", [True, False], ids=["wrong-host", "localhost"])
+def test_installed_tls_pair_is_checked_before_owner_prompt(
+    tmp_path, inputs, monkeypatch, method, wrong_host,
+):
+    owner = tmp_path / "owner"
+    certificate = tmp_path / "provided.pem"
+    certificate.write_bytes(inputs["certificate"].read_bytes())
+    staged = inputs["certificate"]
+    if wrong_host:
+        staged = tmp_path / "other-host.pem"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-new", "-key", str(inputs["private_key"]),
+             "-days", "1", "-subj", "/CN=example.invalid", "-out", str(staged)],
+            check=True, capture_output=True, timeout=15,
+        )
+    arguments = {**inputs, "certificate": certificate}
+    if method == "mkcert":
+        arguments.update(
+            tls_method="mkcert", approve_local_trust=True, certificate=None, private_key=None,
+        )
+        monkeypatch.setattr(shutil, "which", lambda name: "/fixture/mkcert")
+
+    def simulate_install(command, **kwargs):
+        if "pip" in command and method == "provided":
+            # The supplied file can change while dependencies are being installed.
+            certificate.write_bytes(staged.read_bytes())
+        elif "-cert-file" in command:
+            cert = Path(command[command.index("-cert-file") + 1])
+            key = Path(command[command.index("-key-file") + 1])
+            cert.write_bytes(staged.read_bytes())
+            key.write_bytes(inputs["private_key"].read_bytes())
+        elif "init" in command:
+            if wrong_host:
+                pytest.fail("must reject the installed TLS pair before requesting a password")
+            raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(setup, "_socket_preflight", lambda: None)
+    monkeypatch.setattr(subprocess, "run", simulate_install)
+    if wrong_host:
+        with pytest.raises(ValueError, match="localhost"):
+            setup.prepare(owner, **arguments)
+    else:
+        with pytest.raises(subprocess.CalledProcessError) as stopped:
+            setup.prepare(owner, **arguments)
+        assert stopped.value.cmd[1] == "init"
+    assert (owner / "tls/cert.pem").read_bytes() == staged.read_bytes()
+    assert not (owner / "config/owner.json").exists()
+
+
 def test_socket_failure_precedes_directory_creation_and_installation(tmp_path, inputs, monkeypatch):
     owner = tmp_path / "must-not-exist"
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))

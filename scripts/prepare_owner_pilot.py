@@ -265,6 +265,10 @@ def prepare(
             _copy_new(certificate, cert)
             _copy_new(private_key, key)
 
+        # The pinned installer checks key pairing only. Verify localhost against
+        # the actual copied or generated files before prompting for credentials.
+        _validate_tls_method("provided", False, cert, key, interactive=True)
+
         config = root / "config/owner.json"
         # Inherit the Terminal directly: getpass is hidden and the CLI enforces TTY input.
         subprocess.run([
