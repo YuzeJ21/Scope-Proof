@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from threading import Event
 from typing import TypeVar
 
 from scopeproof_core.reviews.comparison import ReviewComparison
@@ -38,6 +39,49 @@ _EXPORT_REVALIDATION_MESSAGE = (
 
 class DeferredExportUnavailable(RuntimeError):
     """Raised when a click-time export cannot reproduce persisted review truth."""
+
+
+def deferred_ci_export(
+    prepare_download: Callable[[ExportRenderer], Callable[[], str]],
+    renderer: Callable[[ReviewBundle], str],
+    *,
+    require_inputs: Callable[[ReviewBundle], None],
+    lease: Event,
+    message: str,
+) -> Callable[[], str]:
+    """Expire sibling downloads on the first failed review or CI input check."""
+    def check(bundle: ReviewBundle) -> None:
+        try:
+            require_inputs(bundle)
+        except (OSError, ValueError):
+            raise DeferredExportUnavailable(message) from None
+        if lease.is_set():
+            raise DeferredExportUnavailable(message)
+
+    def render(source: ExportSource) -> str:
+        bundle = source.bundle if isinstance(source, ReviewState) else source
+        if bundle is None:
+            raise DeferredExportUnavailable(message)
+        check(bundle)
+        result = renderer(bundle)
+        check(bundle)
+        return result
+
+    prepared = prepare_download(render)
+
+    def download() -> str:
+        if lease.is_set():
+            raise DeferredExportUnavailable(message)
+        try:
+            result = prepared()
+        except DeferredExportUnavailable:
+            lease.set()
+            raise
+        if lease.is_set():
+            raise DeferredExportUnavailable(message)
+        return result
+
+    return download
 
 
 @dataclass

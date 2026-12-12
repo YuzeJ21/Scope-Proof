@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from io import BytesIO
-from pathlib import Path
 from threading import Event
 
 import streamlit as st
 
-from apps.web.deferred_exports import DeferredExportUnavailable, ExportRenderer, ExportSource
+from apps.web.deferred_exports import DeferredExportUnavailable, ExportRenderer, deferred_ci_export
 from scopeproof_core.reporting.ci_comparison import export_ci_comparison_html
 from scopeproof_core.reviews.ci_comparison import (
     CI_COMPARISON_BOUNDARY,
@@ -22,9 +20,8 @@ from scopeproof_core.reviews.ci_continuation import (
     export_ci_continuation,
     load_ci_continuation,
 )
-from scopeproof_core.reviews.ci_handoff import load_exact_ci_manifest_with_payload
 from scopeproof_core.reviews.ci_status import CI_STATUS_LABELS, MAX_CI_STATUS_BYTES
-from scopeproof_core.schemas.models import ReviewBundle, ReviewState
+from scopeproof_core.schemas.models import ReviewBundle
 
 _LEASE_KEY = "ci_comparison_download_expired"
 _EXPIRED = (
@@ -47,8 +44,7 @@ def render_ci_comparison(
     bundle: ReviewBundle,
     *,
     current_payload: bytes,
-    current_upload: BytesIO | None,
-    handoff_directory: Path | None,
+    require_current_manifest: Callable[[ReviewBundle], None],
     widget_suffix: str,
     prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None,
     review_saved: bool,
@@ -84,15 +80,8 @@ def render_ci_comparison(
         return
 
     def require_current_inputs(authoritative: ReviewBundle) -> None:
+        require_current_manifest(authoritative)
         if previous_upload.getvalue() != previous_payload:
-            raise DeferredExportUnavailable(_EXPIRED)
-        if current_upload is not None:
-            payload = current_upload.getvalue()
-        elif handoff_directory is not None:
-            _, payload = load_exact_ci_manifest_with_payload(handoff_directory, authoritative)
-        else:
-            raise DeferredExportUnavailable(_EXPIRED)
-        if payload != current_payload:
             raise DeferredExportUnavailable(_EXPIRED)
 
     _render_comparison(
@@ -205,30 +194,17 @@ def _render_comparison(
     lease = Event()
     st.session_state[_LEASE_KEY] = lease
 
-    def require_current(source: ExportSource) -> ReviewBundle:
-        authoritative = source.bundle if isinstance(source, ReviewState) else source
-        if lease.is_set() or authoritative is None:
-            raise DeferredExportUnavailable(_EXPIRED)
-        try:
-            require_current_inputs(authoritative)
-        except (OSError, ValueError):
-            raise DeferredExportUnavailable(_EXPIRED) from None
-        if lease.is_set():
-            raise DeferredExportUnavailable(_EXPIRED)
-        return authoritative
-
-    def guarded(renderer: Callable[[CIStatusComparison], str]) -> ExportRenderer:
-        def render(source: ExportSource) -> str:
-            authoritative = require_current(source)
-            result = renderer(
+    def guarded(renderer: Callable[[CIStatusComparison], str]) -> Callable[[], str]:
+        def render(authoritative: ReviewBundle) -> str:
+            return renderer(
                 compare_ci_status(
                     authoritative, comparison.previous_payload, comparison.current_payload,
                 ),
             )
-            require_current(source)
-            return result
-
-        return render
+        return deferred_ci_export(
+            prepare_download, render, require_inputs=require_current_inputs,
+            lease=lease, message=_EXPIRED,
+        )
 
     review = comparison.bundle.review
     filename = (
@@ -237,7 +213,7 @@ def _render_comparison(
     )
     st.download_button(
         "Download CI comparison",
-        data=prepare_download(guarded(lambda value: export_ci_comparison_html(value))),
+        data=guarded(lambda value: export_ci_comparison_html(value)),
         file_name=f"{filename}.html",
         mime="application/octet-stream", key="download_ci_comparison", on_click="ignore",
     )
@@ -246,7 +222,7 @@ def _render_comparison(
         return
     st.download_button(
         "Download CI comparison file",
-        data=prepare_download(guarded(lambda value: export_ci_continuation(value))),
+        data=guarded(lambda value: export_ci_continuation(value)),
         file_name=f"{filename}.json",
         help="Keep this file with the saved review to reattach both manifests in a later session.",
         mime="application/octet-stream", key="download_ci_continuation", on_click="ignore",

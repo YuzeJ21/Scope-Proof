@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
+from io import BytesIO
 from os import getenv
 from pathlib import Path
 from threading import Event
@@ -17,17 +18,14 @@ from apps.web.ci_comparison import (
     render_ci_continuation,
     retire_ci_comparison_download,
 )
-from apps.web.deferred_exports import DeferredExportUnavailable, ExportRenderer, ExportSource
+from apps.web.deferred_exports import ExportRenderer, deferred_ci_export
 from apps.web.launcher import CI_MANIFEST_DIR_ENV, is_ci_loopback_host
 from scopeproof_core.reporting.ci_snapshot import (
     build_ci_status_snapshot,
     export_ci_status_snapshot_html,
 )
 from scopeproof_core.reporting.references import render_artifact_reference_markdown
-from scopeproof_core.reviews.ci_handoff import (
-    load_exact_ci_manifest_with_payload,
-    load_exact_ci_manifest_with_sha256,
-)
+from scopeproof_core.reviews.ci_handoff import load_exact_ci_manifest_with_payload
 from scopeproof_core.reviews.ci_status import (
     CI_STATUS_LABELS,
     EXACT_HEAD_PATTERN,
@@ -38,7 +36,7 @@ from scopeproof_core.reviews.ci_status import (
     load_ci_status_manifest,
     summarize_ci_follow_up,
 )
-from scopeproof_core.schemas.models import ReviewBundle, ReviewState, normalized_criteria_sha256
+from scopeproof_core.schemas.models import ReviewBundle, normalized_criteria_sha256
 
 _SNAPSHOT_EXPIRED = (
     "CI snapshot expired because the review or manifest changed. "
@@ -55,47 +53,54 @@ def retire_ci_snapshot_download() -> None:
         st.session_state.pop("ci_snapshot_download_expired", None)
 
 
+def _current_manifest_guard(
+    payload: bytes, uploaded: BytesIO | None, handoff_directory: Path | None,
+) -> Callable[[ReviewBundle], None]:
+    """A change to the current input retires both its snapshot and its comparisons."""
+    expired = Event()
+
+    def require_current(bundle: ReviewBundle) -> None:
+        if expired.is_set():
+            raise ValueError(_SNAPSHOT_EXPIRED)
+        try:
+            if uploaded is not None:
+                current = uploaded.getvalue()
+            elif handoff_directory is not None:
+                _, current = load_exact_ci_manifest_with_payload(handoff_directory, bundle)
+            else:
+                raise ValueError(_SNAPSHOT_EXPIRED)
+            if current != payload or expired.is_set():
+                raise ValueError(_SNAPSHOT_EXPIRED)
+        except (OSError, ValueError):
+            expired.set()
+            raise
+
+    return require_current
+
+
 def _render_snapshot_download(
     bundle: ReviewBundle,
     manifest: CIStatusManifest,
     *,
     manifest_sha256: str,
-    handoff_directory: Path | None,
+    manual_upload: bool,
+    require_current_manifest: Callable[[ReviewBundle], None],
     prepare_download: Callable[[ExportRenderer], Callable[[], str]],
 ) -> None:
     review = bundle.review
     snapshot = build_ci_status_snapshot(
         bundle, manifest, manifest_sha256=manifest_sha256,
-        source="manual-upload" if handoff_directory is None else "configured-local",
+        source="manual-upload" if manual_upload else "configured-local",
     )
     lease = Event()
     st.session_state["ci_snapshot_download_expired"] = lease
 
-    def require_current(source: ExportSource) -> None:
-        if lease.is_set():
-            raise DeferredExportUnavailable(_SNAPSHOT_EXPIRED)
-        if handoff_directory is not None:
-            authoritative = source.bundle if isinstance(source, ReviewState) else source
-            if authoritative is None:
-                raise DeferredExportUnavailable(_SNAPSHOT_EXPIRED)
-            try:
-                _, current_digest = load_exact_ci_manifest_with_sha256(
-                    handoff_directory, authoritative,
-                )
-            except (OSError, ValueError):
-                raise DeferredExportUnavailable(_SNAPSHOT_EXPIRED) from None
-            if current_digest != manifest_sha256 or lease.is_set():
-                raise DeferredExportUnavailable(_SNAPSHOT_EXPIRED)
-
-    def render(source: ExportSource) -> str:
-        require_current(source)
-        report = export_ci_status_snapshot_html(snapshot)
-        require_current(source)
-        return report
-
     st.download_button(
         "Download CI snapshot",
-        data=prepare_download(render),
+        data=deferred_ci_export(
+            prepare_download, lambda _: export_ci_status_snapshot_html(snapshot),
+            require_inputs=require_current_manifest, lease=lease, message=_SNAPSHOT_EXPIRED,
+        ),
         file_name=(
             f"scopeproof-ci-pr-{review.pr_number}-{review.head_sha[:12]}-{manifest_sha256[:12]}.html"
         ),
@@ -238,17 +243,21 @@ def render_criterion_ci_status(
         follow_up = summarize_ci_follow_up(statuses)
         _render_ci_follow_up(follow_up)
         if any(run.head_sha == review.head_sha for run in manifest.runs):
+            assert manifest_payload is not None
+            require_current_manifest = _current_manifest_guard(
+                manifest_payload, uploaded, handoff_directory,
+            )
             if prepare_download is not None:
                 assert manifest_sha256 is not None
                 _render_snapshot_download(
                     bundle, manifest, manifest_sha256=manifest_sha256,
-                    handoff_directory=handoff_directory if uploaded is None else None,
+                    manual_upload=uploaded is not None,
+                    require_current_manifest=require_current_manifest,
                     prepare_download=prepare_download,
                 )
-            assert manifest_payload is not None
             render_ci_comparison(
-                bundle, current_payload=manifest_payload, current_upload=uploaded,
-                handoff_directory=handoff_directory if uploaded is None else None,
+                bundle, current_payload=manifest_payload,
+                require_current_manifest=require_current_manifest,
                 widget_suffix=widget_suffix, prepare_download=prepare_download,
                 review_saved=review_saved,
             )

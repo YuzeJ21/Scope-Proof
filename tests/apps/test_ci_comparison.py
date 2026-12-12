@@ -283,7 +283,9 @@ def test_upload_byte_drift_is_checked_before_and_after_rendering(
 ):
     from apps.web import ci_comparison
 
-    _ready(workbench)
+    snapshots = _capture_downloads(monkeypatch, "Download CI snapshot")
+    files = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    _, _, state, previous, current = _ready(workbench)
     label = "Previous CI status manifest" if which == "previous" else "CI status manifest"
     uploaded = live_uploads[label]
 
@@ -303,6 +305,54 @@ def test_upload_byte_drift_is_checked_before_and_after_rendering(
     else:
         drift()
     _expired(downloads[-1])
+    uploaded.truncate(len(previous if which == "previous" else current))
+    _expired(files[-1])
+    if which == "previous":
+        assert state.review.head_sha in snapshots[-1]()
+    else:
+        _expired(snapshots[-1])
+
+
+@pytest.mark.parametrize("when", ["before", "during", "closed"])
+def test_manual_snapshot_invalidates_all_downloads_using_that_current_input(
+    workbench, downloads, live_uploads, monkeypatch, when,
+):
+    from apps.web import ci_status
+
+    snapshots = _capture_downloads(monkeypatch, "Download CI snapshot")
+    files = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app, _, state, _, current = _ready(workbench)
+    snapshot, comparison, saved_pair = snapshots[-1], downloads[-1], files[-1]
+    uploaded = live_uploads["CI status manifest"]
+    assert state.review.head_sha in snapshot()
+
+    def change():
+        uploaded.seek(0, 2)
+        uploaded.write(b"\n")
+
+    with monkeypatch.context() as patch:
+        if when == "during":
+            export = ci_status.export_ci_status_snapshot_html
+
+            def change_after_render(value):
+                html = export(value)
+                change()
+                return html
+
+            patch.setattr(ci_status, "export_ci_status_snapshot_html", change_after_render)
+        elif when == "closed":
+            uploaded.close()
+        else:
+            change()
+        _expired(snapshot)
+    if not uploaded.closed:
+        uploaded.truncate(len(current))
+    _expired(snapshot)
+    _expired(comparison)
+    _expired(saved_pair)
+    _upload(app, current)
+    assert state.review.head_sha in snapshots[-1]()
+    _expired(snapshot)
 
 
 @pytest.mark.parametrize("during", [False, True])
@@ -311,6 +361,8 @@ def test_configured_current_input_is_rechecked_without_changing_saved_review(
 ):
     from apps.web import ci_comparison
 
+    snapshots = _capture_downloads(monkeypatch, "Download CI snapshot")
+    files = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
     app, storage, state, previous, current = workbench
     handoff = (tmp_path / "manifests").resolve()
     handoff.mkdir()
@@ -342,11 +394,17 @@ def test_configured_current_input_is_rechecked_without_changing_saved_review(
     else:
         path.write_bytes(current + b"\n")
     _expired(old)
+    path.write_bytes(current)
+    _expired(files[-1])
+    _expired(snapshots[-1])
     assert record.read_bytes() == before
 
 
-def test_saved_record_change_blocks_captured_comparison(workbench, downloads):
+def test_saved_record_change_blocks_captured_comparison(workbench, downloads, monkeypatch):
+    files = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
     _, storage, state, _, _ = _ready(workbench)
+    record = storage / f"{state.review.review_id}.json"
+    before = record.read_bytes()
     JsonReviewStore(storage).mutate(
         state.review.review_id,
         lambda saved: append_resolution(saved, ResolutionEvent(
@@ -355,6 +413,9 @@ def test_saved_record_change_blocks_captured_comparison(workbench, downloads):
             reviewer="Constructed reviewer",
         )),
     )
+    _expired(downloads[-1])
+    record.write_bytes(before)
+    _expired(files[-1])
     _expired(downloads[-1])
 
 
@@ -625,4 +686,5 @@ def test_resumed_upload_byte_drift_is_checked_before_and_after_rendering(
     else:
         drift()
     _expired(downloads[-1])
+    uploaded.truncate(len(raw))
     _expired(continuation_downloads[-1])
