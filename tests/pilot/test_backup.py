@@ -273,6 +273,58 @@ def test_restore_preserves_every_existing_destination(saved, tmp_path, kind):
         assert (target / "existing.txt").read_text() == "existing"
 
 
+@pytest.mark.parametrize("damage", ["changed", "missing", "extra", "symlink"])
+def test_restore_checks_staged_contents_before_publication(saved, tmp_path, monkeypatch, damage):
+    source, originals, *_ = saved
+    archive = _archive(saved, tmp_path)
+    original_archive = archive.read_bytes()
+    target = tmp_path / "restored"
+    sync = backup._sync_directory
+
+    def altered(directory):
+        sync(directory)
+        if directory == tmp_path:
+            return
+        record = directory / next(iter(originals))
+        if damage == "changed":
+            record.write_bytes(b"!" + record.read_bytes()[1:])
+        elif damage == "extra":
+            (directory / ".unexpected").write_bytes(b"{}")
+        else:
+            record.unlink()
+            if damage == "symlink":
+                record.symlink_to(source / record.name)
+
+    monkeypatch.setattr(backup, "_sync_directory", altered)
+    with pytest.raises((ValueError, OSError)):
+        backup.restore_reviews(archive, target)
+    assert not target.exists()
+    assert not list(tmp_path.glob(".restored-restore-*"))
+    assert archive.read_bytes() == original_archive
+    assert {p.name: p.read_bytes() for p in source.glob("*.json")} == originals
+
+
+def test_restore_leaves_replacement_staging_directory_untouched(saved, tmp_path, monkeypatch):
+    archive = _archive(saved, tmp_path)
+    sync = backup._sync_directory
+    target = tmp_path / "restored"
+
+    def replaced(directory):
+        sync(directory)
+        if directory != tmp_path:
+            directory.rename(tmp_path / "original")
+            directory.mkdir()
+            for name, raw in saved[1].items():
+                (directory / name).write_bytes(raw)
+
+    monkeypatch.setattr(backup, "_sync_directory", replaced)
+    with pytest.raises(ValueError, match="staging directory changed"):
+        backup.restore_reviews(archive, target)
+    assert not target.exists()
+    replacement, = tmp_path.glob(".restored-restore-*")
+    assert {p.name: p.read_bytes() for p in replacement.iterdir()} == saved[1]
+
+
 def test_atomic_publication_refuses_a_racing_empty_destination(saved, tmp_path, monkeypatch):
     archive = _archive(saved, tmp_path)
     publish = backup._publish_directory

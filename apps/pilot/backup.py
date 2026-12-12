@@ -247,6 +247,30 @@ def _sync_directory(directory: Path) -> None:
         os.close(descriptor)
 
 
+def _require_stage(stage: Path, identity: tuple[int, int]) -> None:
+    ensure_safe_directory(stage, create=False)
+    metadata = stage.lstat()
+    if not stat.S_ISDIR(metadata.st_mode) or (metadata.st_dev, metadata.st_ino) != identity:
+        raise ValueError("restore staging directory changed")
+
+
+def _verify_staged_reviews(stage: Path, archive: PilotBackup) -> None:
+    """Read back only the expected files, bounded by their validated archive sizes."""
+    expected = {f"{record.review_id}.json": record for record in archive.records}
+    with os.scandir(stage) as entries:
+        for entry in entries:
+            record = expected.pop(entry.name, None)
+            if record is None:
+                raise ValueError("restore contains an unexpected entry")
+            raw = read_text_no_follow(
+                stage / entry.name, max_bytes=record.record_bytes, preserve_newlines=True,
+            ).encode("utf-8")
+            if len(raw) != record.record_bytes or sha256(raw).hexdigest() != record.record_sha256:
+                raise ValueError("restored review differs from backup")
+    if expected:
+        raise ValueError("restore is missing a saved review")
+
+
 def restore_reviews(backup_path: Path, destination: Path) -> PilotBackupReceipt:
     """Publish a new restored store, preserving all original saved-record bytes."""
     archive, raw_backup = read_backup(backup_path)
@@ -260,15 +284,16 @@ def restore_reviews(backup_path: Path, destination: Path) -> PilotBackupReceipt:
         raise FileExistsError("restore destination already exists")
     receipt = _receipt(archive, raw_backup, "restored")
     stage = Path(tempfile.mkdtemp(prefix=f".{destination.name}-restore-", dir=destination.parent))
-    identity = (stage.stat().st_dev, stage.stat().st_ino)
+    metadata = stage.lstat()
+    identity = (metadata.st_dev, metadata.st_ino)
     try:
         for record in archive.records:
             atomic_create_text(stage / f"{record.review_id}.json", record.decoded_record().decode())
-        ensure_safe_directory(destination.parent, create=False)
-        metadata = stage.lstat()
-        if not stat.S_ISDIR(metadata.st_mode) or (metadata.st_dev, metadata.st_ino) != identity:
-            raise ValueError("restore staging directory changed")
+        _require_stage(stage, identity)
         _sync_directory(stage)
+        _require_stage(stage, identity)
+        _verify_staged_reviews(stage, archive)
+        _require_stage(stage, identity)
         _publish_directory(stage, destination)
         # A sync failure after publication leaves the complete recovered store in
         # place. Never erase restored data merely because durability is uncertain.
