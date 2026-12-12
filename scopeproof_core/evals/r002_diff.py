@@ -27,6 +27,7 @@ DEFAULT_R002_DIFF_LIMITS = R002DiffLimits()
 
 _DIFF_HEADER = re.compile(r"^diff --git a/(\S*) b/(\S*)$")
 _INDEX = re.compile(r"^index [0-9A-Fa-f]+\.\.[0-9A-Fa-f]+(?: [0-7]{6})?$")
+_ADDED_FILE_INDEX = re.compile(r"^index 0{7,40}\.\.(?=[0-9a-f]*[1-9a-f])[0-9a-f]{7,40}$")
 _HUNK_HEADER = re.compile(
     r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?: .*)?$"
 )
@@ -206,7 +207,9 @@ def _parsed_line(
     )
 
 
-def _parse_hunk_header(record: str) -> tuple[int, int, int, int]:
+def _parse_hunk_header(
+    record: str, *, regular_file_addition: bool = False,
+) -> tuple[int, int, int, int]:
     match = _HUNK_HEADER.fullmatch(record)
     if match is None:
         raise R002DiffError("invalid_hunk_header")
@@ -215,6 +218,11 @@ def _parse_hunk_header(record: str) -> tuple[int, int, int, int]:
     if any(len(value) > _MAX_HUNK_DIGITS for value in fields):
         raise R002DiffError("invalid_hunk_range")
     values = tuple(int(value) for value in fields)
+    if regular_file_addition:
+        if values[:3] != (0, 0, 1) or not 1 <= values[3] <= _MAX_HUNK_START:
+            raise R002DiffError("invalid_hunk_range")
+        # The old side is empty. Use the parsed model's positive line anchor.
+        return 1, 0, 1, values[3]
     if (
         values[0] < 1
         or values[0] > _MAX_HUNK_START
@@ -247,6 +255,7 @@ def _parse_unified_diff_files(
     limits: R002DiffLimits,
     budgets: tuple[_DiffBudget, ...],
     disallowed_paths: set[str] | None = None,
+    allow_regular_file_additions: bool = False,
 ) -> tuple[R002ParsedFile, ...]:
     """Parse a stream while reserving every collection item before construction."""
     normalized = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
@@ -281,13 +290,25 @@ def _parse_unified_diff_files(
             _reserve_file(budgets)
             index += 1
 
+            regular_file_addition = (
+                allow_regular_file_additions
+                and index < len(records)
+                and records[index] == "new file mode 100644"
+            )
+            if regular_file_addition:
+                index += 1
             if index < len(records) and records[index].startswith("index "):
-                if _INDEX.fullmatch(records[index]) is None:
+                index_pattern = _ADDED_FILE_INDEX if regular_file_addition else _INDEX
+                if index_pattern.fullmatch(records[index]) is None:
                     raise R002DiffError("invalid_index")
                 index += 1
             if index >= len(records):
                 raise R002DiffError("invalid_line_marker")
-            _heading_path(records[index], prefix="--- ", expected_path=path, limits=limits)
+            if regular_file_addition:
+                if records[index] != "--- /dev/null":
+                    raise R002DiffError("path_mismatch")
+            else:
+                _heading_path(records[index], prefix="--- ", expected_path=path, limits=limits)
             index += 1
             if index >= len(records):
                 raise R002DiffError("invalid_line_marker")
@@ -302,7 +323,9 @@ def _parse_unified_diff_files(
                 record = records[index]
                 if record.startswith("@@"):
                     _reserve_hunk(budgets)
-                old_start, old_count, new_start, new_count = _parse_hunk_header(record)
+                old_start, old_count, new_start, new_count = _parse_hunk_header(
+                    record, regular_file_addition=regular_file_addition,
+                )
                 if previous is not None and (
                     old_start <= previous.old_start
                     or new_start <= previous.new_start
@@ -382,6 +405,7 @@ def _parse_unified_diff(
     *,
     stream: R002DiffStream,
     limits: R002DiffLimits = DEFAULT_R002_DIFF_LIMITS,
+    allow_regular_file_additions: bool = False,
 ) -> R002ParsedDiff:
     """Parse only the R-002 accepted unified-diff grammar, or fail closed."""
     budget = _DiffBudget(
@@ -390,7 +414,10 @@ def _parse_unified_diff(
         hunk_reason="hunk_limit",
         line_reason="diff_line_limit",
     )
-    files = _parse_unified_diff_files(raw, stream=stream, limits=limits, budgets=(budget,))
+    files = _parse_unified_diff_files(
+        raw, stream=stream, limits=limits, budgets=(budget,),
+        allow_regular_file_additions=allow_regular_file_additions,
+    )
     try:
         return R002ParsedDiff(
             stream=stream,
@@ -409,10 +436,14 @@ def parse_unified_diff(
     *,
     stream: R002DiffStream,
     limits: R002DiffLimits = DEFAULT_R002_DIFF_LIMITS,
+    allow_regular_file_additions: bool = False,
 ) -> R002ParsedDiff:
-    """Parse a diff without retaining its input in any public error traceback."""
+    """Parse a bounded diff, with optional complete regular text additions."""
     try:
-        return _parse_unified_diff(raw, stream=stream, limits=limits)
+        return _parse_unified_diff(
+            raw, stream=stream, limits=limits,
+            allow_regular_file_additions=allow_regular_file_additions,
+        )
     except R002DiffError as caught:
         reason = caught.reason_code
     del raw, stream, limits

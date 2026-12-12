@@ -171,6 +171,62 @@ def test_parser_rejects_ambiguous_or_unsafe_records(raw: bytes, reason: str) -> 
         parse_unified_diff(raw, stream=R002DiffStream.PATCH)
 
 
+_REGULAR_ADDITION = (
+    b"diff --git a/tests/sample.py b/tests/sample.py\n"
+    b"new file mode 100644\n"
+    b"index 0000000..0fabcde\n"
+    b"--- /dev/null\n"
+    b"+++ b/tests/sample.py\n"
+    b"@@ -0,0 +1,2 @@\n"
+    b"+first line\n"
+    b"+second line\n"
+)
+
+
+@pytest.mark.parametrize("with_index", [True, False])
+def test_regular_file_addition_requires_opt_in_and_preserves_positive_side(with_index) -> None:
+    patch = (
+        _REGULAR_ADDITION if with_index
+        else _REGULAR_ADDITION.replace(b"index 0000000..0fabcde\n", b"")
+    )
+    with pytest.raises(R002DiffError, match="unsupported_mode_change"):
+        parse_unified_diff(patch, stream=R002DiffStream.TEST_PATCH)
+    parsed = parse_unified_diff(
+        patch, stream=R002DiffStream.TEST_PATCH,
+        allow_regular_file_additions=True,
+    )
+    file, = parsed.files
+    hunk, = file.hunks
+    assert file.path == "tests/sample.py"
+    assert file.stream is R002DiffStream.TEST_PATCH
+    assert (file.additions, file.deletions) == (2, 0)
+    assert (hunk.old_count, hunk.new_start, hunk.new_count) == (0, 1, 2)
+    assert [(line.old_line_number, line.new_line_number) for line in hunk.lines] == [
+        (None, 1), (None, 2),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement", "reason"),
+    [
+        (b"mode 100644", b"mode 120000", "unsupported_mode_change"),
+        (b"mode 100644", b"mode 100755", "unsupported_mode_change"),
+        (b"0000000..0fabcde", b"afabcde..0fabcde", "invalid_index"),
+        (b"0000000..0fabcde", b"0000000..0000000", "invalid_index"),
+        (b"--- /dev/null", b"--- a/tests/sample.py", "path_mismatch"),
+        (b"+++ b/tests/sample.py", b"+++ b/tests/other.py", "path_mismatch"),
+        (b"-0,0 +1,2", b"-0,0 +2,2", "invalid_hunk_range"),
+        (b"+second line", b" second line", "hunk_count_mismatch"),
+    ],
+)
+def test_opt_in_still_rejects_invalid_regular_additions(original, replacement, reason) -> None:
+    with pytest.raises(R002DiffError, match=reason):
+        parse_unified_diff(
+            _REGULAR_ADDITION.replace(original, replacement),
+            stream=R002DiffStream.TEST_PATCH, allow_regular_file_additions=True,
+        )
+
+
 def test_parser_rejects_unicode_hunk_digits_under_the_ascii_only_grammar() -> None:
     with pytest.raises(R002DiffError, match="invalid_hunk_header"):
         parse_unified_diff(
