@@ -74,7 +74,7 @@ def test_empty_store_is_explicitly_backed_up_and_restored(tmp_path):
     assert target.is_dir() and list(target.iterdir()) == []
 
 
-@pytest.mark.parametrize("damage", ["invalid", "owner", "symlink", "directory", "name"])
+@pytest.mark.parametrize("damage", ["invalid", "owner", "symlink", "directory", "suffix", "name"])
 def test_damaged_saved_record_is_not_silently_omitted(saved, tmp_path, damage):
     source, originals, *_ = saved
     path = source / next(iter(originals))
@@ -90,6 +90,9 @@ def test_damaged_saved_record_is_not_silently_omitted(saved, tmp_path, damage):
     elif damage == "directory":
         path.unlink()
         path.mkdir()
+    elif damage == "suffix":
+        path.unlink()
+        path.with_suffix(".JSON").write_bytes(originals[path.name])
     else:
         path.rename(source / ".invalid.json")
     output = tmp_path / "must-not-exist.json"

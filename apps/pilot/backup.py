@@ -19,7 +19,7 @@ from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-from apps.pilot.config import is_in_review_storage
+from apps.pilot.config import is_in_review_storage, pilot_review_ids
 from scopeproof_core.storage.atomic_files import (
     MAX_SAVED_RECORD_BYTES,
     atomic_create_text,
@@ -113,27 +113,6 @@ def _absolute(path: Path) -> Path:
     return path
 
 
-def _record_ids(directory: Path) -> list[str]:
-    """Do not silently omit damaged or unsafe files bearing a saved-record suffix."""
-    ensure_safe_directory(directory, create=False)
-    ids = []
-    with os.scandir(directory) as entries:
-        for entry in entries:
-            if not entry.name.endswith(".json"):
-                continue
-            metadata = entry.stat(follow_symlinks=False)
-            if not stat.S_ISREG(metadata.st_mode) or (
-                getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-                & getattr(metadata, "st_file_attributes", 0)
-            ):
-                raise ValueError("review storage contains an unsafe saved record")
-            ids.append(JsonReviewStore._validate_review_id(Path(entry.name).stem))
-            if len(ids) > MAX_BACKUP_RECORDS:
-                raise ValueError("pilot backup record limit exceeded")
-    ensure_safe_directory(directory, create=False)
-    return sorted(ids)
-
-
 def _receipt(
     archive: PilotBackup, raw: bytes, action: Literal["backed-up", "restored"],
 ) -> PilotBackupReceipt:
@@ -150,7 +129,7 @@ def backup_reviews(storage_dir: Path, output: Path) -> PilotBackupReceipt:
     ensure_safe_directory(output.parent, create=False)
     if is_in_review_storage(output, storage_dir):
         raise ValueError("backup output must be outside review storage")
-    ids = _record_ids(storage_dir)
+    ids = pilot_review_ids(storage_dir, max_records=MAX_BACKUP_RECORDS)
     store = JsonReviewStore(storage_dir)
     records = []
     total_bytes = 0
@@ -170,7 +149,7 @@ def backup_reviews(storage_dir: Path, output: Path) -> PilotBackupReceipt:
                 review_id=review_id, record_sha256=sha256(raw).hexdigest(),
                 record_bytes=len(raw), record_base64=base64.b64encode(raw).decode("ascii"),
             ))
-        if _record_ids(storage_dir) != ids:
+        if pilot_review_ids(storage_dir, max_records=MAX_BACKUP_RECORDS) != ids:
             raise ValueError("review inventory changed during backup; stop the pilot first")
         archive = PilotBackup(
             created_at=datetime.now(UTC), records=tuple(records), total_record_bytes=total_bytes,

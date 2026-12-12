@@ -314,6 +314,54 @@ def test_configuration_symlinked_ancestor_is_rejected(initialized, tmp_path):
         config.load_config(linked_parent / path.name)
 
 
+@pytest.mark.parametrize("damage", ["symlink", "directory", "name", "suffix"])
+def test_adoption_refuses_reviews_that_would_disappear_from_the_store(tmp_path, damage):
+    storage = tmp_path / "recovered"
+    storage.mkdir(mode=0o700)
+    original = (_ROOT / "docs/examples/ci-handoff/source/inputs/B-review.json").read_bytes()
+    state = JsonReviewStore.decode_record(original.decode(), require_recorded_facts=True)
+    record = storage / f"{state.review.review_id}.json"
+    if damage == "symlink":
+        outside = tmp_path / "outside.json"
+        outside.write_bytes(original)
+        record.symlink_to(outside)
+    elif damage == "directory":
+        record.mkdir()
+    elif damage == "name":
+        record.with_name(".invalid.json").write_bytes(original)
+    else:
+        record.with_suffix(".JSON").write_bytes(original)
+    before = set(storage.iterdir())
+    path = tmp_path / "owner.json"
+    with pytest.raises(ValueError):
+        config.initialize_pilot(path, storage, password=_PASSWORD)
+    assert not path.exists()
+    assert set(storage.iterdir()) == before
+
+
+def test_adoption_rechecks_inventory_after_reading_saved_reviews(tmp_path, monkeypatch):
+    storage = tmp_path / "recovered"
+    storage.mkdir(mode=0o700)
+    original = (_ROOT / "docs/examples/ci-handoff/source/inputs/B-review.json").read_bytes()
+    state = JsonReviewStore.decode_record(original.decode(), require_recorded_facts=True)
+    record = storage / f"{state.review.review_id}.json"
+    record.write_bytes(original)
+    load = JsonReviewStore.load
+
+    def changing(store, review_id):
+        review = load(store, review_id)
+        (storage / "later.json").write_text("{}")
+        return review
+
+    monkeypatch.setattr(JsonReviewStore, "load", changing)
+    path = tmp_path / "owner.json"
+    with pytest.raises(ValueError, match="inventory changed"):
+        config.initialize_pilot(path, storage, password=_PASSWORD)
+    assert not path.exists() and not (storage / config.MARKER).exists()
+    assert record.read_bytes() == original
+    assert (storage / "later.json").read_text() == "{}"
+
+
 def test_restored_store_can_be_adopted_without_rewriting_build_b_review(initialized, tmp_path):
     _, store, value = initialized
     original = (_ROOT / "docs/examples/ci-handoff/source/inputs/B-review.json").read_bytes()

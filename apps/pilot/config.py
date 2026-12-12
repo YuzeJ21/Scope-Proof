@@ -53,6 +53,29 @@ def is_in_review_storage(path: Path, storage_dir: Path) -> bool:
     return False
 
 
+def pilot_review_ids(directory: Path, *, max_records: int | None = None) -> list[str]:
+    """Do not silently omit damaged or unsafe files bearing a saved-record suffix."""
+    ensure_safe_directory(directory, create=False)
+    ids = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not entry.name.lower().endswith(".json"):
+                continue
+            if not entry.name.endswith(".json"):
+                raise ValueError("saved review filenames must end with lowercase .json")
+            metadata = entry.stat(follow_symlinks=False)
+            if not stat.S_ISREG(metadata.st_mode) or (
+                getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                & getattr(metadata, "st_file_attributes", 0)
+            ):
+                raise ValueError("review storage contains an unsafe saved record")
+            ids.append(JsonReviewStore._validate_review_id(Path(entry.name).stem))
+            if max_records is not None and len(ids) > max_records:
+                raise ValueError("pilot backup record limit exceeded")
+    ensure_safe_directory(directory, create=False)
+    return sorted(ids)
+
+
 def _private_directory(path: Path, *, create: bool = False) -> Path:
     path = ensure_safe_directory(path, create=create)
     metadata = path.stat()
@@ -204,8 +227,11 @@ def initialize_pilot(
     else:
         # Adoption of a restored store validates every discovered record first.
         store = JsonReviewStore(directory)
-        for review_id in store.list_review_ids():
+        ids = pilot_review_ids(directory)
+        for review_id in ids:
             store.load(review_id)
+        if pilot_review_ids(directory) != ids:
+            raise ValueError("review inventory changed during owner setup")
         new_marker = StoreIdentity(storage_id=config.storage_id, owner_username=owner_username)
     receipt = atomic_create_text_with_receipt(config_path, config.model_dump_json(indent=2) + "\n")
     if new_marker is not None:
