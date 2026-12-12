@@ -60,6 +60,28 @@ def _validate_owner_root(root: Path) -> Path:
     return root
 
 
+def _check_localhost_certificate(server_context: ssl.SSLContext, certificate: Path) -> None:
+    # This portable helper runs before the pilot package is installed. Check the
+    # supplied leaf in memory, independently of the Mac's browser trust settings.
+    verifier = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    verifier.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    verifier.load_verify_locations(cafile=str(certificate))
+    to_server, to_client = ssl.MemoryBIO(), ssl.MemoryBIO()
+    client = verifier.wrap_bio(to_client, to_server, server_hostname="localhost")
+    server = server_context.wrap_bio(to_server, to_client, server_side=True)
+    for _ in range(16):
+        try:
+            client.do_handshake()
+            return
+        except ssl.SSLWantReadError:
+            pass
+        try:
+            server.do_handshake()
+        except ssl.SSLWantReadError:
+            continue
+    raise ValueError("TLS verification for localhost did not complete")
+
+
 def _validate_tls_method(
     tls_method: str | None, approve_local_trust: bool,
     certificate: Path | None, private_key: Path | None, *, interactive: bool,
@@ -87,9 +109,11 @@ def _validate_tls_method(
         # Supplying a callback suppresses OpenSSL's passphrase prompt during preflight.
         password = None if interactive else lambda: b""
         try:
-            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(
-                certificate, private_key, password=password,
-            )
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(certificate, private_key, password=password)
+            _check_localhost_certificate(context, certificate)
+        except ssl.SSLCertVerificationError:
+            raise ValueError("The supplied certificate does not validate for localhost") from None
         except OSError as exc:
             raise ValueError(
                 "The supplied certificate and private key could not be loaded",

@@ -169,6 +169,32 @@ def test_unmatched_provided_key_is_refused(tmp_path, inputs):
     assert not owner.exists()
 
 
+def test_wrong_localhost_certificate_stops_preflight_and_installation(
+    tmp_path, inputs, monkeypatch, capsys,
+):
+    certificate = tmp_path / "different-host.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-new", "-key", str(inputs["private_key"]),
+         "-days", "1", "-subj", "/CN=example.invalid", "-out", str(certificate)],
+        check=True, capture_output=True, timeout=15,
+    )
+    owner = tmp_path / "owner"
+    arguments = {**inputs, "certificate": certificate}
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(setup, "_socket_preflight", lambda: None)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **kwargs: pytest.fail("must not install"),
+    )
+
+    assert setup.preflight(owner, **arguments) == 2
+    output = capsys.readouterr().out
+    assert "Blocked — Local TLS method" in output
+    assert "localhost" in output
+    with pytest.raises(ValueError, match="localhost"):
+        setup.prepare(owner, **arguments)
+    assert not owner.exists()
+
+
 def test_socket_failure_precedes_directory_creation_and_installation(tmp_path, inputs, monkeypatch):
     owner = tmp_path / "must-not-exist"
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
