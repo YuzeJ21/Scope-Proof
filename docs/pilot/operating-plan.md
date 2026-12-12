@@ -5,10 +5,19 @@ not start a service, install a certificate trust root, transfer backups or deplo
 ScopeProof. Keep the existing engine and evidence safeguards. The owner selected
 the current Mac only; no encrypted off-host backup destination is selected.
 
-The exact candidate passed the expanded browser journey in a normal Mac
-Terminal on December 5. The owner setup helper now pins the wheel at
-`dist/owner-pilot-browser-candidate/scopeproof-0.2.10.dev0-py3-none-any.whl`,
-SHA-256 `f0e0a8d799bc0a52aabfe033ba4693252e3a1984ee2df233bfbe02d2377e072b`.
+The setup and recovery helpers recognize three installers with the same
+`scopeproof-0.2.10.dev0-py3-none-any.whl` filename. Match the full SHA-256
+printed by preflight to the selected installer before running setup.
+
+| Installer | Wheel SHA-256 | Expected Build B report SHA-256 |
+| --- | --- | --- |
+| Current | `dda786c4128e2d7edd254f7662115b99773e69964e9163c4ed4028fdb7d3c2b1` | `45ba362b13067a5680780a27d75bfccccd93c3544df0890bb1461fdfdc649f75` |
+| Previous | `8d7452ba739c165bea770b16f413382e93ef1ff416c40b8e8f26476f35fe94c5` | `45ba362b13067a5680780a27d75bfccccd93c3544df0890bb1461fdfdc649f75` |
+| December 5 | `f0e0a8d799bc0a52aabfe033ba4693252e3a1984ee2df233bfbe02d2377e072b` | `94f79f1c2531557df872b667485909113a804343e010d1e07d9cdde1b670a96a` |
+
+Keep each installer with its original recovery materials. The December 5
+report omits the criteria revision. A different report format fails recovery
+even if the copied inventory has been recalculated.
 See the [exact-wheel browser record](../audits/2026-12-05-owner-pilot-stage-rehearsal.md#exact-wheel-browser-pass)
 and the [setup and recovery runbook](single-owner.md). The owner's trusted
 certificate and persistent installation still require the operating checks below.
@@ -39,7 +48,8 @@ without changing the storage safeguard.
 | `$HOME/ScopeProofPilot/artifacts` | Exact development wheel, checksum and candidate reference for reproducible installation/rollback. |
 | `$HOME/ScopeProofPilot/runtime` | Dedicated Python environment, replaceable independently of saved records. |
 
-The following are **future owner setup commands**, not actions already taken:
+For manual setup only, create the directories below. If using
+[guided setup](#guided-owner-setup), leave the owner directory absent.
 
 ```sh
 umask 077
@@ -64,8 +74,8 @@ python -m pip install "$PILOT_ROOT/artifacts/scopeproof-0.2.10.dev0-py3-none-any
 scopeproof-pilot --version
 ```
 
-Compare the printed digest with the retained value above before installation;
-the version must be `0.2.10.dev0`. These commands have not run against an owner
+Compare the printed digest with the selected wheel above before installation.
+The version must be `0.2.10.dev0`. These commands have not run against an owner
 directory. The wheel is exact; third-party dependencies still resolve under
 its declared constraints, rather than an asserted fully locked environment.
 
@@ -86,9 +96,16 @@ terminal, certificate-method and loopback checks together.
 python3 scripts/prepare_owner_pilot.py --preflight
 ```
 
-Pass the selected TLS arguments to preflight to check them as well. If the exact
-retained wheel is on recovery media, add `--wheel /absolute/path/to/scopeproof-0.2.10.dev0-py3-none-any.whl`
-to either command. The helper requires the recorded wheel digest.
+From the extracted kit, use the included wheel and packet. Carry both artifact
+arguments into the selected setup command below. Repeat preflight with the
+chosen TLS arguments before installation.
+
+```sh
+cd -P .
+python3 scripts/prepare_owner_pilot.py --preflight \
+  --wheel "$PWD/artifacts/scopeproof-0.2.10.dev0-py3-none-any.whl" \
+  --packet "$PWD/artifacts/constructed-ci-walkthrough.zip"
+```
 
 The real owner directory is still absent and mkcert is not installed. The
 certificate method is awaiting the owner's decision. If the owner approves

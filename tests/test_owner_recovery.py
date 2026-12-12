@@ -52,7 +52,7 @@ def copied_set(tmp_path, monkeypatch):
     wheel = workspace / "retained.whl"
     wheel.write_bytes(b"CONSTRUCTED retained installer bytes")
     digest = sha256(wheel.read_bytes()).hexdigest()
-    monkeypatch.setattr(recovery.setup, "VERIFIED_WHEEL_SHA256", digest)
+    monkeypatch.setattr(recovery.setup, "LEGACY_WHEEL_SHA256", digest)
     return root, _inventory(root), wheel
 
 
@@ -71,6 +71,34 @@ def test_recipient_readback_verifies_without_writing(
     assert "Verified 17 payloads" in capsys.readouterr().out
     assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
     assert {path.name for path in root.parent.iterdir()} == {root.name, wheel.name, "saved"}
+
+
+@pytest.mark.parametrize("installer", ["LEGACY", "PREVIOUS", "CURRENT"])
+@pytest.mark.parametrize("current_report", [False, True])
+def test_recovery_pairs_each_installer_with_its_own_report(
+    copied_set, monkeypatch, installer, current_report,
+):
+    root, _, wheel = copied_set
+    wheel.write_bytes(f"CONSTRUCTED {installer} installer".encode())
+    monkeypatch.setattr(
+        recovery.setup, f"{installer}_WHEEL_SHA256", sha256(wheel.read_bytes()).hexdigest(),
+    )
+    if current_report:
+        inputs = root / "inputs/inputs"
+        state = JsonReviewStore.decode_record(
+            (inputs / "B-review.json").read_text(), require_recorded_facts=True,
+        )
+        report = export_ci_comparison_html(compare_ci_status(
+            state.bundle, (inputs / "B-scopeproof-manifest.json").read_bytes(),
+            (inputs / "B-targeted-scopeproof-manifest.json").read_bytes(),
+        ))
+        (root / "exports/comparison.html").write_bytes(report.encode())
+    digest = _inventory(root)
+    if (installer != "LEGACY") != current_report:
+        with pytest.raises(ValueError, match="regenerated Build B report"):
+            recovery.verify_recovery(root, digest, wheel=wheel)
+    else:
+        assert recovery.verify_recovery(root, digest, wheel=wheel) == 17
 
 
 def test_relocated_packet_is_verified_without_the_default_packet(copied_set, capsys, monkeypatch):

@@ -31,14 +31,11 @@ _CURRENT = "inputs/inputs/B-targeted-scopeproof-manifest.json"
 _INVENTORY_LINE = re.compile(r"([0-9a-f]{64}) {2}([a-zA-Z0-9./_-]+)")
 
 
-def _read_pinned_artifact(path: Path, digest: str, *, label: str) -> bytes:
+def _read_artifact(path: Path, *, label: str) -> bytes:
     ensure_safe_directory(path.parent, create=False)
     if path.is_symlink():
         raise ValueError(f"The {label} must be a regular file")
-    data = _read_bounded_regular_file(path, max_bytes=4 * 1024 * 1024, label=label)
-    if sha256(data).hexdigest() != digest:
-        raise ValueError(f"The {label} differs from its recorded SHA-256")
-    return data
+    return _read_bounded_regular_file(path, max_bytes=4 * 1024 * 1024, label=label)
 
 
 def _require_exact_layout(root: Path, names: set[str]) -> None:
@@ -77,7 +74,7 @@ def _read_inventory(root: Path, expected: set[str], digest: str) -> dict[str, st
     return inventory
 
 
-def _require_archive_and_report(payloads: dict[str, bytes]) -> None:
+def _require_archive_and_report(payloads: dict[str, bytes], report_digest: str) -> None:
     raw_archive, raw_receipt = payloads[_ARCHIVE], payloads[_RECEIPT]
     try:
         json.loads(raw_archive, object_pairs_hook=_unique_json_pairs)
@@ -103,13 +100,16 @@ def _require_archive_and_report(payloads: dict[str, bytes]) -> None:
     if state.bundle is None:
         raise ValueError("The original Build B review requires an active analysis")
     comparison = compare_ci_status(state.bundle, payloads[_PREVIOUS], payloads[_CURRENT])
-    # The pinned owner pilot wheel renders the original layout with no option needed.
-    if "include_criteria_revision" in signature(export_ci_comparison_html).parameters:
+    # Only the original installer omits the criteria revision. Its renderer has no option.
+    if (
+        report_digest == setup.LEGACY_REPORT_SHA256
+        and "include_criteria_revision" in signature(export_ci_comparison_html).parameters
+    ):
         report_html = export_ci_comparison_html(comparison, include_criteria_revision=False)
     else:
         report_html = export_ci_comparison_html(comparison)
     report = report_html.encode()
-    if report != payloads[_REPORT] or sha256(report).hexdigest() != setup.REPORT_SHA256:
+    if report != payloads[_REPORT] or sha256(report).hexdigest() != report_digest:
         raise ValueError("The copied comparison does not match the regenerated Build B report")
 
 
@@ -124,8 +124,11 @@ def verify_recovery(
         raise ValueError("Keep the installer wheel beside, or apart from, the recovery set")
     if packet.absolute().is_relative_to(root):
         raise ValueError("Keep the constructed packet beside, or apart from, the recovery set")
-    _read_pinned_artifact(wheel, setup.VERIFIED_WHEEL_SHA256, label="installer wheel")
-    packet_bytes = _read_pinned_artifact(packet, setup.PACKET_SHA256, label="constructed packet")
+    wheel_digest = sha256(_read_artifact(wheel, label="installer wheel")).hexdigest()
+    report_digest = setup.report_digest_for_wheel(wheel_digest)
+    packet_bytes = _read_artifact(packet, label="constructed packet")
+    if sha256(packet_bytes).hexdigest() != setup.PACKET_SHA256:
+        raise ValueError("The constructed packet differs from its recorded SHA-256")
     # Only the immutable, digest-pinned project fixture is opened as a ZIP.
     with ZipFile(BytesIO(packet_bytes)) as archive:
         original = {
@@ -150,7 +153,7 @@ def verify_recovery(
         if name in original and data != original[name]:
             raise ValueError(f"Recovery payload differs from the original Build B fixture: {name}")
         payloads[name] = data
-    _require_archive_and_report(payloads)
+    _require_archive_and_report(payloads, report_digest)
     _require_exact_layout(root, paths)
     return len(payloads)
 

@@ -25,9 +25,13 @@ DEFAULT_WHEEL = (
     REPOSITORY / "dist/owner-pilot-browser-candidate/scopeproof-0.2.10.dev0-py3-none-any.whl"
 )
 DEFAULT_PACKET = REPOSITORY / "docs/examples/ci-handoff/reader/constructed-ci-walkthrough.zip"
-VERIFIED_WHEEL_SHA256 = "f0e0a8d799bc0a52aabfe033ba4693252e3a1984ee2df233bfbe02d2377e072b"
 PACKET_SHA256 = "827679498935d839be05ac14dd3382b186daefa9b4936853122cc33a31ba8582"
-REPORT_SHA256 = "94f79f1c2531557df872b667485909113a804343e010d1e07d9cdde1b670a96a"
+# These installers share a filename. Only the original Build B report omits the revision.
+LEGACY_WHEEL_SHA256 = "f0e0a8d799bc0a52aabfe033ba4693252e3a1984ee2df233bfbe02d2377e072b"
+LEGACY_REPORT_SHA256 = "94f79f1c2531557df872b667485909113a804343e010d1e07d9cdde1b670a96a"
+PREVIOUS_WHEEL_SHA256 = "8d7452ba739c165bea770b16f413382e93ef1ff416c40b8e8f26476f35fe94c5"
+CURRENT_WHEEL_SHA256 = "dda786c4128e2d7edd254f7662115b99773e69964e9163c4ed4028fdb7d3c2b1"
+CURRENT_REPORT_SHA256 = "45ba362b13067a5680780a27d75bfccccd93c3544df0890bb1461fdfdc649f75"
 REVIEW_ID = "c643e15d-4fce-45f6-975d-eff780a093d9"
 
 
@@ -120,12 +124,29 @@ def _validate_tls_method(
             ) from exc
 
 
+def _artifact_digest(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    with path.open("rb") as artifact:
+        return file_digest(artifact, "sha256").hexdigest()
+
+
 def _verify_artifact(path: Path, expected: str, label: str) -> None:
-    if path.is_file():
-        with path.open("rb") as artifact:
-            if file_digest(artifact, "sha256").hexdigest() == expected:
-                return
-    raise ValueError(f"The {label} is missing or differs from its pinned SHA-256")
+    if _artifact_digest(path) != expected:
+        raise ValueError(f"The {label} is missing or differs from its pinned SHA-256")
+
+
+def report_digest_for_wheel(digest: str) -> str:
+    if digest in (CURRENT_WHEEL_SHA256, PREVIOUS_WHEEL_SHA256):
+        return CURRENT_REPORT_SHA256
+    if digest == LEGACY_WHEEL_SHA256:
+        return LEGACY_REPORT_SHA256
+    raise ValueError("The installer wheel differs from the verified SHA-256 pins or is missing")
+
+
+def _verified_installer(wheel: Path) -> tuple[str, str]:
+    digest = _artifact_digest(wheel)
+    return digest, report_digest_for_wheel(digest)
 
 
 def validate_setup(
@@ -133,17 +154,17 @@ def validate_setup(
     certificate: Path | None = None, private_key: Path | None = None,
     wheel: Path = DEFAULT_WHEEL, packet: Path = DEFAULT_PACKET,
     interactive: bool = True,
-) -> Path:
-    """Check all supplied inputs without creating, repairing or replacing data."""
+) -> tuple[Path, str, str]:
+    """Return the canonical root and matching installer and report digests without writing."""
     _require_host()
     _require_terminal(interactive)
     root = _validate_owner_root(root)
     _validate_tls_method(
         tls_method, approve_local_trust, certificate, private_key, interactive=True,
     )
-    _verify_artifact(wheel, VERIFIED_WHEEL_SHA256, "verified wheel")
+    wheel_digest, report_digest = _verified_installer(wheel)
     _verify_artifact(packet, PACKET_SHA256, "constructed packet")
-    return root
+    return root, wheel_digest, report_digest
 
 
 def _socket_preflight() -> None:
@@ -158,13 +179,16 @@ def preflight(
 ) -> int:
     """Report independent setup checks without creating files or updating trust."""
     _require_host()
+
+    def check_installer() -> None:
+        wheel_digest, report_digest = _verified_installer(wheel)
+        print(f"Installer SHA-256 {wheel_digest}")
+        print(f"Expected Build B comparison SHA-256 {report_digest}")
+
     checks = (
         ("Interactive Terminal", partial(_require_terminal, sys.stdin.isatty())),
         ("New owner directory", partial(_validate_owner_root, root)),
-        (
-            "Verified wheel",
-            partial(_verify_artifact, wheel, VERIFIED_WHEEL_SHA256, "verified wheel"),
-        ),
+        ("Verified wheel", check_installer),
         (
             "Constructed packet",
             partial(_verify_artifact, packet, PACKET_SHA256, "constructed packet"),
@@ -203,7 +227,7 @@ def prepare(
     certificate: Path | None = None, private_key: Path | None = None,
     wheel: Path = DEFAULT_WHEEL, packet: Path = DEFAULT_PACKET,
 ) -> None:
-    root = validate_setup(
+    root, wheel_digest, report_digest = validate_setup(
         root, tls_method=tls_method, approve_local_trust=approve_local_trust,
         certificate=certificate, private_key=private_key, wheel=wheel, packet=packet,
         interactive=sys.stdin.isatty(),
@@ -227,10 +251,10 @@ def prepare(
         _copy_new(wheel, artifact)
         _copy_new(packet, retained_packet)
         # Refuse a source that changed between the preflight and the copy.
-        _verify_artifact(artifact, VERIFIED_WHEEL_SHA256, "copied wheel")
+        _verify_artifact(artifact, wheel_digest, "copied wheel")
         _verify_artifact(retained_packet, PACKET_SHA256, "copied packet")
         with (root / "artifacts/SHA256SUMS.txt").open("x", encoding="utf-8") as output:
-            output.write(f"{VERIFIED_WHEEL_SHA256}  {artifact.name}\n")
+            output.write(f"{wheel_digest}  {artifact.name}\n")
             output.write(f"{PACKET_SHA256}  {retained_packet.name}\n")
 
         environment = os.environ.copy()
@@ -294,7 +318,7 @@ def prepare(
             str(inputs / "B-scopeproof-manifest.json"), "--storage-dir", str(root / "reviews"),
             "--output", str(report),
         ], check=True)
-        _verify_artifact(report, REPORT_SHA256, "constructed comparison")
+        _verify_artifact(report, report_digest, "constructed comparison")
         if (root / "reviews" / f"{REVIEW_ID}.json").read_bytes() != (
             inputs / "B-review.json"
         ).read_bytes():

@@ -41,7 +41,7 @@ def inputs(tmp_path, monkeypatch, tls_pair):
     # Pin constructed artifact bytes here; the real checked-in packet is used.
     wheel = tmp_path / "constructed.whl"
     wheel.write_bytes(b"CONSTRUCTED owner-setup wheel fixture\n")
-    monkeypatch.setattr(setup, "VERIFIED_WHEEL_SHA256", sha256(wheel.read_bytes()).hexdigest())
+    monkeypatch.setattr(setup, "LEGACY_WHEEL_SHA256", sha256(wheel.read_bytes()).hexdigest())
     certificate, private_key = tls_pair
     return {
         "tls_method": "provided",
@@ -102,7 +102,8 @@ def test_parent_alias_is_canonicalized_without_creating_owner_data(tmp_path, inp
     real_parent.mkdir()
     alias = tmp_path / "parent-alias"
     alias.symlink_to(real_parent, target_is_directory=True)
-    result = setup.validate_setup(alias / "new-owner", **inputs)
+    result, wheel_hash, report_hash = setup.validate_setup(alias / "new-owner", **inputs)
+    assert (wheel_hash, report_hash) == (setup.LEGACY_WHEEL_SHA256, setup.LEGACY_REPORT_SHA256)
     assert result == real_parent.resolve() / "new-owner"
     assert not result.exists()
 
@@ -371,14 +372,20 @@ def test_cli_setup_rejects_changed_portable_packet_before_creating_owner_files(
     assert "constructed packet is missing or differs from its pinned SHA-256" in message
 
 
-def test_changed_wheel_is_refused_at_install_path_before_execution(tmp_path, inputs, monkeypatch):
+@pytest.mark.parametrize("other_approved", [False, True])
+def test_changed_wheel_is_refused_at_install_path_before_execution(
+    tmp_path, inputs, monkeypatch, other_approved,
+):
     owner = tmp_path / "partial-owner"
     source = inputs["wheel"]
     original_copy = setup._copy_new
+    replacement = b"CONSTRUCTED replacement before copy"
+    if other_approved:
+        monkeypatch.setattr(setup, "CURRENT_WHEEL_SHA256", sha256(replacement).hexdigest())
 
     def change_and_copy(path, destination):
         if path == source:
-            path.write_bytes(b"CONSTRUCTED replacement before copy")
+            path.write_bytes(replacement)
         original_copy(path, destination)
 
     monkeypatch.setattr(setup, "_copy_new", change_and_copy)
@@ -393,6 +400,46 @@ def test_changed_wheel_is_refused_at_install_path_before_execution(tmp_path, inp
     artifact = owner / "artifacts" / setup.DEFAULT_WHEEL.name
     assert artifact.read_bytes() == b"CONSTRUCTED replacement before copy"
     assert not (owner / "runtime").exists()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("crossed_report", [False, True])
+def test_owner_install_checks_report_for_the_wheel_selected_at_preflight(
+    tmp_path, inputs, monkeypatch, capsys, legacy, crossed_report,
+):
+    owner = tmp_path / "owner"
+    legacy_report, current_report = b"earlier report", b"current report"
+    current_wheel = b"CONSTRUCTED current installer"
+    monkeypatch.setattr(setup, "CURRENT_WHEEL_SHA256", sha256(current_wheel).hexdigest())
+    monkeypatch.setattr(setup, "LEGACY_REPORT_SHA256", sha256(legacy_report).hexdigest())
+    monkeypatch.setattr(setup, "CURRENT_REPORT_SHA256", sha256(current_report).hexdigest())
+    if not legacy:
+        inputs["wheel"].write_bytes(current_wheel)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(setup, "_socket_preflight", lambda: None)
+
+    def simulate_install(command, **kwargs):
+        if "import-review" in command:
+            source = Path(command[command.index("--input") + 1])
+            shutil.copyfile(source, owner / "reviews" / f"{setup.REVIEW_ID}.json")
+        if "ci-snapshot" in command:
+            output = Path(command[command.index("--output") + 1])
+            output.write_bytes(legacy_report if legacy != crossed_report else current_report)
+
+    monkeypatch.setattr(subprocess, "run", simulate_install)
+    assert setup.preflight(owner, **inputs) == 0
+    expected = legacy_report if legacy else current_report
+    output = capsys.readouterr().out
+    assert sha256(expected).hexdigest() in output
+    digest = sha256(inputs["wheel"].read_bytes()).hexdigest()
+    assert digest in output
+    if crossed_report:
+        with pytest.raises(ValueError, match="constructed comparison"):
+            setup.prepare(owner, **inputs)
+    else:
+        setup.prepare(owner, **inputs)
+    inventory = (owner / "artifacts/SHA256SUMS.txt").read_text().splitlines()
+    assert inventory[0] == f"{digest}  {setup.DEFAULT_WHEEL.name}"
 
 
 def test_portable_wheel_is_staged_under_its_verified_install_name(tmp_path, inputs, monkeypatch):
