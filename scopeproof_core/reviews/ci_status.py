@@ -233,19 +233,28 @@ def criterion_ci_statuses(
             for criterion in bundle.criteria
         ]
     validate_ci_manifest_context(bundle, manifest, normalized_criteria_sha256(bundle.criteria))
+    return project_ci_statuses(
+        [criterion.criterion_id for criterion in bundle.criteria], review.head_sha, manifest,
+    )
+
+
+def project_ci_statuses(
+    criterion_ids: Sequence[str], head_sha: str, manifest: CIStatusManifest,
+) -> list[CriterionCIStatus]:
+    """Derive the ordered results for an already matched review and manifest."""
     test_statuses = {
-        test_id: _test_status(test_id, review.head_sha, manifest.runs)
+        test_id: _test_status(test_id, head_sha, manifest.runs)
         for test_id in {test_id for tests in manifest.expected_tests.values() for test_id in tests}
     }
     results = []
-    for criterion in bundle.criteria:
+    for criterion_id in criterion_ids:
         tests = tuple(
             test_statuses[test_id]
-            for test_id in manifest.expected_tests.get(criterion.criterion_id, ())
+            for test_id in manifest.expected_tests.get(criterion_id, ())
         )
         results.append(
             CriterionCIStatus(
-                criterion_id=criterion.criterion_id, status=_criterion_status(tests), tests=tests,
+                criterion_id=criterion_id, status=_criterion_status(tests), tests=tests,
             )
         )
     return results

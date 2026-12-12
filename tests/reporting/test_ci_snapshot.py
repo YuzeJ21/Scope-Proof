@@ -221,3 +221,55 @@ def test_html_export_revalidates_citations(state, manifest_data, invalid_referen
 
     with pytest.raises(ValueError, match=r"(CI run|source_url)"):
         export_ci_status_snapshot_html(snapshot)
+
+
+@pytest.mark.parametrize("change", [
+    "aggregate", "unmapped-pass", "missing-citation", "old-run", "wrong-source",
+    "invented-pass", "missing-test", "criterion-text", "lost-criterion",
+])
+def test_snapshot_export_refuses_results_that_drift_from_the_input(state, manifest_data, change):
+    snapshot = _build(state.bundle, manifest_data)
+    mapped, unmapped = snapshot.criteria
+    first, *others = mapped.tests
+    current, old = snapshot.cited_runs
+    changes = {}
+    if change == "aggregate":
+        mapped = mapped.model_copy(update={"status": "passed"})
+    elif change == "unmapped-pass":
+        unmapped = unmapped.model_copy(update={"status": "passed"})
+    elif change == "missing-citation":
+        # The same run remains cited by the skipped test.
+        missing = first.model_copy(update={"run_ids": ()})
+        mapped = mapped.model_copy(update={"tests": (missing, *others)})
+    elif change == "old-run":
+        changes["cited_runs"] = (current.model_copy(update={"head_sha": OLD_HEAD}), old)
+    elif change == "wrong-source":
+        changes["cited_runs"] = (current.model_copy(update={"source_url": old.source_url}), old)
+    elif change == "invented-pass":
+        # A plausible, internally consistent pass still contradicts the supplied run.
+        passed = first.model_copy(update={
+            "status": "passed", "reason": "CI reports a pass for the reviewed build.",
+        })
+        mapped = mapped.model_copy(update={"status": "passed", "tests": (passed,)})
+        changes["cited_runs"] = (current,)
+    elif change == "missing-test":
+        mapped = mapped.model_copy(update={"tests": tuple(others), "status": "unknown"})
+    elif change == "criterion-text":
+        mapped = mapped.model_copy(update={"criterion_text": "A different requirement"})
+    changes["criteria"] = (mapped,) if change == "lost-criterion" else (mapped, unmapped)
+
+    with pytest.raises(ValueError, match="snapshot"):
+        export_ci_status_snapshot_html(snapshot.model_copy(update=changes))
+
+
+def test_snapshot_keeps_its_inputs_independent_of_later_caller_edits(state, manifest_data):
+    payload = json.dumps(manifest_data).encode()
+    manifest = load_ci_status_manifest(payload)
+    snapshot = build_ci_status_snapshot(
+        state.bundle, manifest, manifest_sha256=sha256(payload).hexdigest(), source="local-file",
+    )
+    original = export_ci_status_snapshot_html(snapshot)
+    manifest.runs[1].outcomes["filter"] = "passed"
+    state.bundle.criteria[0].text = "Changed after the snapshot was prepared"
+
+    assert export_ci_status_snapshot_html(snapshot) == original

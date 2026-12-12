@@ -16,11 +16,14 @@ from scopeproof_core.reviews.ci_status import (
     CITestStatus,
     CriterionCIStatus,
     criterion_ci_statuses,
+    project_ci_statuses,
     summarize_ci_follow_up,
 )
 from scopeproof_core.schemas.models import (
     GITHUB_REPOSITORY_PATTERN,
+    Criterion,
     ReviewBundle,
+    normalized_criteria_sha256,
 )
 
 CIStatusSnapshotSource = Literal["manual-upload", "configured-local", "local-file"]
@@ -43,8 +46,21 @@ class CIStatusSnapshotCriterion(CriterionCIStatus):
     criterion_text: str = Field(min_length=1)
 
 
+def _cited_runs(
+    statuses: list[CriterionCIStatus], manifest: CIStatusManifest,
+) -> tuple[CIStatusRunReference, ...]:
+    cited_ids = {run_id for status in statuses for test in status.tests for run_id in test.run_ids}
+    return tuple(
+        CIStatusRunReference(run_id=run.run_id, head_sha=run.head_sha, source_url=run.source_url)
+        for run in sorted(manifest.runs, key=lambda run: run.run_id)
+        if run.run_id in cited_ids
+    )
+
+
 class CIStatusSnapshot(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    model_config = ConfigDict(
+        extra="forbid", strict=True, frozen=True, hide_input_in_errors=True,
+    )
 
     review_id: str = Field(min_length=1)
     repository: str = Field(pattern=GITHUB_REPOSITORY_PATTERN)
@@ -57,17 +73,33 @@ class CIStatusSnapshot(BaseModel):
     criteria: tuple[CIStatusSnapshotCriterion, ...]
     cited_runs: tuple[CIStatusRunReference, ...]
 
+    # Retain only the inputs needed to reproduce the projection, never the saved review.
+    confirmed_criteria: tuple[Criterion, ...] = Field(repr=False)
+    manifest: CIStatusManifest = Field(repr=False)
+
     @model_validator(mode="after")
-    def validate_run_citations(self) -> CIStatusSnapshot:
-        referenced = {
-            run_id
-            for criterion in self.criteria
-            for test in criterion.tests
-            for run_id in test.run_ids
-        }
-        included = {run.run_id for run in self.cited_runs}
-        if referenced != included or len(included) != len(self.cited_runs):
-            raise ValueError("snapshot must include each cited CI run exactly once")
+    def validate_projection(self) -> CIStatusSnapshot:
+        ids = [criterion.criterion_id for criterion in self.confirmed_criteria]
+        if (
+            self.manifest.repository.casefold() != self.repository.casefold()
+            or self.manifest.pr_number != self.pr_number
+            or self.manifest.criteria_sha256 != self.criteria_sha256
+            or normalized_criteria_sha256(self.confirmed_criteria) != self.criteria_sha256
+            or self.manifest.expected_tests.keys() - set(ids)
+            or not any(run.head_sha == self.reviewed_head_sha for run in self.manifest.runs)
+        ):
+            raise ValueError("snapshot inputs do not match the reviewed build and criteria")
+        statuses = project_ci_statuses(ids, self.reviewed_head_sha, self.manifest)
+        if len(statuses) != len(self.criteria) or any(
+            row.criterion_id != status.criterion_id or row.criterion_text != criterion.text
+            or row.status != status.status or row.tests != status.tests
+            for row, criterion, status in zip(
+                self.criteria, self.confirmed_criteria, statuses, strict=True,
+            )
+        ):
+            raise ValueError("snapshot results differ from the confirmed criteria or CI manifest")
+        if self.cited_runs != _cited_runs(statuses, self.manifest):
+            raise ValueError("snapshot CI run citations differ from the supplied manifest")
         return self
 
 
@@ -79,13 +111,15 @@ def build_ci_status_snapshot(
     source: CIStatusSnapshotSource,
 ) -> CIStatusSnapshot:
     """Project a validated manifest without changing the recorded review."""
+    manifest = CIStatusManifest.model_validate(manifest.model_dump())
     statuses = criterion_ci_statuses(bundle, manifest)
     review = bundle.review
     if not any(run.head_sha == review.head_sha for run in manifest.runs):
         raise ValueError("CI status snapshot requires an exact-head run")
 
-    cited_ids = {run_id for status in statuses for test in status.tests for run_id in test.run_ids}
     return CIStatusSnapshot(
+        confirmed_criteria=tuple(item.model_copy(deep=True) for item in bundle.criteria),
+        manifest=manifest,
         review_id=review.review_id,
         repository=review.repository,
         pr_number=review.pr_number,
@@ -103,13 +137,7 @@ def build_ci_status_snapshot(
             )
             for criterion, status in zip(bundle.criteria, statuses, strict=True)
         ),
-        cited_runs=tuple(
-            CIStatusRunReference(
-                run_id=run.run_id, head_sha=run.head_sha, source_url=run.source_url,
-            )
-            for run in sorted(manifest.runs, key=lambda run: run.run_id)
-            if run.run_id in cited_ids
-        ),
+        cited_runs=_cited_runs(statuses, manifest),
     )
 
 
