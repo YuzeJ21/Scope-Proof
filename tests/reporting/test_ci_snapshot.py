@@ -10,7 +10,7 @@ from scopeproof_core.reporting.ci_snapshot import (
     export_ci_status_snapshot_html,
 )
 from scopeproof_core.reporting.exporters import export_html
-from scopeproof_core.reviews.ci_status import load_ci_status_manifest
+from scopeproof_core.reviews.ci_status import MAX_CI_STATUS_BYTES, load_ci_status_manifest
 from scopeproof_core.schemas.models import normalized_criteria_sha256
 from tests.junit_audit_fixture import junit_audit_state
 
@@ -47,12 +47,10 @@ def manifest_data(state):
     }
 
 
-def _build(bundle, data, *, source="manual-upload", fingerprint=None):
+def _build(bundle, data, *, source="manual-upload"):
     payload = json.dumps(data).encode()
     return build_ci_status_snapshot(
-        bundle, load_ci_status_manifest(payload),
-        manifest_sha256=sha256(payload).hexdigest() if fingerprint is None else fingerprint,
-        source=source,
+        bundle, load_ci_status_manifest(payload), manifest_payload=payload, source=source,
     )
 
 
@@ -194,8 +192,48 @@ def test_snapshot_rejects_unconfirmed_or_inexact_review(state, manifest_data, up
 
 
 def test_snapshot_rejects_invalid_manifest_fingerprint(state, manifest_data):
+    snapshot = _build(state.bundle, manifest_data)
     with pytest.raises(ValueError, match="manifest_sha256"):
-        _build(state.bundle, manifest_data, fingerprint="unknown")
+        export_ci_status_snapshot_html(snapshot.model_copy(update={"manifest_sha256": "unknown"}))
+
+
+def test_snapshot_binds_parsed_manifest_to_exact_bounded_payload(state, manifest_data):
+    payload = json.dumps(manifest_data, indent=2).replace("\n", "\r\n").encode() + b"\r\n"
+    manifest = load_ci_status_manifest(payload)
+    snapshot = build_ci_status_snapshot(
+        state.bundle, manifest, manifest_payload=payload, source="local-file",
+    )
+    assert sha256(payload).hexdigest() in export_ci_status_snapshot_html(snapshot)
+    with pytest.raises(ValueError, match="manifest_payload"):
+        build_ci_status_snapshot(
+            state.bundle, manifest, manifest_payload=payload.ljust(MAX_CI_STATUS_BYTES + 1),
+            source="local-file",
+        )
+    manifest.runs[1].outcomes["filter"] = "passed"
+    with pytest.raises(ValueError, match="supplied manifest bytes"):
+        build_ci_status_snapshot(
+            state.bundle, manifest, manifest_payload=payload, source="local-file",
+        )
+
+
+@pytest.mark.parametrize("change", ["digest", "whitespace", "uncited-run"])
+def test_snapshot_export_binds_digest_and_assertions_to_supplied_bytes(
+    state, manifest_data, change,
+):
+    snapshot = _build(state.bundle, manifest_data)
+    payload = json.dumps(manifest_data).encode() + b"\r\n"
+    if change == "digest":
+        update = {"manifest_sha256": sha256(payload).hexdigest()}
+    elif change == "whitespace":
+        update = {"manifest_payload": payload}
+    else:
+        # This run changes no effective result or citation. It still changes the input.
+        manifest_data["runs"].append(_run("empty", HEAD))
+        payload = json.dumps(manifest_data).encode()
+        update = {"manifest_payload": payload, "manifest_sha256": sha256(payload).hexdigest()}
+
+    with pytest.raises(ValueError, match="snapshot"):
+        export_ci_status_snapshot_html(snapshot.model_copy(update=update))
 
 
 def test_exact_head_without_reported_outcomes_does_not_cite_an_unrelated_run(state, manifest_data):
@@ -266,7 +304,7 @@ def test_snapshot_keeps_its_inputs_independent_of_later_caller_edits(state, mani
     payload = json.dumps(manifest_data).encode()
     manifest = load_ci_status_manifest(payload)
     snapshot = build_ci_status_snapshot(
-        state.bundle, manifest, manifest_sha256=sha256(payload).hexdigest(), source="local-file",
+        state.bundle, manifest, manifest_payload=payload, source="local-file",
     )
     original = export_ci_status_snapshot_html(snapshot)
     manifest.runs[1].outcomes["filter"] = "passed"

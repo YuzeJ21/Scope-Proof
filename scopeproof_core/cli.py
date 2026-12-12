@@ -360,8 +360,7 @@ def _ci_snapshot(args: argparse.Namespace) -> int:
             raise ValueError("CI snapshot requires an active analysis in the saved review")
         if previous_payload is None:
             snapshot = build_ci_status_snapshot(
-                state.bundle, manifest,
-                manifest_sha256=sha256(payload).hexdigest(), source="local-file",
+                state.bundle, manifest, manifest_payload=payload, source="local-file",
             )
             report = export_ci_status_snapshot_html(snapshot)
         else:

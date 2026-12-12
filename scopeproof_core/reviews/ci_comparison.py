@@ -115,10 +115,10 @@ class CIStatusComparison(BaseModel):
     def validate_both_contexts(self) -> CIStatusComparison:
         previous, current = self._bound_manifests()
         build_ci_status_snapshot(
-            self.bundle, previous, manifest_sha256=self.previous_sha256, source="local-file",
+            self.bundle, previous, manifest_payload=self.previous_payload, source="local-file",
         )
         build_ci_status_snapshot(
-            self.bundle, current, manifest_sha256=self.current_sha256, source="local-file",
+            self.bundle, current, manifest_payload=self.current_payload, source="local-file",
         )
         return self
 
@@ -142,7 +142,7 @@ class CIStatusComparison(BaseModel):
         previous, _ = self._bound_manifests()
         return build_ci_status_snapshot(
             self.bundle, previous,
-            manifest_sha256=self.previous_sha256, source="local-file",
+            manifest_payload=self.previous_payload, source="local-file",
         )
 
     @property
@@ -150,7 +150,7 @@ class CIStatusComparison(BaseModel):
         _, current = self._bound_manifests()
         return build_ci_status_snapshot(
             self.bundle, current,
-            manifest_sha256=self.current_sha256, source="local-file",
+            manifest_payload=self.current_payload, source="local-file",
         )
 
     def run_changes(self) -> tuple[CIRunComparison, ...]:

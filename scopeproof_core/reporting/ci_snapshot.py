@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from html import escape
 from typing import Annotated, Literal
 
@@ -10,12 +11,14 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from scopeproof_core.reviews.ci_status import (
     CI_STATUS_LABELS,
     EXACT_HEAD_PATTERN,
+    MAX_CI_STATUS_BYTES,
     CIFollowUpSummary,
     CIStatusManifest,
     CIStatusRunReference,
     CITestStatus,
     CriterionCIStatus,
     criterion_ci_statuses,
+    load_ci_status_manifest,
     project_ci_statuses,
     summarize_ci_follow_up,
 )
@@ -76,9 +79,15 @@ class CIStatusSnapshot(BaseModel):
     # Retain only the inputs needed to reproduce the projection, never the saved review.
     confirmed_criteria: tuple[Criterion, ...] = Field(repr=False)
     manifest: CIStatusManifest = Field(repr=False)
+    manifest_payload: bytes = Field(min_length=1, max_length=MAX_CI_STATUS_BYTES, repr=False)
 
     @model_validator(mode="after")
     def validate_projection(self) -> CIStatusSnapshot:
+        if (
+            sha256(self.manifest_payload).hexdigest() != self.manifest_sha256
+            or load_ci_status_manifest(self.manifest_payload) != self.manifest
+        ):
+            raise ValueError("snapshot digest or assertions differ from supplied manifest bytes")
         ids = [criterion.criterion_id for criterion in self.confirmed_criteria]
         if (
             self.manifest.repository.casefold() != self.repository.casefold()
@@ -107,7 +116,7 @@ def build_ci_status_snapshot(
     bundle: ReviewBundle,
     manifest: CIStatusManifest,
     *,
-    manifest_sha256: str,
+    manifest_payload: bytes,
     source: CIStatusSnapshotSource,
 ) -> CIStatusSnapshot:
     """Project a validated manifest without changing the recorded review."""
@@ -126,7 +135,8 @@ def build_ci_status_snapshot(
         reviewed_head_sha=review.head_sha,
         criteria_revision_number=bundle.criteria_revision_number,
         criteria_sha256=manifest.criteria_sha256,
-        manifest_sha256=manifest_sha256,
+        manifest_payload=manifest_payload,
+        manifest_sha256=sha256(manifest_payload).hexdigest(),
         source=source,
         criteria=tuple(
             CIStatusSnapshotCriterion(

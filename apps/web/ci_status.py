@@ -82,14 +82,14 @@ def _render_snapshot_download(
     bundle: ReviewBundle,
     manifest: CIStatusManifest,
     *,
-    manifest_sha256: str,
+    manifest_payload: bytes,
     manual_upload: bool,
     require_current_manifest: Callable[[ReviewBundle], None],
     prepare_download: Callable[[ExportRenderer], Callable[[], str]],
 ) -> None:
     review = bundle.review
     snapshot = build_ci_status_snapshot(
-        bundle, manifest, manifest_sha256=manifest_sha256,
+        bundle, manifest, manifest_payload=manifest_payload,
         source="manual-upload" if manual_upload else "configured-local",
     )
     lease = Event()
@@ -102,7 +102,8 @@ def _render_snapshot_download(
             require_inputs=require_current_manifest, lease=lease, message=_SNAPSHOT_EXPIRED,
         ),
         file_name=(
-            f"scopeproof-ci-pr-{review.pr_number}-{review.head_sha[:12]}-{manifest_sha256[:12]}.html"
+            f"scopeproof-ci-pr-{review.pr_number}-{review.head_sha[:12]}-"
+            f"{snapshot.manifest_sha256[:12]}.html"
         ),
         mime="application/octet-stream",
         key="download_ci_snapshot",
@@ -191,7 +192,6 @@ def render_criterion_ci_status(
             on_change=retire_ci_snapshot_download,
         )
         manifest = None
-        manifest_sha256 = None
         manifest_payload = None
         if uploaded is not None:
             if uploaded.size > MAX_CI_STATUS_BYTES:
@@ -203,14 +203,12 @@ def render_criterion_ci_status(
                 except ValueError:
                     st.error("The file does not match the CI status manifest format.")
                 else:
-                    manifest_sha256 = hashlib.sha256(payload).hexdigest()
                     manifest_payload = payload
         elif handoff_directory:
             try:
                 manifest, manifest_payload = load_exact_ci_manifest_with_payload(
                     handoff_directory, bundle,
                 )
-                manifest_sha256 = hashlib.sha256(manifest_payload).hexdigest()
             except FileNotFoundError:
                 st.caption("No local CI manifest was found for this exact review.")
             except (OSError, ValueError):
@@ -248,9 +246,8 @@ def render_criterion_ci_status(
                 manifest_payload, uploaded, handoff_directory,
             )
             if prepare_download is not None:
-                assert manifest_sha256 is not None
                 _render_snapshot_download(
-                    bundle, manifest, manifest_sha256=manifest_sha256,
+                    bundle, manifest, manifest_payload=manifest_payload,
                     manual_upload=uploaded is not None,
                     require_current_manifest=require_current_manifest,
                     prepare_download=prepare_download,
