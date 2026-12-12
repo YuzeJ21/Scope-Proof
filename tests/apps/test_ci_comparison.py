@@ -176,6 +176,7 @@ def test_stale_current_manifest_preserves_citations_and_requires_matching_upload
 
 def test_comparison_displays_effective_changes_with_original_run_citations(workbench, downloads):
     app, storage, state, previous, current = _ready(workbench)
+    assert not _panel(app).get("warning")
     table, = (t for t in _panel(app).get("table") if "Previous result" in t.value.columns)
     rows = table.value.to_dict(orient="records")
     assert [(r["Expected test"], r["Previous result"], r["Current result"],
@@ -195,6 +196,63 @@ def test_comparison_displays_effective_changes_with_original_run_citations(workb
     assert record.read_bytes() == before
     assert JsonReviewStore(storage).load(state.review.review_id) == state
     assert app.session_state["review_state"] == state
+
+
+@pytest.mark.parametrize("both_partial", [True, False])
+def test_passing_comparison_shows_unmapped_criteria_before_and_after_reopening(
+    workbench, downloads, monkeypatch, both_partial,
+):
+    files = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app, storage, state, previous, current = workbench
+    record = storage / f"{state.review.review_id}.json"
+    before = record.read_bytes()
+
+    def header_only(payload):
+        manifest = json.loads(payload)
+        manifest["expected_tests"] = {"AC-03": ["csv_header"]}
+        for run in manifest["runs"]:
+            run["outcomes"] = {"csv_header": run["outcomes"]["csv_header"]}
+        return json.dumps(manifest).encode()
+
+    if both_partial:
+        previous = header_only(previous)
+    app = _upload(_enable(_upload(app, header_only(current))), previous, previous=True)
+    expected = (
+        "Neither manifest maps a CI test to AC-01, AC-02." if both_partial else
+        "The current manifest has no CI test mapping for AC-01, AC-02."
+    )
+    assert expected in [item.value for item in _panel(app).get("warning")]
+    original_html = downloads[-1]()
+    pair = files[-1]()
+    reopened = _upload_resume_file(_resume(app), pair.encode())
+    assert expected in [item.value for item in _panel(reopened).get("warning")]
+    table, = _panel(reopened).get("table")
+    header = table.value[table.value["Current criteria"] == "AC-03"]
+    assert header["Current result"].tolist() == ["Passed"]
+    assert "Current criteria without a supplied test mapping: AC-01, AC-02." in original_html
+    assert original_html == downloads[-1]()
+    assert files[-1]() == pair
+    assert record.read_bytes() == before
+    assert reopened.session_state["review_state"] == state
+
+
+def test_previous_mapping_gap_is_distinct_from_a_current_missing_result(workbench):
+    app, _, _, previous, current = workbench
+    before = json.loads(previous)
+    del before["expected_tests"]["AC-01"]
+    after = json.loads(current)
+    for run in before["runs"] + after["runs"]:
+        run["outcomes"].pop("category_filter", None)
+    app = _upload(_enable(_upload(app, json.dumps(after).encode())),
+                  json.dumps(before).encode(), previous=True)
+    panel = _panel(app)
+    assert "The previous manifest has no CI test mapping for AC-01." in [
+        item.value for item in panel.get("caption")
+    ]
+    assert not panel.get("warning")
+    table, = (t for t in panel.get("table") if "Previous result" in t.value.columns)
+    row, = [r for r in table.value.to_dict(orient="records") if r["Current criteria"] == "AC-01"]
+    assert (row["Previous result"], row["Current result"]) == ("Not mapped", "Unknown")
 
 
 def test_run_outcome_changes_are_visible_when_effective_test_result_is_retained(workbench):

@@ -145,6 +145,22 @@ def _render_comparison(
     st.caption(CI_COMPARISON_BOUNDARY)
     st.text(f"Previous input SHA-256 · {comparison.previous_sha256}")
     st.text(f"Current input SHA-256 · {comparison.current_sha256}")
+    changes = comparison.test_changes()
+    # A criterion absent from both manifests has no test row to carry a warning.
+    previous, current = (
+        ", ".join(
+            criterion.criterion_id for criterion in comparison.bundle.criteria
+            if criterion.criterion_id not in manifest.expected_tests
+        )
+        for manifest in (comparison.previous_manifest, comparison.current_manifest)
+    )
+    if current and previous == current:
+        st.warning(f"Neither manifest maps a CI test to {current}.")
+    else:
+        if current:
+            st.warning(f"The current manifest has no CI test mapping for {current}.")
+        if previous:
+            st.caption(f"The previous manifest has no CI test mapping for {previous}.")
     st.table([
         {
             "Expected test": f"`{row.test_id}`",
@@ -162,7 +178,7 @@ def _render_comparison(
                 ", ".join(f"`{run}`" for run in row.current.run_ids) if row.current else ""
             ),
         }
-        for row in comparison.test_changes()
+        for row in changes
     ], hide_index=True)
     with st.container(key="ci_comparison_runs"):
         st.dataframe([
