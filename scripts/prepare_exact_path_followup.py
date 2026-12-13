@@ -6,7 +6,7 @@ import argparse
 import re
 import sys
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -36,9 +36,9 @@ from scripts.review_r003_criteria import _MIB, _R003, _read_canonical
 _EXTENSIONS = frozenset({
     ".py", ".pyi", ".rst", ".md", ".txt", ".toml", ".yaml", ".yml", ".json", ".cfg", ".ini",
 })
-_INLINE = re.compile(r"(?<![`\\])`([^`\n]+)`(?!`)")
+_MARKUP = re.compile(r"<!--|-->|`+")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-_HTML_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
+_INDENTED = re.compile(r"^(?: {4}| {0,3}\t)")
 _PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")
 _LIMIT = 12
 _PER_REPOSITORY = 2
@@ -80,21 +80,19 @@ class ExactPathPreselection(R002StrictModel):
         return self
 
 
-def declared_path(
-    statement: str, *, line_range: tuple[int, int] | None = None,
-) -> tuple[str, int] | None:
-    """Find a unique prose path, with an optional inclusive source-line range."""
-    paths: dict[str, int] = {}
+def _prose_literals(statement: str) -> Iterator[tuple[int, str]]:
+    """Yield intact single-backtick spans, preserving source lines and markup boundaries."""
     fence = ""
-    prose = _HTML_COMMENT.sub(
-        lambda match: "".join(char for char in match.group() if char in "\n\r"), statement,
-    )
-    for number, line in enumerate(prose.splitlines(), start=1):
-        match = _FENCE.match(line)
+    comment = False
+    delimiter = ""
+    opening_line = content_start = 0
+    for number, line in enumerate(statement.splitlines(), start=1):
+        match = None if comment else _FENCE.match(line)
         if match:
             marker = match.group(1)
             if not fence:
                 fence = marker
+                delimiter = ""
             elif (
                 marker[0] == fence[0]
                 and len(marker) >= len(fence)
@@ -102,20 +100,44 @@ def declared_path(
             ):
                 fence = ""
             continue
-        if (
-            fence
-            or line.startswith(("    ", "\t"))
-            or (line_range is not None and not line_range[0] <= number <= line_range[1])
-        ):
+        if fence or (not comment and _INDENTED.match(line)):
             continue
-        for candidate in _INLINE.findall(line):
-            if not _PATH.fullmatch(candidate) or PurePosixPath(candidate).suffix not in _EXTENSIONS:
+        if not line.strip():
+            delimiter = ""
+        for token in _MARKUP.finditer(line):
+            marker = token.group()
+            if comment:
+                comment = marker != "-->"
+            elif delimiter:
+                # Inside code, comment markers and other backtick lengths are literal.
+                if marker == delimiter:
+                    if delimiter == "`" and opening_line == number:
+                        yield number, line[content_start:token.start()]
+                    delimiter = ""
+            elif token.start() and line[token.start() - 1] == "\\":
                 continue
-            try:
-                validate_r002_logical_path(candidate)
-            except ValueError:
-                continue
-            paths.setdefault(candidate, number)
+            elif marker == "<!--":
+                comment = True
+            elif marker.startswith("`"):
+                delimiter = marker
+                opening_line, content_start = number, token.end()
+
+
+def declared_path(
+    statement: str, *, line_range: tuple[int, int] | None = None,
+) -> tuple[str, int] | None:
+    """Find a unique prose path, with an optional inclusive source-line range."""
+    paths: dict[str, int] = {}
+    for number, candidate in _prose_literals(statement):
+        if line_range is not None and not line_range[0] <= number <= line_range[1]:
+            continue
+        if not _PATH.fullmatch(candidate) or PurePosixPath(candidate).suffix not in _EXTENSIONS:
+            continue
+        try:
+            validate_r002_logical_path(candidate)
+        except ValueError:
+            continue
+        paths.setdefault(candidate, number)
     if len(paths) != 1:
         return None
     return next(iter(paths.items()))
