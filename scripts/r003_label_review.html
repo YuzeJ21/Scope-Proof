@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'sha256-$css_hash'; script-src 'sha256-$js_hash'">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="x-dns-prefetch-control" content="off">
+<title>R-003 · Proposed labels · ScopeProof</title>
+<style>
+* { box-sizing:border-box }
+[hidden] { display:none!important }
+body { margin:0; background:#f3f6f8; color:#142d3d; font:15px/1.5 system-ui,sans-serif }
+main,.bar { width:min(1180px,94%); margin:auto }
+.band { background:#122d3f; color:#fff }
+.bar,.flex,h3,.controls { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
+.bar { min-height:60px; padding:10px 0; font-weight:650 }
+.bar b { padding-left:12px; border-left:1px solid #658092; color:#b2ddd9; font-size:13px }
+.status { margin-left:auto; border-radius:24px; padding:4px 12px; font-size:13px; background:#ffecc2; color:#704201 }
+main { padding:28px 0 48px }
+h1,h2,h3,p { margin:0 }
+h1 { font-size:clamp(28px,4vw,40px); letter-spacing:-.04em; line-height:1.15 }
+.intro { margin:10px 0 16px; color:#415869; max-width:84ch }
+.flex { gap:8px 28px }
+.flex strong { font-size:20px; font-variant-numeric:tabular-nums }
+details { margin:15px 0; font-size:14px; color:#385365 }
+summary,a { color:#085f69; cursor:pointer; font-weight:650 }
+details p { margin:6px 0 }
+code { font:13px/1.6 ui-monospace,Menlo,Consolas,monospace; overflow-wrap:anywhere }
+.controls { align-items:end; padding:14px 0 8px; border-top:1px solid #c6d4dc }
+label,#count,.span { color:#435d6f; font-size:13px }
+label { font-weight:600 }
+.search { flex:1 1 210px }
+select,input,button { font:inherit; font-size:14px; color:inherit; background:white; border:1px solid #a9bdc9; border-radius:7px; padding:8px 10px; cursor:pointer }
+select,input[type=search],button { display:block; width:100%; height:40px; margin-top:4px }
+input[type=search] { cursor:text; font-weight:400 }
+input[type=checkbox] { accent-color:#086760; vertical-align:middle }
+button { width:auto; background:#0b625e; border-color:#0b625e; color:#fff; font-weight:600 }
+button:hover { background:#074743 }
+:focus-visible { outline:3px solid #ae5c00; outline-offset:3px }
+#count { margin-left:auto }
+article { background:white; margin-top:20px; border:1px solid #cfdae1; border-radius:12px; overflow:clip }
+header { padding:20px 22px }
+.meta { color:#06675f; font-size:13px; font-weight:700 }
+h2 { font-size:18px; line-height:1.45; margin:6px 0; overflow-wrap:anywhere }
+header p { font-size:13px; color:#5c4a31; margin-top:10px }
+.gap { padding:2px 6px; background:#faf1df; border-radius:4px }
+h3 { background:#e8eff3; padding:10px 16px; font-size:13px; gap:4px 14px; overflow-wrap:anywhere }
+h3 span { font-weight:500; color:#456074 }
+h3 code { font-weight:bold }
+h3 b { margin-left:auto; font-size:12px }
+.row { display:grid; grid-template-columns:64px 1fr 145px; gap:12px; padding:9px 16px; align-items:baseline; border-top:1px solid #e3e9ed }
+.row:hover { background:#f4f8fa }
+.row a { font:13px ui-monospace,Menlo,monospace; text-underline-offset:3px }
+.source { white-space:pre-wrap; tab-size:4; unicode-bidi:isolate; min-width:0 }
+.source:empty::before { content:"Blank line"; font:italic 13px system-ui; color:#546b7b }
+.row span { justify-self:start; font-size:12px; color:#536676; font-weight:650 }
+[data-relevant="1"] span { color:#046859 }
+[data-reason="test_intent_candidate"] span { color:#414c98 }
+[data-reason="insufficient_context"] { background:#fff9ea }
+[data-reason="insufficient_context"] span { color:#854806 }
+#empty { padding:30px 0; text-align:center }
+@media (max-width:720px) {
+  .controls label,button { flex:1 1 100% }
+  .status,#count,h3 b { margin-left:0 }
+  header { padding:14px }
+  h3 { flex-direction:column; align-items:start }
+  .row { grid-template-columns:1fr auto; gap:4px; padding:10px 14px }
+  .source { grid-row:2; grid-column:1/-1 }
+}
+</style>
+</head>
+<body>
+<div class="band"><div class="bar">ScopeProof <b>R-003 &nbsp; / &nbsp; Private review</b>
+<span class="status">Pending owner review</span></div></div>
+<main>
+<h1>Review proposed labels</h1>
+<p class="intro">Compare each source line with its confirmed criterion. Relevance describes static evidence.
+Test intent describes what a test checks. No tests were run on these repositories.
+Test support provides context only.</p>
+<div class="flex">
+<span><strong>$case_count</strong> cases</span>
+<span><strong>$line_count</strong> verified lines</span>
+<span><strong>$relevant</strong> proposed relevant</span>
+<span><strong>$gaps</strong> expected gaps</span>
+</div>
+<details>
+<summary>How to request a change or identify this proposal</summary>
+<p>Give the case ID, file path, line number and proposed reason for each correction.
+Expected gaps cover the entire case regardless of filters. Line numbers open the pinned revision on GitHub.</p>
+<p>Keep this file private. This page records no decisions. Scoring requires separate owner confirmation of the complete label proposal.</p>
+<p>Label proposal SHA-256 &nbsp; <code>$digest</code></p>
+</details>
+<div id="filters" hidden>
+<div class="controls">
+<label>Proposed label<select id="reason">$filters</select></label>
+<label>Case<select id="case"><option value="">All cases</option>$options</select></label>
+<label class="search">Search<input id="query" type="search" placeholder="Criterion, file or source text" autocomplete="off"></label>
+<button type="button" id="reset">Show all lines</button>
+</div>
+<div class="flex">
+<label><input type="checkbox" id="nearby"> Include verified lines within 3 lines of each match</label>
+<span id="count" role="status"></span>
+</div>
+<p id="empty" hidden>No lines match these filters. Try another label or show all lines.</p>
+</div>
+<noscript>All verified lines are shown. Use your browser’s find command to locate a case or label.</noscript>
+$cases
+</main>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const reason = byId("reason"), selected = byId("case"), query = byId("query"), nearby = byId("nearby");
+const cases = Array.from(document.querySelectorAll("article"), article => ({
+  article,
+  text: article.querySelector("header").textContent.toLowerCase(),
+  files: Array.from(article.querySelectorAll("section"), section => ({
+    section,
+    text: section.querySelector("h3").textContent.toLowerCase(),
+    rows: Array.from(section.querySelectorAll(".row"), row => ({
+      row, line: Number(row.dataset.line), text: row.textContent.toLowerCase()
+    }))
+  }))
+}));
+function refresh() {
+  const term = query.value.trim().toLowerCase();
+  let matches = 0, extra = 0, groups = 0;
+  for (const item of cases) {
+    const inCase = !selected.value || item.article.id === selected.value;
+    const caseMatch = item.text.includes(term);
+    let found = false;
+    for (const file of item.files) {
+      const fileMatch = caseMatch || file.text.includes(term);
+      const hits = new Set(), context = new Set();
+      for (const {row, line, text} of file.rows) {
+        const labelMatch = reason.value === "all" || reason.value === row.dataset.reason ||
+          (reason.value === "relevant" && row.dataset.relevant === "1");
+        if (inCase && labelMatch && (fileMatch || text.includes(term))) {
+          hits.add(line);
+          if (nearby.checked) for (let n = line - 3; n <= line + 3; n++) context.add(n);
+        }
+      }
+      for (const {row, line} of file.rows) {
+        row.hidden = !hits.has(line) && !context.has(line);
+        if (!row.hidden && !hits.has(line)) extra++;
+      }
+      file.section.hidden = !hits.size;
+      if (hits.size) found = true;
+      matches += hits.size;
+    }
+    item.article.hidden = !found;
+    if (found) groups++;
+  }
+  byId("count").textContent = matches + " matching lines · " + groups + " cases" +
+    (extra ? " · " + extra + " nearby lines" : "");
+  byId("empty").hidden = matches !== 0;
+}
+if (reason.querySelector('[value="insufficient_context"]')) reason.value = "insufficient_context";
+for (const control of [reason, selected, nearby]) control.addEventListener("change", refresh);
+query.addEventListener("input", refresh);
+byId("reset").addEventListener("click", () => {
+  reason.value = "all";
+  selected.value = query.value = "";
+  nearby.checked = false;
+  refresh();
+});
+refresh();
+byId("filters").hidden = false;
+</script>
+</body>
+</html>
