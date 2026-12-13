@@ -345,7 +345,7 @@ def prepare(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = _SetupParser(description=__doc__)
+    parser = _SetupParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--root", type=Path, default=Path.home() / "ScopeProofPilot")
     parser.add_argument("--tls-method", choices=("mkcert", "provided"))
     parser.add_argument("--approve-local-trust", action="store_true")

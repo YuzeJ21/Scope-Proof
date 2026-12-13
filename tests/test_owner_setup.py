@@ -159,6 +159,29 @@ def test_mkcert_needs_explicit_local_trust_approval(tmp_path, inputs):
     assert not owner.exists()
 
 
+@pytest.mark.parametrize("preflight", [True, False], ids=["preflight", "setup"])
+def test_mkcert_requires_the_full_trust_approval_flag(preflight, monkeypatch):
+    calls = []
+
+    def capture(**kwargs):
+        calls.append(kwargs["approve_local_trust"])
+        return 0
+
+    monkeypatch.setattr(setup, "preflight", capture)
+    monkeypatch.setattr(setup, "prepare", capture)
+    args = ["--tls-method", "mkcert"]
+    if preflight:
+        args.append("--preflight")
+    flag = "--approve-local-trust"
+    for length in range(3, len(flag)):
+        with pytest.raises(SystemExit) as stopped:
+            setup.main([*args, flag[:length]])
+        assert stopped.value.code == 2
+    assert calls == []
+    assert setup.main([*args, flag]) == 0
+    assert calls == [True]
+
+
 @pytest.mark.parametrize("missing", [("certificate",), ("private_key",),
     ("certificate", "private_key")])
 def test_provided_certificate_requires_the_complete_pair(tmp_path, inputs, missing):
