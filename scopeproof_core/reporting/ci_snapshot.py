@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from scopeproof_core.gates.validation import validated_review_bundle
 from scopeproof_core.reviews.ci_status import (
     CI_STATUS_LABELS,
     EXACT_HEAD_PATTERN,
@@ -60,7 +61,7 @@ def _cited_runs(
     )
 
 
-class CIStatusSnapshot(BaseModel):
+class _SnapshotContext(BaseModel):
     model_config = ConfigDict(
         extra="forbid", strict=True, frozen=True, hide_input_in_errors=True,
     )
@@ -73,16 +74,22 @@ class CIStatusSnapshot(BaseModel):
     criteria_sha256: _SHA256
     manifest_sha256: _SHA256
     source: CIStatusSnapshotSource
+
+
+class CIStatusSnapshot(_SnapshotContext):
     criteria: tuple[CIStatusSnapshotCriterion, ...]
     cited_runs: tuple[CIStatusRunReference, ...]
 
     # Retain only the inputs needed to reproduce the projection, never the saved review.
+    original_context: _SnapshotContext = Field(repr=False)
     confirmed_criteria: tuple[Criterion, ...] = Field(repr=False)
     manifest: CIStatusManifest = Field(repr=False)
     manifest_payload: bytes = Field(min_length=1, max_length=MAX_CI_STATUS_BYTES, repr=False)
 
     @model_validator(mode="after")
     def validate_projection(self) -> CIStatusSnapshot:
+        if any(getattr(self, name) != value for name, value in self.original_context):
+            raise ValueError("snapshot context differs from the original review or CI input")
         if (
             sha256(self.manifest_payload).hexdigest() != self.manifest_sha256
             or load_ci_status_manifest(self.manifest_payload) != self.manifest
@@ -120,24 +127,29 @@ def build_ci_status_snapshot(
     source: CIStatusSnapshotSource,
 ) -> CIStatusSnapshot:
     """Project a validated manifest without changing the recorded review."""
+    bundle = validated_review_bundle(bundle)
     manifest = CIStatusManifest.model_validate(manifest.model_dump())
     statuses = criterion_ci_statuses(bundle, manifest)
     review = bundle.review
     if not any(run.head_sha == review.head_sha for run in manifest.runs):
         raise ValueError("CI status snapshot requires an exact-head run")
 
-    return CIStatusSnapshot(
-        confirmed_criteria=tuple(item.model_copy(deep=True) for item in bundle.criteria),
-        manifest=manifest,
+    context = _SnapshotContext(
         review_id=review.review_id,
         repository=review.repository,
         pr_number=review.pr_number,
         reviewed_head_sha=review.head_sha,
         criteria_revision_number=bundle.criteria_revision_number,
         criteria_sha256=manifest.criteria_sha256,
-        manifest_payload=manifest_payload,
         manifest_sha256=sha256(manifest_payload).hexdigest(),
         source=source,
+    )
+    return CIStatusSnapshot(
+        **context.model_dump(),
+        original_context=context,
+        confirmed_criteria=tuple(bundle.criteria),
+        manifest=manifest,
+        manifest_payload=manifest_payload,
         criteria=tuple(
             CIStatusSnapshotCriterion(
                 criterion_id=status.criterion_id,

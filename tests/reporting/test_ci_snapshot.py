@@ -147,6 +147,8 @@ def test_snapshot_escapes_criterion_text_and_run_url(state, manifest_data):
     bundle = state.bundle.model_copy(update={
         "criteria": [changed, other],
         "review": state.review.model_copy(update={"criteria_source_provenance": provenance}),
+        # The fixture's JUnit import belongs to the original criteria.
+        "junit_evidence_imports": [],
     })
     manifest_data["criteria_sha256"] = digest
     manifest_data["runs"][1]["source_url"] = (
@@ -178,15 +180,48 @@ def test_snapshot_rejects_another_review_context(state, manifest_data, field, va
         _build(state.bundle, manifest_data)
 
 
+def test_snapshot_rejects_changed_criteria_even_when_the_manifest_matches(state, manifest_data):
+    original, other = state.bundle.criteria
+    changed = original.model_copy(update={"text": "Different requirement."})
+    bundle = state.bundle.model_copy(update={
+        "criteria": [changed, other], "junit_evidence_imports": [],
+    })
+    manifest_data["criteria_sha256"] = normalized_criteria_sha256(bundle.criteria)
+
+    with pytest.raises(ValueError, match="criteria source provenance does not match criteria"):
+        _build(bundle, manifest_data)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("review_id", "different-review"),
+    ("criteria_revision_number", 99),
+    ("reviewed_head_sha", OLD_HEAD),
+    ("source", "configured-local"),
+])
+def test_snapshot_export_rejects_changed_context_with_identical_results(
+    state, manifest_data, field, value,
+):
+    # The manifest includes both builds but neither supplies a result or citation.
+    manifest_data["runs"] = [_run("old", OLD_HEAD), _run("current", HEAD)]
+    snapshot = _build(state.bundle, manifest_data)
+
+    with pytest.raises(ValueError, match="snapshot context"):
+        export_ci_status_snapshot_html(snapshot.model_copy(update={field: value}))
+
+
 def test_snapshot_rejects_stale_only_manifest(state, manifest_data):
     manifest_data["runs"] = [_run("old", OLD_HEAD, filter="passed")]
     with pytest.raises(ValueError, match="exact-head run"):
         _build(state.bundle, manifest_data)
 
 
-@pytest.mark.parametrize("updates", [{"criteria_confirmed": False}, {"head_sha": "short"}])
+@pytest.mark.parametrize("updates", [
+    {"criteria_confirmed": False}, {"head_sha": "short", "changed_file_inventory": None},
+])
 def test_snapshot_rejects_unconfirmed_or_inexact_review(state, manifest_data, updates):
-    bundle = state.bundle.model_copy(update={"review": state.review.model_copy(update=updates)})
+    bundle = state.bundle.model_copy(update={
+        "review": state.review.model_copy(update=updates), "junit_evidence_imports": [],
+    })
     with pytest.raises(ValueError, match="confirmed criteria and an exact reviewed head"):
         _build(bundle, manifest_data)
 
