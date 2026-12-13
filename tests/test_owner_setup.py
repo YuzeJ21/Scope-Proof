@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import runpy
 import shutil
 import socket
 import stat
@@ -18,6 +20,27 @@ from scripts import prepare_owner_pilot as setup
 
 ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="owner setup requires POSIX")
+
+
+def test_preflight_explains_older_python_before_loading_digest_helper(
+    tmp_path, monkeypatch, capsys,
+):
+    owner = tmp_path / "owner"
+    script = str(ROOT / "scripts/prepare_owner_pilot.py")
+    # Start from the entry point to catch imports that precede the host check.
+    with monkeypatch.context() as patch:
+        patch.delattr(hashlib, "file_digest")
+        patch.setattr(sys, "version_info", (3, 10, 0))
+        patch.setattr(sys, "argv", [script, "--preflight", "--root", str(owner)])
+        with pytest.raises(SystemExit) as stopped:
+            runpy.run_path(script, run_name="__main__")
+    assert stopped.value.code == 2
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "Python 3.10" in output.err
+    assert "Python 3.11 or newer" in output.err
+    assert "Traceback" not in output.err
+    assert not owner.exists()
 
 
 @pytest.fixture(scope="module")

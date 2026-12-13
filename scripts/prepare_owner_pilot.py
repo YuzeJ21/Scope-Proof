@@ -7,6 +7,7 @@ Real passwords are entered only through the existing pilot CLI's hidden prompts.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shlex
 import shutil
@@ -16,7 +17,6 @@ import stat
 import subprocess
 import sys
 from functools import partial
-from hashlib import file_digest
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -41,7 +41,14 @@ class _SetupParser(argparse.ArgumentParser):
 
 
 def _require_host() -> None:
-    if os.name != "posix" or sys.version_info < (3, 11):
+    # This standalone entry point runs before pip can enforce requires-python.
+    major, minor = sys.version_info[:2]
+    if (major, minor) < (3, 11):
+        raise ValueError(
+            f"Detected Python {major}.{minor}. "
+            "Run preflight and setup with Python 3.11 or newer, for example python3.12."
+        )
+    if os.name != "posix":
         raise ValueError("Use a POSIX host with Python 3.11 or newer")
 
 
@@ -128,7 +135,7 @@ def _artifact_digest(path: Path) -> str:
     if not path.is_file():
         return ""
     with path.open("rb") as artifact:
-        return file_digest(artifact, "sha256").hexdigest()
+        return hashlib.file_digest(artifact, "sha256").hexdigest()
 
 
 def _verify_artifact(path: Path, expected: str, label: str) -> None:
