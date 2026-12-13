@@ -73,7 +73,7 @@ def test_recipient_readback_verifies_without_writing(
     assert {path.name for path in root.parent.iterdir()} == {root.name, wheel.name, "saved"}
 
 
-@pytest.mark.parametrize("installer", ["LEGACY", "PREVIOUS", "CURRENT"])
+@pytest.mark.parametrize("installer", ["LEGACY", "REVISION", "PREVIOUS", "CURRENT"])
 @pytest.mark.parametrize("current_report", [False, True])
 def test_recovery_pairs_each_installer_with_its_own_report(
     copied_set, monkeypatch, installer, current_report,

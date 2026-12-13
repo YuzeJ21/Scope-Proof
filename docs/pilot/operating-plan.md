@@ -5,14 +5,15 @@ not start a service, install a certificate trust root, transfer backups or deplo
 ScopeProof. Keep the existing engine and evidence safeguards. The owner selected
 the current Mac only; no encrypted off-host backup destination is selected.
 
-The setup and recovery helpers recognize three installers with the same
+The setup and recovery helpers recognize four installers with the same
 `scopeproof-0.2.10.dev0-py3-none-any.whl` filename. Match the full SHA-256
 printed by preflight to the selected installer before running setup.
 
 | Installer | Wheel SHA-256 | Expected Build B report SHA-256 |
 | --- | --- | --- |
-| Current | `dda786c4128e2d7edd254f7662115b99773e69964e9163c4ed4028fdb7d3c2b1` | `45ba362b13067a5680780a27d75bfccccd93c3544df0890bb1461fdfdc649f75` |
-| Previous | `8d7452ba739c165bea770b16f413382e93ef1ff416c40b8e8f26476f35fe94c5` | `45ba362b13067a5680780a27d75bfccccd93c3544df0890bb1461fdfdc649f75` |
+| Current | `603855e638b90c3a95e79274fa8f68ba8c58e376d583b8258d9b37d15f37d9eb` | `45ba362b13067a5680780a27d75bfccccd93c3544df0890bb1461fdfdc649f75` |
+| Previous | `dda786c4128e2d7edd254f7662115b99773e69964e9163c4ed4028fdb7d3c2b1` | `45ba362b13067a5680780a27d75bfccccd93c3544df0890bb1461fdfdc649f75` |
+| First revision-aware report | `8d7452ba739c165bea770b16f413382e93ef1ff416c40b8e8f26476f35fe94c5` | `45ba362b13067a5680780a27d75bfccccd93c3544df0890bb1461fdfdc649f75` |
 | December 5 | `f0e0a8d799bc0a52aabfe033ba4693252e3a1984ee2df233bfbe02d2377e072b` | `94f79f1c2531557df872b667485909113a804343e010d1e07d9cdde1b670a96a` |
 
 Keep each installer with its original recovery materials. The December 5
@@ -89,6 +90,8 @@ generates the known Build B comparison. It starts no service or startup job.
 The [preparation record](../audits/2026-12-04-owner-setup-preparation.md)
 distinguishes tested guards from actual owner installation.
 
+Use Python 3.11 or newer for both preflight and setup. If the Mac's `python3`
+is older, use an installed interpreter such as `python3.12` in its place.
 Run the read-only prerequisite check before installing. It reports path, artifact,
 terminal, certificate-method and loopback checks together.
 
