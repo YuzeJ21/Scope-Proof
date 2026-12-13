@@ -22,6 +22,7 @@ from scopeproof_core.storage.json_store import JsonReviewStore
 from scripts import prepare_owner_pilot as setup
 
 _INVENTORY = "SHA256SUMS.txt"
+_INSTALLER_HEADER = "# ScopeProof installer SHA-256 "
 _ARCHIVE = "archive/reviews.json"
 _RECEIPT = "archive/receipt.json"
 _REPORT = "exports/comparison.html"
@@ -29,6 +30,11 @@ _REVIEW = "inputs/inputs/B-review.json"
 _PREVIOUS = "inputs/inputs/B-scopeproof-manifest.json"
 _CURRENT = "inputs/inputs/B-targeted-scopeproof-manifest.json"
 _INVENTORY_LINE = re.compile(r"([0-9a-f]{64}) {2}([a-zA-Z0-9./_-]+)")
+
+
+class RecoveryParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        self.exit(2, "Recovery arguments refused. Use --help for supported options.\n")
 
 
 def _read_artifact(path: Path, *, label: str) -> bytes:
@@ -56,12 +62,20 @@ def _require_exact_layout(root: Path, names: set[str]) -> None:
             raise ValueError("The recovery set has a missing file or directory")
 
 
-def _read_inventory(root: Path, expected: set[str], digest: str) -> dict[str, str]:
+def _read_inventory(
+    root: Path, expected: set[str], digest: str, wheel_digest: str,
+) -> dict[str, str]:
     text = read_text_no_follow(root / _INVENTORY, max_bytes=4096, preserve_newlines=True)
     if sha256(text.encode("utf-8")).hexdigest() != digest:
         raise ValueError("The inventory SHA-256 differs from the independently retained digest")
+    lines = text.splitlines()
+    # Earlier hand-assembled sets predate installer binding. Their pinned report
+    # still has to match, but two installers can produce the same report.
+    header = lines.pop(0) if lines and lines[0].startswith(_INSTALLER_HEADER) else None
+    if header is not None and header != _INSTALLER_HEADER + wheel_digest:
+        raise ValueError("The inventory was prepared with a different installer")
     inventory = {}
-    for line in text.splitlines():
+    for line in lines:
         match = _INVENTORY_LINE.fullmatch(line)
         if match is None:
             raise ValueError("The inventory requires SHA-256, two spaces, and a relative path")
@@ -113,17 +127,7 @@ def _require_archive_and_report(payloads: dict[str, bytes], report_digest: str) 
         raise ValueError("The copied comparison does not match the regenerated Build B report")
 
 
-def verify_recovery(
-    root: Path, inventory_sha256: str, *, wheel: Path, packet: Path = setup.DEFAULT_PACKET,
-) -> int:
-    """Return the number of verified payloads without writing or restoring anything."""
-    if not re.fullmatch(r"[0-9a-f]{64}", inventory_sha256):
-        raise ValueError("Supply the independently retained lowercase inventory SHA-256")
-    root = ensure_safe_directory(root, create=False)
-    if wheel.absolute().is_relative_to(root):
-        raise ValueError("Keep the installer wheel beside, or apart from, the recovery set")
-    if packet.absolute().is_relative_to(root):
-        raise ValueError("Keep the constructed packet beside, or apart from, the recovery set")
+def _artifact_inputs(wheel: Path, packet: Path) -> tuple[str, str, dict[str, bytes]]:
     wheel_digest = sha256(_read_artifact(wheel, label="installer wheel")).hexdigest()
     report_digest = setup.report_digest_for_wheel(wheel_digest)
     packet_bytes = _read_artifact(packet, label="constructed packet")
@@ -135,12 +139,27 @@ def verify_recovery(
             (PurePosixPath("inputs") / item.filename).as_posix(): archive.read(item)
             for item in archive.infolist() if not item.is_dir()
         }
+    return wheel_digest, report_digest, original
+
+
+def verify_recovery(
+    root: Path, inventory_sha256: str, *, wheel: Path, packet: Path = setup.DEFAULT_PACKET,
+) -> int:
+    """Return the number of verified payloads without writing or restoring anything."""
+    if not re.fullmatch(r"[0-9a-f]{64}", inventory_sha256):
+        raise ValueError("Supply the independently retained lowercase inventory SHA-256")
+    root = ensure_safe_directory(root, create=False)
+    if wheel.absolute().is_relative_to(root):
+        raise ValueError("Keep the installer wheel beside, or apart from, the recovery set")
+    if packet.absolute().is_relative_to(root):
+        raise ValueError("Keep the constructed packet beside, or apart from, the recovery set")
+    wheel_digest, report_digest, original = _artifact_inputs(wheel, packet)
     limits = {_ARCHIVE: 128 * 1024, _RECEIPT: 4096, _REPORT: 128 * 1024}
     limits.update({name: len(data) for name, data in original.items()})
     expected = set(limits)
     paths = expected | {_INVENTORY}
     _require_exact_layout(root, paths)
-    inventory = _read_inventory(root, expected, inventory_sha256)
+    inventory = _read_inventory(root, expected, inventory_sha256, wheel_digest)
     payloads = {}
     for name, max_bytes in limits.items():
         try:
@@ -159,7 +178,7 @@ def verify_recovery(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = RecoveryParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("recovery_set", type=Path, help="Recovery set read back from chosen medium")
     parser.add_argument("--inventory-sha256", required=True, help="Separately retained digest")
     parser.add_argument(
@@ -177,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Recovery verification failed. {exc}", file=sys.stderr)
         return 2
     print(
-        f"Verified {count} payloads, the exact installer, backup receipt, original saved review, "
+        f"Verified {count} payloads, a pinned installer, backup receipt, original saved review, "
         "and regenerated Build B comparison (Action required / No)."
     )
     print("Read-back verified. Restore into a new directory to complete the recovery drill.")

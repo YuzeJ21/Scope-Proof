@@ -206,7 +206,26 @@ their SHA-256 values alongside the saved-record ID/hash and exported HTML hash.
 For later owner sessions, retain the actual supplied current/previous manifest
 bytes with the same association. Avoid overwriting earlier input/export files.
 
-With the server stopped, choose a new archive name:
+For the guided Build B installation, stop the pilot after the browser check.
+From the extracted kit or checkout, choose an unused set name and supply the
+filenames under `config` and `exports`.
+
+```sh
+"$PILOT_ROOT/runtime/bin/python" -m scripts.prepare_owner_recovery \
+  --root "$PILOT_ROOT" --config owner-rotated.json \
+  --report browser-rotated-comparison.html --name build-b-001
+```
+
+Keep the printed inventory SHA-256 separately. The helper verifies the
+original inputs, saved review, archive, receipt and comparison before publishing
+`backups/build-b-001`. It refuses additional reviews or an existing destination.
+This plaintext set stays local. It excludes credentials, TLS files and the
+installer. Keep the installer separately. New inventories record its SHA-256
+in a checksum comment. Older inventories can verify report compatibility but
+cannot distinguish installers that produced the same report.
+
+For a standalone review archive instead, stop the server and choose a new
+archive name.
 
 ```sh
 scopeproof-pilot backup --config "$PILOT_ROOT/config/owner.json" --output "$PILOT_ROOT/backups/reviews-session-001.json"
