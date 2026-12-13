@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import streamlit as st
 
+from apps.pilot.storage import workbench_store
 from apps.web.ci_status import render_criterion_ci_status, retire_ci_snapshot_download
 from apps.web.decision_context_comparison import render_decision_context_comparison
 from apps.web.deferred_exports import deferred_review_export, deferred_saved_comparison_export
@@ -140,7 +141,10 @@ from scopeproof_core.reporting.exporters import (
     export_markdown,
 )
 from scopeproof_core.reporting.references import render_artifact_reference_markdown
-from scopeproof_core.retrieval.engine import retrieve_evidence_with_diagnostics
+from scopeproof_core.retrieval.engine import (
+    eligible_unchanged_candidate_paths,
+    retrieve_evidence_with_diagnostics,
+)
 from scopeproof_core.reviews.comparison import (
     GATE_REASON_COMPARISON_BOUNDARY,
     GATE_REASON_COMPARISON_UNAVAILABLE,
@@ -157,6 +161,7 @@ from scopeproof_core.reviews.junit_audit import (
 )
 from scopeproof_core.reviews.junit_correction import correct_junit_mappings
 from scopeproof_core.reviews.lifecycle import (
+    REVOKE_BEFORE_CRITERION_WRITE,
     FinalAcceptanceBlocker,
     acceptance_requires_comment,
     append_external_verification,
@@ -377,7 +382,14 @@ elif _active_source_provenance is not None:
         )
 
 
+def _retire_current_review_downloads() -> None:
+    expired = st.session_state.pop("current_review_export_expired", None)
+    if expired is not None:
+        expired.set()
+
+
 def _reset_analysis() -> None:
+    _retire_current_review_downloads()
     clear_source_attachment()
     clear_saved_comparison_selection()
     clear_historical_analysis_selection()
@@ -461,7 +473,9 @@ def _clear_final_acceptance_note() -> None:
 
 def _open_final_acceptance_note(state: ReviewState | None, reviewer: str) -> None:
     """Open a draft for the review and reviewer shown beside the action."""
-    if state is not None and not scope_draft_pending():
+    if state is not None and not (
+        scope_draft_pending() or st.session_state["review_save_conflict"]
+    ):
         st.session_state.setdefault("final_acceptance_export_expired", Event()).set()
         st.session_state["final_acceptance_note_context"] = (
             _review_state_fingerprint(state), reviewer,
@@ -470,10 +484,16 @@ def _open_final_acceptance_note(state: ReviewState | None, reviewer: str) -> Non
 
 def _review_matches_local_save(state: ReviewState) -> bool:
     saved_fingerprint = st.session_state["saved_review_fingerprint"]
-    return bool(saved_fingerprint and saved_fingerprint == _review_state_fingerprint(state))
+    return bool(
+        saved_fingerprint
+        and not st.session_state["review_save_conflict"]
+        and saved_fingerprint == _review_state_fingerprint(state)
+    )
 
 
 def _persist_review_state(state: ReviewState, store: JsonReviewStore) -> bool:
+    if st.session_state["review_save_conflict"]:
+        return False
     fingerprint = _review_state_fingerprint(state)
     try:
         store.save(
@@ -486,7 +506,6 @@ def _persist_review_state(state: ReviewState, store: JsonReviewStore) -> bool:
         return False
     except (OSError, ValueError):
         st.session_state["failed_review_save_fingerprint"] = fingerprint
-        st.session_state["review_save_conflict"] = False
         return False
     st.session_state["saved_review_fingerprint"] = fingerprint
     st.session_state["failed_review_save_fingerprint"] = None
@@ -502,7 +521,10 @@ def _autosave_review_if_eligible(
     store_available: bool,
     has_pending_review_input: bool,
 ) -> bool:
-    if state is None or not store_available or has_pending_review_input:
+    if (
+        state is None or not store_available or has_pending_review_input
+        or st.session_state["review_save_conflict"]
+    ):
         return False
     fingerprint = _review_state_fingerprint(state)
     suppressed = {
@@ -654,7 +676,7 @@ def _render_local_review_storage(
     save_failed = (
         st.session_state["failed_review_save_fingerprint"] == current_fingerprint
     )
-    save_conflict = bool(st.session_state["review_save_conflict"] and save_failed)
+    save_conflict = st.session_state["review_save_conflict"]
     save_deleted = (
         st.session_state["deleted_review_save_fingerprint"] == current_fingerprint
     )
@@ -666,12 +688,15 @@ def _render_local_review_storage(
         for message in pending_messages:
             st.caption(message)
         if not store_available:
-            export_availability = (
-                "exports remain unavailable until pending review inputs are confirmed, "
-                "submitted, discarded, or cleared."
-                if has_pending_review_input
-                else "exports remain available."
-            )
+            if save_conflict:
+                export_availability = "exports require a verified saved review."
+            elif has_pending_review_input:
+                export_availability = (
+                    "exports remain unavailable until pending review inputs are confirmed, "
+                    "submitted, discarded, or cleared."
+                )
+            else:
+                export_availability = "exports remain available."
             st.warning(
                 "Local saving is unavailable. The current review remains open as unsaved work, "
                 f"and {export_availability} Verify that the ScopeProof review directory is a "
@@ -785,6 +810,7 @@ def _prepare_from_text(text: str) -> None:
 
 def _hydrate_reopened_review(state: ReviewState) -> None:
     """Restore persisted review state without claiming its source snapshot is loaded."""
+    _retire_current_review_downloads()
     clear_source_attachment()
     clear_saved_comparison_selection()
     clear_historical_analysis_selection()
@@ -1314,7 +1340,7 @@ configured_storage = getenv(WORKBENCH_STORAGE_ENV)
 storage_directory = (
     Path(configured_storage) if configured_storage else default_local_review_directory()
 )
-review_store = JsonReviewStore(storage_directory)
+review_store = workbench_store(storage_directory)
 try:
     saved_review_ids = review_store.list_review_ids()
 except (OSError, UnsafeReviewStore):
@@ -1378,12 +1404,15 @@ elif draft_export_expired.is_set():
     draft_export_expired = Event()
     st.session_state["review_draft_export_expired"] = draft_export_expired
 has_pending_current_review = has_pending_review_input or has_pending_scope_draft
-current_review_state = _refresh_clean_review_from_local_store(
+refreshed_review_state = _refresh_clean_review_from_local_store(
     current_review_state,
     store=review_store,
     store_available=review_store_available,
     has_pending_review_input=has_pending_current_review,
 )
+if refreshed_review_state is not current_review_state:
+    # Render the replacement before any queued action from the old review can run.
+    st.rerun()
 pending_storage_messages: list[str] = []
 if has_pending_criteria_draft:
     pending_storage_messages.append(
@@ -1586,7 +1615,7 @@ with st.expander("Advanced source options", expanded=False):
         key="candidate_paths",
         help=(
             "One explicit repository-relative file path per line. ScopeProof does not "
-            "infer paths or scan the repository."
+            "infer paths or scan the repository. It skips paths associated with changed files."
         ),
     )
     candidate_paths = list(
@@ -1707,9 +1736,15 @@ if fetch_action_placeholder.button(
         snapshot = client.fetch_pull_request(pr_url)
         if head_check_state is not None:
             observe_current_head(head_check_state, snapshot)
-        candidate_files = client.fetch_candidate_files(
-            snapshot.repository, snapshot.head_sha, candidate_paths
-        )
+        candidate_files = []
+        requested_candidate_paths = eligible_unchanged_candidate_paths(snapshot, candidate_paths)
+        if not snapshot.changed_file_list_truncated:
+            candidate_files = client.fetch_candidate_files(
+                snapshot.repository,
+                snapshot.head_sha,
+                requested_candidate_paths,
+                allow_missing=True,
+            )
         saved_requirements = _saved_requirements_for_refresh(
             None if alpha_feedback_mode else head_check_state, snapshot, review_store,
         )
@@ -1756,11 +1791,17 @@ if fetch_action_placeholder.button(
         st.session_state.update(source_draft)
         st.session_state["criteria_source_draft"] = source_draft
         _reset_analysis()
-        st.session_state["source_load_notice"] = (
+        source_load_notice = (
             "Public PR loaded. Saved requirements and source details are staged for confirmation."
             if saved_requirements is not None
             else "Public PR loaded. Add and confirm criteria before analysis."
         )
+        if len(candidate_files) < len(requested_candidate_paths):
+            source_load_notice += (
+                f" The optional source request returned {len(candidate_files)} of "
+                f"{len(requested_candidate_paths)} files at this commit."
+            )
+        st.session_state["source_load_notice"] = source_load_notice
         st.rerun()
     except (GitHubIngestionError, ValueError) as error:
         if head_check_state is not None:
@@ -2817,6 +2858,7 @@ else:
             "Saving decisions and evidence requires matching reviewed source or a fresh review."
         )
     assert review_state is not None
+    final_acceptance_recorded = review_state.review.final_acceptance
     if overview_selection_to_restore is not None:
         st.session_state["selected_criterion"] = overview_selection_to_restore[0]
     overview_previous_selection = None
@@ -2973,6 +3015,13 @@ else:
         evidence_by_id = {item.evidence_id: item for item in bundle.evidence}
         if not selected_finding.evidence_ids:
             st.caption("No candidate evidence is linked to this provisional finding.")
+            if st.session_state["snapshot"] is None:
+                st.caption("Load matching reviewed source to search lines for this criterion.")
+            elif not review_state.review.final_acceptance:
+                st.caption(
+                    "Search a loaded file at the reviewed commit, then choose a line "
+                    "to record a static reference for this criterion."
+                )
         selected_items = [
             evidence_by_id[evidence_id] for evidence_id in selected_finding.evidence_ids
         ]
@@ -3009,22 +3058,6 @@ else:
                             st.caption("Limitation")
                             st.text(limitation)
 
-        render_selected_reference_records(bundle, selected_id)
-
-    with decision_column:
-        resolution_save_notice = st.session_state.pop("resolution_save_notice", None)
-
-        st.markdown("### Criterion resolution")
-        st.caption("This decision will be recorded for the selected criterion above.")
-        st.caption("It does not record final review acceptance.")
-        decision_reviewer = st.text_input(
-            "Decision reviewer (required)",
-            value="Local reviewer",
-            key="decision_reviewer",
-        )
-        decision_reviewer_ready = bool(decision_reviewer.strip())
-        if not decision_reviewer_ready:
-            st.caption("Decision reviewer is required for an attributable audit event.")
         reference_state = render_selected_references(
             review_state, st.session_state["snapshot"], selected_id,
             unchanged_files=st.session_state["candidate_files"],
@@ -3045,6 +3078,24 @@ else:
                 "Local save status is shown separately."
             )
             st.rerun()
+        render_selected_reference_records(bundle, selected_id)
+
+    with decision_column:
+        resolution_save_notice = st.session_state.pop("resolution_save_notice", None)
+
+        st.markdown("### Criterion resolution")
+        st.caption("This decision will be recorded for the selected criterion above.")
+        st.caption("It does not record final review acceptance.")
+        if final_acceptance_recorded:
+            st.caption(REVOKE_BEFORE_CRITERION_WRITE)
+        decision_reviewer = st.text_input(
+            "Decision reviewer (required)",
+            value="Local reviewer",
+            key="decision_reviewer",
+        )
+        decision_reviewer_ready = bool(decision_reviewer.strip())
+        if not decision_reviewer_ready:
+            st.caption("Decision reviewer is required for an attributable audit event.")
         decision_options = [
             HumanDecision.ACCEPTED,
             HumanDecision.CHANGE_REQUIRED,
@@ -3059,12 +3110,15 @@ else:
             placeholder="Select a decision",
             format_func=lambda item: _status_label(item.value),
             key="resolution_decision",
+            disabled=final_acceptance_recorded,
         )
-        if decision is None:
-            st.caption("Select a decision to see its deterministic gate impact.")
-        else:
+        if decision is not None:
             st.caption(f"Decision impact: {decision_guidance(decision)}")
-        resolution_note = st.text_area("Reviewer note", key="resolution_note")
+        elif not final_acceptance_recorded:
+            st.caption("Select a decision to see its deterministic gate impact.")
+        resolution_note = st.text_area(
+            "Reviewer note", key="resolution_note", disabled=final_acceptance_recorded,
+        )
         acceptance_below_required = decision is not None and acceptance_requires_comment(
             decision,
             selected_finding.evidence_level,
@@ -3087,13 +3141,16 @@ else:
             "Save resolution",
             key="save_resolution",
             disabled=(
-                decision is None
+                final_acceptance_recorded
+                or decision is None
                 or not decision_reviewer_ready
                 or not resolution_note_ready
                 or source_observation_conflict
                 or _junit_audit_draft_pending()
             ),
-        ) and not (source_observation_conflict or _junit_audit_draft_pending()):
+        ) and not (
+            final_acceptance_recorded or source_observation_conflict or _junit_audit_draft_pending()
+        ):
             if review_state is None:
                 st.error("Run analysis before recording a human resolution.")
             else:
@@ -3422,27 +3479,34 @@ else:
             )
             runtime_artifact = st.text_input(
                 "Artifact or URL (required)", key=runtime_key("runtime_artifact_reference"),
+                disabled=final_acceptance_recorded,
             )
             runtime_scenario = st.text_area(
                 "Runtime scenario (required)", key=runtime_key("runtime_scenario"),
+                disabled=final_acceptance_recorded,
             )
             runtime_environment = st.text_input(
                 "Environment (required)", key=runtime_key("runtime_environment"),
+                disabled=final_acceptance_recorded,
             )
             runtime_result = st.text_input(
                 "Observed result (required)", key=runtime_key("runtime_result"),
+                disabled=final_acceptance_recorded,
             )
             runtime_reviewer = st.text_input(
                 "Runtime reviewer (required)", key=runtime_key("runtime_reviewer"),
+                disabled=final_acceptance_recorded,
             )
             normalized_runtime_reviewer = runtime_reviewer.strip()
             runtime_limitations = st.text_area(
                 "Runtime limitations (optional)", key=runtime_key("runtime_limitations"),
+                disabled=final_acceptance_recorded,
             )
             runtime_level = st.selectbox(
                 "Runtime evidence level",
                 options=[EvidenceLevel.E3, EvidenceLevel.E4],
                 key=runtime_key("runtime_evidence_level"),
+                disabled=final_acceptance_recorded,
             )
             st.caption(
                 "E3 means manually recorded external runtime verification. "
@@ -3464,13 +3528,13 @@ else:
             runtime_level_sufficient = (
                 runtime_level.rank >= selected_criterion.required_evidence_level.rank
             )
-            if not runtime_level_sufficient:
+            if not runtime_level_sufficient and not final_acceptance_recorded:
                 st.warning(
                     "This criterion requires E4. Select E4 only when you have explicit "
                     "human acceptance for the reviewed commit."
                 )
             runtime_evidence_ready = not missing_runtime_fields and runtime_level_sufficient
-            if missing_runtime_fields:
+            if missing_runtime_fields and not final_acceptance_recorded:
                 st.caption(
                     "Complete required fields to enable Save: "
                     + ", ".join(missing_runtime_fields)
@@ -3480,12 +3544,14 @@ else:
                 "Save external verification",
                 key=runtime_key("save_runtime_evidence"),
                 disabled=(
-                    not runtime_evidence_ready
+                    final_acceptance_recorded
+                    or not runtime_evidence_ready
                     or source_observation_conflict
                     or _junit_audit_draft_pending()
                 ),
             ) and runtime_evidence_ready and not (
-                source_observation_conflict or _junit_audit_draft_pending()
+                final_acceptance_recorded or source_observation_conflict
+                or _junit_audit_draft_pending()
             ):
                 if review_state is None:
                     st.error("Run analysis before recording external verification.")
@@ -3768,6 +3834,8 @@ else:
                 review_state, st.session_state["snapshot"], scope_selection,
                 source_allowed=source_authority_check(review_state)(),
             )
+            if final_acceptance_recorded:
+                st.caption("Revoke final acceptance before changing file scope.")
             scope_disposition = st.selectbox(
                 "File scope decision",
                 options=["outside_confirmed_criteria", "within_confirmed_criteria"],
@@ -3775,7 +3843,7 @@ else:
                 placeholder="Select a scope decision",
                 format_func=_status_label,
                 key=scope_selection.key("scope_disposition"),
-                disabled=selected_scope_path is None,
+                disabled=final_acceptance_recorded or selected_scope_path is None,
             )
             scope_criterion_id = None
             if scope_disposition == "within_confirmed_criteria":
@@ -3784,10 +3852,11 @@ else:
                     options=[item.criterion_id for item in bundle.criteria],
                     index=None,
                     key=scope_selection.key("scope_criterion_id"),
+                    disabled=final_acceptance_recorded,
                 )
             scope_note = st.text_area(
                 "File scope explanation (required)", key=scope_selection.key("scope_note"),
-                disabled=selected_scope_path is None,
+                disabled=final_acceptance_recorded or selected_scope_path is None,
             )
             if has_pending_scope_draft:
                 st.button(
@@ -3796,8 +3865,7 @@ else:
                     on_click=discard_scope_decision_draft, args=(scope_selection,),
                 )
             can_save_scope_decision = (
-                review_state is not None
-                and not review_state.review.final_acceptance
+                not final_acceptance_recorded
                 and selected_scope_path in uncited_paths
                 and scope_disposition is not None
                 and (
@@ -3865,9 +3933,6 @@ else:
             st.success(scope_notice)
 
     final_acceptance_save_notice = st.session_state.pop("final_acceptance_save_notice", None)
-    final_acceptance_recorded = bool(
-        review_state is not None and review_state.review.final_acceptance
-    )
     acceptance_blockers = final_acceptance_blockers(review_state)
     final_acceptance_eligible = not acceptance_blockers
     below_required_verification = below_required_manual_verification_ids(bundle)
@@ -3920,18 +3985,20 @@ else:
             st.caption("Submit or clear other pending review inputs before continuing.")
     if not decision_reviewer_ready:
         st.caption("Enter a decision reviewer before continuing.")
+    acceptance_save_conflict = st.session_state["review_save_conflict"]
     acceptance_note_conflict = has_pending_acceptance_note and (
-        st.session_state["review_save_conflict"]
-        or st.session_state["deleted_review_save_fingerprint"] is not None
+        acceptance_save_conflict or st.session_state["deleted_review_save_fingerprint"] is not None
     )
     acceptance_input_blocked = (
         has_other_pending_review_input or has_pending_scope_draft
-        or source_observation_conflict or acceptance_note_conflict
+        or source_observation_conflict or acceptance_save_conflict or acceptance_note_conflict
     )
     if acceptance_note_expired:
         st.warning("The unsent acceptance note was cleared because the review or reviewer changed.")
     if acceptance_note_conflict:
         st.warning("The saved review changed or was removed. Clear the note before continuing.")
+    elif acceptance_save_conflict:
+        st.caption("Reopen the saved review before changing final acceptance.")
     acceptance_action: bool | None = None
     acceptance_note = ""
     record_blocked = acceptance_input_blocked or not decision_reviewer_ready
@@ -3973,7 +4040,9 @@ else:
             acceptance_action = False
     if acceptance_action is not None:
         verb = "recorded" if acceptance_action else "revoked"
-        if record_blocked or acceptance_note_expired:
+        if acceptance_save_conflict:
+            st.error("Reopen the saved review before changing final acceptance.")
+        elif record_blocked or acceptance_note_expired:
             st.error(
                 f"Final acceptance cannot be {verb} while review inputs are pending. "
                 "Submit or clear them before trying again."
@@ -3996,12 +4065,22 @@ else:
                     "Verify the active review state and try again."
                 )
             else:
-                if acceptance_note and (
+                acceptance_requires_save = (
+                    bool(acceptance_note)
+                    or st.session_state["saved_review_fingerprint"] is not None
+                )
+                if acceptance_requires_save and (
                     not review_store_available
                     or not _persist_review_state(updated_acceptance, review_store)
                 ):
-                    st.error("The acceptance event could not be saved. Your note is still pending.")
+                    if acceptance_note:
+                        st.error(
+                            "The acceptance event could not be saved. Your note is still pending."
+                        )
+                    else:
+                        st.error("The acceptance event could not be saved. Check local storage.")
                 else:
+                    _retire_current_review_downloads()
                     st.session_state["review_state"] = updated_acceptance
                     st.session_state["bundle"] = updated_acceptance.bundle
                     event_label = "Final acceptance" if acceptance_action else (
@@ -4053,10 +4132,7 @@ else:
         has_pending_review_input=has_pending_current_review,
     ) as refresh_workbench:
         review_fingerprint = _review_state_fingerprint(review_state)
-        revalidation_failed = (
-            st.session_state["review_save_conflict"]
-            and st.session_state["failed_review_save_fingerprint"] == review_fingerprint
-        )
+        revalidation_failed = st.session_state["review_save_conflict"]
         if refresh_workbench or (overview_previous_selection is not None and revalidation_failed):
             if overview_previous_selection is not None:
                 st.session_state["decision_overview_restore_selection"] = (
@@ -4067,6 +4143,9 @@ else:
         export_has_provenance = bundle.review.criteria_source_provenance is not None
         acceptance_export_expired = st.session_state.setdefault(
             "final_acceptance_export_expired", Event(),
+        )
+        review_export_expired = st.session_state.setdefault(
+            "current_review_export_expired", Event(),
         )
         expected_export_fingerprint = (
             st.session_state["saved_review_fingerprint"]
@@ -4111,6 +4190,7 @@ else:
                 if export_has_provenance and not has_pending_current_review
                 else None
             ),
+            review_saved=expected_export_fingerprint is not None,
         )
         st.header("6 · Summary & Export")
         review_status = (
@@ -4175,7 +4255,10 @@ else:
     for column, (label, extension, mime, renderer) in zip(
         st.columns(len(export_formats)), export_formats, strict=True,
     ):
-        data = prepare_review_download(renderer) if export_has_provenance else ""
+        data = (
+            prepare_review_download(renderer, expired_by_review_change=review_export_expired.is_set)
+            if export_has_provenance else ""
+        )
         column.download_button(
             f"Download {label}",
             data,

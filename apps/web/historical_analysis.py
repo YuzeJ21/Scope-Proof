@@ -184,9 +184,7 @@ def render_historical_analysis_selector(
                             file_name=filename,
                             mime=mime, key=f"download_historical_{suffix}", on_click="ignore",
                         )
-            render_criteria_comparison(
-                current, selection, store=store, readable_markdown=_readable_markdown,
-            )
+            render_criteria_comparison(current, selection, store=store)
         except (OSError, ValueError):
             _choice_changed()
             st.session_state["historical_analysis_unavailable"] = True

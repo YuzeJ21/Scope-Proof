@@ -13,6 +13,102 @@ Pages workflow.
 These engineering outcomes do not create customer validation. Stage 3 is dormant and gated.
 The owner is not pursuing personal testing or qualifying participant reviews.
 
+## Protected single-owner pilot — 2026-11-30
+
+The owner authorized a bounded implementation stage around one complete
+review-to-report journey. This prepares an opt-in pilot; it authorizes no
+deployment, multiuser access, private repositories, billing, outreach or new
+release. It adds no independent-use or repeat-use evidence and does not start
+Stage 3.
+
+| Priority | Deliverable | Acceptance criteria |
+| --- | --- | --- |
+| P0 · Implemented; locally verified | Protect one owner-controlled workbench. | One explicit credential protects every HTTP and WebSocket route, including upload and download. TLS is required, the listener remains loopback-only, and no alternate unprotected listener or forwarded-identity bypass is introduced. Preserve the core evidence and acceptance rules. |
+| P0 · Implemented; locally verified | Make storage and recovery explicit. | Require a private persistent review directory and matching store identity. Refuse a missing/replaced store and concurrent pilot maintenance. Back up only validated saved records; restore exact bytes and history into a new directory without overwriting existing data. Reopen after restart and recovery. |
+| P1 · Installed TLS browser verified | Complete the existing Build B journey through the protected boundary. | Reopen the original B record, upload current and previous manifests, download and inspect the comparison, and preserve saved bytes and **Action required / No**. Reopen/export after process restart; regenerate the comparison after backup/restore. Record in-process, AppTest and actual-browser observations separately. |
+
+The [pilot runbook](docs/pilot/single-owner.md) records setup, the changed
+server-data boundary, recovery steps and remaining usability gaps. The default
+local workbench and published v0.2.9 remain available under their existing
+boundary. The [installed-browser gate passed on 2026-12-02](docs/audits/2026-12-02-pilot-browser-passed.md)
+against `5d5c6dfa90db9d9b97af822f2b8beaddbdcbef43`: **1 passed in 58.85s**,
+exit 0, with no failures, errors or skips. Retained log and JUnit results agree.
+This completed the constructed journey over real loopback HTTPS, including
+protected uploads/downloads, restart reopening, backup recovery, exact saved
+bytes and zero attempted external requests. It does not establish public
+hosting, operator certificate trust or independent user validation.
+
+Local verification passed 511 focused source/regression tests (2 opt-in browser
+checks skipped) and all 229 pilot tests against an installed development wheel
+outside the checkout. The installed environment reused existing dependencies.
+Native ASGI transport, AppTest recovery and active-volume-loss guards passed.
+The successful normal-Terminal browser run additionally performed fresh
+dependency installation under project constraints; it was not lockfile-bound.
+
+The [2026-12-02 browser verification attempt](docs/audits/2026-12-02-pilot-browser-verification.md)
+returned 1 setup error before wheel installation because the default build
+cache was not writable. A separate loopback-bind probe was also denied. The
+attempt added no browser/recovery verification or reproduced product defect.
+The subsequent normal-Terminal run resolved this execution boundary.
+The prepared `bash scripts/verify_pilot_browser.sh` helper checks those local
+prerequisites, isolates dependencies/caches and preserves the actual gate
+result. Redirecting the build cache allowed an offline wheel build locally;
+the helper then supported the successful browser run outside the sandbox.
+
+The [first actual installed-browser run and configuration fix](docs/audits/2026-12-02-pilot-native-configuration.md)
+record a normal-Terminal run against `6c18f45`: the complete journey assertions
+passed before the final no-external-request check failed on three blocked
+Streamlit metrics-configuration requests (1 failed in 65.11s). Native ASGI
+startup now explicitly loads the intended typed Streamlit settings. A real
+WebSocket regression reproduced and verified the disabled usage-statistics flag;
+511 source/regression tests and 229 installed-wheel pilot tests passed after
+the fix. The corrected normal-Terminal rerun subsequently passed the unchanged
+no-external-request assertion and closed the gate.
+
+The [December 5 follow-up](docs/audits/2026-12-05-owner-pilot-stage-rehearsal.md)
+added guided setup checks, a complete copied-set verifier, a saved CI comparison
+file containing both original manifests, and exact-commit source search beside
+missing static evidence. After restarting, a reviewer can explicitly reattach the
+single comparison file to the same review. The expanded installed browser journey
+passed against the newly pinned wheel with a fixture certificate and constructed
+credentials.
+
+## Current priorities — 2026-12-06
+
+The public evaluation release is [v0.2.9](https://github.com/YuzeJ21/Scope-Proof/releases/tag/v0.2.9)
+from `33e4a71`. GitHub [main](https://github.com/YuzeJ21/Scope-Proof/commit/17de539ffda4b2c189e3fe2be8e20e635933777b)
+is at `17de539` with [passing CI](https://github.com/YuzeJ21/Scope-Proof/actions/runs/46336149358).
+It includes the [closed Build B verification checkpoint](https://github.com/YuzeJ21/Scope-Proof/pull/315).
+The [GitHub pilot branch](https://github.com/YuzeJ21/Scope-Proof/commit/0f7044ca68d971242a9f159d7d8304e7bc8ed0c0)
+contains earlier pilot work. The December 5 follow-up is local to the pilot checkout.
+
+The owner selected the **current Mac only**. The [operating plan](docs/pilot/operating-plan.md)
+covers persistent paths, localhost certificate options, retained CI inputs and exports,
+credential rotation, and recovery. The persistent installation, operator certificate
+choice, and encrypted off-host destination remain open.
+
+| Priority | Next stage | Completion evidence |
+| --- | --- | --- |
+| P0 · Engineering checkpoint | Preserve the locally verified pilot changes as one reproducible source snapshot. | Reconcile the local follow-up with GitHub `main` and the published pilot branch. Bind the source snapshot, pinned wheel, checksum, tests, and browser evidence. If the pilot is proposed for integration, run required CI on that exact source. |
+| P1 · Owner installation pending | Set up loopback-only HTTPS and persistent storage on the selected Mac. | Use the [guided setup](docs/pilot/operating-plan.md#guided-owner-setup) in an interactive Terminal with the owner's chosen localhost certificate. Verify normal-browser trust, review reopening and CI reattachment after restart, and live credential rotation against the actual owner store. |
+| P2 · Local recovery passed | Recover from an owner-selected encrypted off-host copy. | The [local drill](docs/audits/2026-12-05-owner-pilot-stage-rehearsal.md) matched all 17 payload hashes and restored the exact review and report. Retain the matching recovery scripts, frozen packet, and installer with the recovery materials. After the destination and key recovery are agreed, read back the encrypted copy and restore into a fresh environment without relying on the original checkout or store. |
+| P3 · Public evaluation maintenance | Align the product page and demo transcript with the published evaluation release. | Both website entry points still link to v0.2.8. Update and verify the v0.2.9 links and release copy. Public deployment remains a separately authorized Pages step. |
+
+The [latest exact-wheel browser run](docs/audits/2026-12-05-owner-pilot-stage-rehearsal.md#exact-wheel-browser-pass)
+passed in 64.871 seconds. It verified protected browser access, credential
+rotation, restart and reopening, CI reattachment, and local recovery while
+preserving **Action required / No**. The pinned `0.2.10.dev0` wheel SHA-256 is
+`f0e0a8d799bc0a52aabfe033ba4693252e3a1984ee2df233bfbe02d2377e072b`.
+
+Keep feature work paused until the pilot exposes a reproducible workflow gap.
+The [constructed handoff comparison](docs/audits/2026-11-29-v029-handoff-baseline.md)
+reduced recipient triage from two documents to one. Sender preparation time,
+independent usefulness, and repeat use remain unmeasured. Stage 3 remains dormant.
+The [frozen static benchmark](docs/research/r002-swebench-verified/summary.md)
+retrieved candidates for 5 of 20 criteria. Exact-commit search makes a missing
+candidate easier to investigate. Automatic retrieval coverage remains at its
+recorded benchmark level until it is measured again.
+
 <a id="current-priorities--2026-11-07"></a>
 
 ## Current priorities — 2026-11-27

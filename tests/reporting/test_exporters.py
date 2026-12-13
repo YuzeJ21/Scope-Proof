@@ -2,6 +2,7 @@ import csv
 import io
 import json
 from datetime import UTC, datetime
+from html import escape
 
 import pytest
 
@@ -358,13 +359,10 @@ def test_exports_include_one_inert_criteria_source_snapshot() -> None:
         "source_uri": "https://example.test/requirements",
     }
     assert markdown.count("## Criteria Source") == 1
-    assert (
-        "| Source reference | <code>https://example.test/requirements</code> |"
-        in markdown
-    )
+    assert r"| Source reference | https\:\/\/example\.test\/requirements |" in markdown
     assert "[https://example.test/requirements" not in markdown
-    assert "| Revision | <code>issue-6@revision-42&lt;script&gt;</code> |" in markdown
-    assert "| Confirmed by | <code>Product owner</code> |" in markdown
+    assert r"| Revision | issue\-6\@revision\-42&lt;script&gt; |" in markdown
+    assert "| Confirmed by | Product owner |" in markdown
     assert "| Confirmed at (UTC) | <code>2026-07-11T11:55:00Z</code> |" in markdown
     assert csv_row["criteria_source_uri"] == "https://example.test/requirements"
     assert csv_row["criteria_source_revision"] == "issue-6@revision-42<script>"
@@ -380,6 +378,48 @@ def test_exports_include_one_inert_criteria_source_snapshot() -> None:
     assert '<a href="https://example.test/requirements' not in html_report
     assert "<code>https://example.test/requirements</code>" in html_report
     assert "issue-6@revision-42&lt;script&gt;" in html_report
+
+
+def test_criteria_source_markdown_table_preserves_literal_provenance() -> None:
+    bundle = example_bundle()
+    source_uri = "https://example.invalid/review|saved&source=fixture"
+    source_revision = r"revision\| `draft` <checked>"
+    confirmed_by = r"Reviewer A | Reviewer B **literal** & \notes"
+    provenance = build_criteria_source_provenance(
+        source_uri=source_uri,
+        source_revision=source_revision,
+        source_text=bundle.source_text,
+        criteria=bundle.criteria,
+        confirmed_by=confirmed_by,
+        confirmed_at=datetime(2026, 7, 11, 11, 55, tzinfo=UTC),
+    )
+    bundle.review.criteria_source_provenance = provenance
+
+    json_provenance = json.loads(export_json(bundle))["review"]["criteria_source_provenance"]
+    assert json_provenance["source_uri"] == source_uri
+    assert json_provenance["source_revision"] == source_revision
+    assert json_provenance["confirmed_by"] == confirmed_by
+    html_report = export_html(bundle)
+    for label, value in (
+        ("Source reference", source_uri),
+        ("Revision", source_revision),
+        ("Confirmed by", confirmed_by),
+    ):
+        assert f"<td>{label}</td><td><code>{escape(value)}</code></td>" in html_report
+
+    markdown = export_markdown(bundle)
+    table = markdown.split("## Criteria Source\n\n", 1)[1].split("\n\n", 1)[0]
+    assert table.splitlines() == [
+        "| Field | Confirmed snapshot |",
+        "|---|---|",
+        r"| Source reference | https\:\/\/example\.invalid\/review\|saved&amp;source\=fixture |",
+        r"| Revision | revision\\\| \`draft\` &lt;checked&gt; |",
+        f"| Source-text SHA-256 | <code>{provenance.source_text_sha256}</code> |",
+        "| Normalized-criteria SHA-256 | "
+        f"<code>{provenance.normalized_criteria_sha256}</code> |",
+        r"| Confirmed by | Reviewer A \| Reviewer B \*\*literal\*\* &amp; \\notes |",
+        "| Confirmed at (UTC) | <code>2026-07-11T11:55:00Z</code> |",
+    ]
 
 
 @pytest.mark.parametrize("exporter", [export_json, export_markdown, export_csv, export_html])
@@ -440,7 +480,7 @@ def test_criteria_source_metadata_is_inert_in_human_and_spreadsheet_exports() ->
 
     assert hostile_revision not in markdown
     assert hostile_revision not in html_report
-    assert "&lt;/td&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in markdown
+    assert r"&lt;\/td&gt;&lt;script&gt;alert\(1\)&lt;\/script&gt;" in markdown
     assert "&lt;/td&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in html_report
     assert csv_row["criteria_confirmed_by"].startswith("'=")
 
@@ -733,10 +773,15 @@ def test_json_and_human_exports_project_runtime_identity_and_link_state() -> Non
     assert "Repository / PR: <code>acme/widget</code> / #7" in markdown
     assert "Bound head: <code>head123</code>" in markdown
     assert "Manual resolution link: <code>runtime-evidence-7</code>" in markdown
+    runtime_section = markdown.split("## Manual Runtime Evidence\n\n", 1)[1].split("\n## ", 1)[0]
+    recorded_at = runtime_item.timestamp.isoformat()
+    assert f"Recorded at: <code>{recorded_at}</code>" in runtime_section
+    assert bundle.resolutions[0].timestamp.isoformat() not in runtime_section
     assert "Runtime evidence ID:</strong> <code>runtime-evidence-7</code>" in html_report
     assert "Repository / PR:</strong> <code>acme/widget</code> / #7" in html_report
     assert "Bound head:</strong> <code>head123</code>" in html_report
     assert "Manual resolution link:</strong> <code>runtime-evidence-7</code>" in html_report
+    assert f"Recorded at:</strong> <code>{recorded_at}</code>" in html_report
 
 
 def test_html_preserves_criterion_gaps_and_evidence_limitations_as_plain_text() -> None:

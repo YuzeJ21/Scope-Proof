@@ -129,7 +129,9 @@ class SelectedReferenceComparison(BaseModel):
             if len(ids) != len(set(ids)):
                 raise ValueError("selected comparison records require unique IDs")
             for item in references:
-                if (item.repository, item.pr_number) != (self.repository, self.pr_number):
+                if (item.repository.casefold(), item.pr_number) != (
+                    self.repository.casefold(), self.pr_number,
+                ):
                     raise ValueError("selected comparison references must match repository and PR")
                 if item.criteria_source_provenance != owner_provenance:
                     raise ValueError("selected comparison reference must match owning provenance")

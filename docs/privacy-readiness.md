@@ -2,14 +2,20 @@
 
 ## Current boundary
 
-ScopeProof is local-first and public-repository only. An optional GitHub token
-exists only in the active CLI process or Streamlit session: it is never stored
-in local review JSON, exports, fixtures, or command output. ScopeProof has no
-hosted storage, account system, GitHub App, or private-repository ingestion.
+The default ScopeProof workbench is local-first and public-repository only.
+An optional GitHub token exists only in the active CLI process or Streamlit
+session: it is never stored in local review JSON, exports, fixtures, or command
+output. ScopeProof provides no managed hosted service, multiuser account
+system, GitHub App, or private-repository ingestion.
 
-This is a readiness design, not a claim that private support exists.
+This remains the default local boundary. The opt-in development pilot described
+below adds an owner-controlled server storage boundary, not private-repository
+support or a managed ScopeProof service.
 
 ## Retention and deletion
+
+This table describes the default local workbench. The opt-in pilot stores its
+saved records on the operator-selected host as described in the following section.
 
 | Data | Location | Retention / deletion |
 | --- | --- | --- |
@@ -22,6 +28,40 @@ Saved records contain repository identity, immutable SHAs, excerpts, and human
 notes. Users control this local data and should use a protected directory.
 Deleting a local review record does not remove separately exported files,
 backups, or secure-media remnants; users must manage those copies separately.
+
+## Opt-in protected single-owner pilot
+
+The development `scopeproof-pilot` entrypoint wraps all HTTP and WebSocket
+routes with one owner's HTTP Basic credential over TLS. Uploads, downloads,
+media and health routes use the same boundary. It has no signup, multiuser
+account system, private-repository ingestion or automatic deployment. See the
+[single-owner runbook](pilot/single-owner.md).
+
+Using this entrypoint relocates saved public PR data, excerpts, requirements and
+reviewer notes to an explicitly configured, owner-controlled server directory.
+The pilot validates the directory's identity and owner-only permissions. This
+is server storage; the default local-only data statement must not be applied to
+an operator's hosted instance. ScopeProof does not create a managed hosted copy.
+
+The private pilot configuration stores one owner username and an scrypt
+password verifier and salt outside review storage. It does not store the
+plaintext password. TLS keys stay outside review storage as well. Optional
+GitHub tokens keep their existing process/session-only handling and are not
+added to saved reviews or backups. Authentication grants access to the instance;
+saved reviewer names and runtime assertions remain recorded claims.
+
+Pilot backups contain validated saved records, including their excerpts and
+notes, with exact bytes and content hashes. They exclude authentication
+configuration, TLS material and environment data. They are plaintext and
+unsigned; the owner controls backup protection, off-host retention and deletion.
+Deleting a live record does not remove earlier archives or downloaded reports.
+Restore targets a new directory and must be followed by a reopen/report check.
+
+The owner must stop the pilot before offline maintenance. Credential rotation
+uses a new private configuration and a server restart. Browser-cached Basic
+credentials and existing exported copies need separate operator handling. This
+pilot does not provide authenticated approval, a tamper-proof audit ledger,
+shared tenancy or an enterprise retention service.
 
 ## Future private posture
 

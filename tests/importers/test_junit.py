@@ -204,6 +204,20 @@ def test_parser_reports_declared_count_mismatches_without_trusting_them() -> Non
     ]
 
 
+@pytest.mark.parametrize("declared_suite_count", [1, 2])
+def test_parser_rejects_invalid_root_counts_regardless_of_suite_mismatch(
+    declared_suite_count: int,
+) -> None:
+    artifact = (
+        '<testsuites tests="-1">'
+        f'<testsuite name="unit" tests="{declared_suite_count}">'
+        '<testcase name="safe"/></testsuite></testsuites>'
+    ).encode()
+
+    with pytest.raises(JUnitImportError, match="declared counts must be non-negative integers"):
+        parse_junit_artifact(artifact)
+
+
 @pytest.mark.parametrize(
     ("xml", "message"),
     [

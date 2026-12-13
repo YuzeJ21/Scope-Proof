@@ -8,13 +8,20 @@ from scopeproof_core.criteria.confirmation import (
     normalized_criteria_sha256,
 )
 from scopeproof_core.gates.evaluator import evaluate_gate
+from scopeproof_core.reporting.exporters import export_comparison_json
 from scopeproof_core.reviews.comparison import (
     ComparisonIncompatible,
     ComparisonRejectionReason,
     EvidenceChange,
     EvidenceChangeKind,
     EvidenceReference,
+    ReviewComparison,
     compare_reviews,
+)
+from scopeproof_core.reviews.lifecycle import append_resolution, new_review_state
+from scopeproof_core.reviews.saved_comparison import (
+    locked_saved_comparison,
+    prepare_saved_comparison,
 )
 from scopeproof_core.schemas.models import (
     ChangedFileInventory,
@@ -35,11 +42,14 @@ from scopeproof_core.schemas.models import (
     JUnitEvidenceBoundary,
     JUnitEvidenceImport,
     RepositoryVisibility,
+    ResolutionEvent,
     Review,
     ReviewBundle,
     ReviewInputOrigin,
 )
+from scopeproof_core.storage.json_store import JsonReviewStore
 from scopeproof_core.verification.service import build_findings
+from tests.saved_comparison_fixture import _constructed_state
 
 
 def passing_ci_observation() -> CIObservation:
@@ -360,6 +370,122 @@ def test_exact_candidate_reference_is_unchanged() -> None:
     )
 
     assert [change.kind for change in comparison.evidence_changes] == [EvidenceChangeKind.UNCHANGED]
+
+
+_GUARDED_EXPORT_CONTEXT = "if can_export(user):\n    export_csv(rows)"
+
+
+@pytest.mark.parametrize(
+    ("previous_context", "current_context", "current_head", "kind", "criteria_to_review"),
+    [
+        pytest.param(
+            _GUARDED_EXPORT_CONTEXT, "if can_export(user):\nexport_csv(rows)", "a" * 40,
+            EvidenceChangeKind.MODIFIED, ["AC-01"], id="changed-indentation",
+        ),
+        pytest.param(
+            _GUARDED_EXPORT_CONTEXT, _GUARDED_EXPORT_CONTEXT, "b" * 40,
+            EvidenceChangeKind.RELOCATED, ["AC-01"], id="same-context-across-heads",
+        ),
+        pytest.param(
+            None, _GUARDED_EXPORT_CONTEXT, "a" * 40,
+            EvidenceChangeKind.MODIFIED, ["AC-01"], id="context-now-recorded",
+        ),
+        pytest.param(
+            None, None, "a" * 40,
+            EvidenceChangeKind.UNCHANGED, [], id="both-contexts-unavailable",
+        ),
+    ],
+)
+def test_saved_comparison_tracks_recorded_candidate_context(
+    tmp_path, previous_context, current_context, current_head, kind, criteria_to_review,
+) -> None:
+    previous_head = "a" * 40
+    previous_item = evidence(
+        "EV-AC-01-01", sha=previous_head, excerpt="export_csv(rows)",
+    ).model_copy(update={"context_excerpt": previous_context})
+    current_item = evidence(
+        "EV-AC-01-01", sha=current_head, excerpt="export_csv(rows)",
+    ).model_copy(update={"context_excerpt": current_context})
+    previous = append_resolution(
+        new_review_state(bundle_with(previous_item, head_sha=previous_head)),
+        ResolutionEvent(
+            criterion_id="AC-01", decision=HumanDecision.ACCEPTED,
+            reviewer="Fixture reviewer", comment="Reviewed the recorded candidate.",
+        ),
+    )
+    current = new_review_state(bundle_with(current_item, head_sha=current_head))
+    store = JsonReviewStore(tmp_path / "reviews")
+    paths = store.save(previous), store.save(current)
+    before = tuple(path.read_bytes() for path in paths)
+
+    selection = prepare_saved_comparison(store, current, previous.review.review_id)
+    with locked_saved_comparison(store, selection) as comparison:
+        exported = ReviewComparison.model_validate_json(export_comparison_json(comparison))
+
+    change, = exported.evidence_changes
+    assert change.previous is not None and change.current is not None
+    assert change.previous.excerpt == change.current.excerpt == "export_csv(rows)"
+    assert change.previous.permalink == previous_item.permalink
+    assert change.current.permalink == current_item.permalink
+    assert change.previous.context_excerpt == previous_context
+    assert change.current.context_excerpt == current_context
+    assert change.kind is kind
+    if kind is EvidenceChangeKind.MODIFIED:
+        assert "recorded candidate excerpt or surrounding context changed in the same file" in (
+            change.reason.lower()
+        )
+    assert exported.criteria_requiring_decision_review == criteria_to_review
+    resolution, = exported.changed_human_resolutions
+    assert resolution.criterion_id == "AC-01"
+    assert resolution.previous_decision is HumanDecision.ACCEPTED
+    assert resolution.current_decision is None
+    assert tuple(path.read_bytes() for path in paths) == before
+    assert store.load(current.review.review_id).resolution_events == []
+
+
+@pytest.mark.parametrize(
+    ("current_head", "expected_kind", "expected_review_criteria"),
+    [
+        ("a" * 40, EvidenceChangeKind.UNCHANGED, []),
+        ("b" * 40, EvidenceChangeKind.RELOCATED, ["AC-01"]),
+    ],
+    ids=["same-head", "different-head"],
+)
+def test_saved_comparison_accepts_repository_casing_without_changing_references(
+    tmp_path, current_head, expected_kind, expected_review_criteria,
+) -> None:
+    previous_head = "a" * 40
+    previous = _constructed_state(
+        "case-previous", previous_head, added_path=False, repository="Acme/Widget",
+    )
+    current = _constructed_state(
+        "case-current", current_head, added_path=False, repository="acme/widget",
+    )
+    previous = append_resolution(previous, ResolutionEvent(
+        criterion_id="AC-01", decision=HumanDecision.ACCEPTED,
+        reviewer="Fixture reviewer", comment="Reviewed the candidate and its limitations.",
+    ))
+    store = JsonReviewStore(tmp_path / "reviews")
+    paths = (store.save(previous), store.save(current))
+    before = tuple(path.read_bytes() for path in paths)
+
+    selection = prepare_saved_comparison(store, current, previous.review.review_id)
+    with locked_saved_comparison(store, selection) as comparison:
+        exported = ReviewComparison.model_validate_json(export_comparison_json(comparison))
+
+    change, = exported.evidence_changes
+    assert change.kind is expected_kind
+    assert change.previous.permalink == (
+        f"https://github.com/Acme/Widget/blob/{previous_head}/src/export.py#L1-L1"
+    )
+    assert change.current.permalink == (
+        f"https://github.com/acme/widget/blob/{current_head}/src/export.py#L1-L1"
+    )
+    assert exported.criteria_requiring_decision_review == expected_review_criteria
+    for context in (exported.decision_context_comparison, exported.final_acceptance_comparison):
+        assert context.previous.repository == "Acme/Widget"
+        assert context.current.repository == "acme/widget"
+    assert tuple(path.read_bytes() for path in paths) == before
 
 
 def test_sha_only_change_is_relocated() -> None:

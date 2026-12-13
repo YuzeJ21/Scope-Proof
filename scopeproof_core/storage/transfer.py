@@ -73,6 +73,7 @@ def export_review(store: JsonReviewStore, review_id: str, output: Path) -> Revie
         if state.review.review_id != review_id:
             raise ValueError("saved filename and review identity differ")
         receipt = _receipt(text, state, "exported")
+        store.require_export_destination(output)
         atomic_create_text(output, text)
     return receipt
 

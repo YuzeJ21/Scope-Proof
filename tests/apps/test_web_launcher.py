@@ -61,12 +61,14 @@ def test_packaged_web_launcher_uses_current_interpreter_without_shell(monkeypatc
     launcher = load_launcher()
     calls: list[tuple[list[str], bool]] = []
     monkeypatch.setenv("SCOPEPROOF_WORKBENCH_STORAGE_DIR", "/unselected/reviews")
+    monkeypatch.setenv("SCOPEPROOF_PILOT_STORE_BINDING", "unselected pilot binding")
 
     def fake_run(
         command: list[str], *, check: bool, env: dict[str, str],
     ) -> subprocess.CompletedProcess[str]:
         calls.append((command, check))
         assert "SCOPEPROOF_WORKBENCH_STORAGE_DIR" not in env
+        assert "SCOPEPROOF_PILOT_STORE_BINDING" not in env
         return subprocess.CompletedProcess(command, 7)
 
     monkeypatch.setattr(launcher.subprocess, "run", fake_run)
@@ -79,8 +81,9 @@ def test_packaged_web_launcher_uses_current_interpreter_without_shell(monkeypatc
     )
     assert len(calls) == 1
     command, check = calls[0]
-    assert command[:13] == [
+    assert command[:-1] == [
         sys.executable,
+        "-P",
         "-m",
         "streamlit",
         "run",
@@ -94,8 +97,9 @@ def test_packaged_web_launcher_uses_current_interpreter_without_shell(monkeypatc
         "--theme.secondaryBackgroundColor=#171a1f",
         "--theme.textColor=#f7f7f2",
     ]
-    assert Path(command[13]).resolve() == Path("apps/web/app.py").resolve()
+    assert Path(command[-1]).resolve() == Path("apps/web/app.py").resolve()
     assert check is False
+    assert launcher.os.environ["SCOPEPROOF_PILOT_STORE_BINDING"] == "unselected pilot binding"
 
 
 def test_packaged_web_launcher_passes_explicit_storage_directory_to_child(
@@ -115,6 +119,32 @@ def test_packaged_web_launcher_passes_explicit_storage_directory_to_child(
     assert launcher.main(["--storage-dir", "recipient reviews"]) == 0
     assert "SCOPEPROOF_WORKBENCH_STORAGE_DIR" not in launcher.os.environ
     assert not (tmp_path / "recipient reviews").exists()
+
+
+def test_packaged_launcher_child_does_not_implicitly_import_from_working_directory(
+    tmp_path, monkeypatch,
+) -> None:
+    launcher = load_launcher()
+    run = subprocess.run
+    module = "scopeproof_workbench_checkout_probe"
+    (tmp_path / f"{module}.py").touch()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+
+    def probe_imports(command, *, check, env):
+        # Use the launcher's interpreter flags without starting a Streamlit server.
+        python = command[:command.index("-m")]
+        program = f"from importlib.util import find_spec\nprint(find_spec({module!r}))"
+        probe = run(
+            [*python, "-B", "-c", program],
+            env=env, check=True, capture_output=True, text=True, timeout=10,
+        )
+        assert probe.stdout.strip() == "None"
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(launcher.subprocess, "run", probe_imports)
+    assert launcher.main([]) == 0
 
 
 @pytest.mark.parametrize("value", ["", "  ", "one/../other"])

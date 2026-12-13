@@ -43,6 +43,7 @@ def export_historical_markdown(report: HistoricalAnalysisReport) -> str:
         f"- Retained history position: {selection.history_index + 1}",
         f"- Head: {_render_markdown_code(analysis.review.head_sha)}",
         f"- Criteria revision: {analysis.criteria_revision_number}",
+        f"- Recorded final acceptance: {'Yes' if analysis.review.final_acceptance else 'No'}",
         f"- Saved-state fingerprint: {_render_markdown_code(selection.state_fingerprint)}",
         f"- Analysis fingerprint: {_render_markdown_code(selection.analysis_fingerprint)}",
         f"- Validation tool: {_render_markdown_code(report.validation_tool_version)}",

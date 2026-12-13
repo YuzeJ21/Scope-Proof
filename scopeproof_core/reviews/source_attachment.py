@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from typing import Annotated
 
@@ -15,8 +16,10 @@ from scopeproof_core.reviews.reference_audit import active_references
 from scopeproof_core.reviews.selected_references import _eligible_reference_lines
 from scopeproof_core.schemas.models import (
     CheckState,
+    EvidenceItem,
     EvidenceSourceScope,
     IngestionState,
+    LineChangeType,
     LocalReviewId,
     PullRequestSnapshot,
     RetrievedFile,
@@ -27,6 +30,7 @@ from scopeproof_core.schemas.models import (
     SelectableReferenceLine,
     require_verified_public_origin,
 )
+from scopeproof_core.source_lines import split_git_source_lines
 from scopeproof_core.storage.json_store import JsonReviewStore
 
 MAX_ATTACHED_CANDIDATE_FILES = 8
@@ -169,6 +173,52 @@ def required_source_candidate_paths(state: ReviewState) -> list[str]:
     return paths
 
 
+def _require_recorded_excerpts(
+    evidence: Sequence[EvidenceItem],
+    scope: EvidenceSourceScope,
+    source_lines: Mapping[str, Mapping[int, str | None]],
+) -> None:
+    for item in evidence:
+        if item.source_scope is not scope:
+            continue
+        by_number = source_lines.get(item.file_path, {})
+        observed = []
+        for number in range(item.line_start, item.line_end + 1):
+            content = by_number.get(number)
+            if content is None:
+                break
+            observed.append(content)
+        # The raw context window has changed across versions. Match the cited lines.
+        if (
+            len(observed) != item.line_end - item.line_start + 1
+            or "\n".join(observed).strip() != item.excerpt.strip()
+        ):
+            raise SourceAttachmentUnavailable(
+                "Fresh source does not reproduce the recorded automatic citations.",
+                observed_conflict=True,
+            )
+
+
+def _require_recorded_changed_excerpts(
+    snapshot: PullRequestSnapshot,
+    evidence: Sequence[EvidenceItem],
+) -> None:
+    cited = {
+        item.file_path for item in evidence if item.source_scope is EvidenceSourceScope.CHANGED_FILE
+    }
+    source_lines: dict[str, dict[int, str | None]] = {}
+    for file in snapshot.files:
+        if file.path not in cited:
+            continue
+        by_number: dict[int, str | None] = {}
+        for line in file.lines:
+            number = line.line_number
+            if number is not None and line.change_type is not LineChangeType.REMOVED:
+                by_number[number] = None if number in by_number else line.content
+        source_lines[file.path] = by_number
+    _require_recorded_excerpts(evidence, EvidenceSourceScope.CHANGED_FILE, source_lines)
+
+
 def validate_review_source_snapshot(
     state: ReviewState,
     snapshot: PullRequestSnapshot,
@@ -176,8 +226,11 @@ def validate_review_source_snapshot(
     source_origin: ReviewInputOrigin,
 ) -> PullRequestSnapshot:
     """Check source facts for a review eligible for matching-source continuation."""
+    state = _attachable_state(state)
+    # A pending revision rebuilds its citations from fresh source.
     return validate_recorded_review_snapshot(
-        _attachable_state(state).review, snapshot, source_origin=source_origin,
+        state.review, snapshot, source_origin=source_origin,
+        active_evidence=state.bundle.evidence if state.bundle is not None else (),
     )
 
 
@@ -186,6 +239,7 @@ def validate_recorded_review_snapshot(
     snapshot: PullRequestSnapshot,
     *,
     source_origin: ReviewInputOrigin,
+    active_evidence: Sequence[EvidenceItem] = (),
 ) -> PullRequestSnapshot:
     """Check fresh source facts without authorizing a source attachment."""
     try:
@@ -266,7 +320,35 @@ def validate_recorded_review_snapshot(
                 else None
             ),
         )
+    if active_evidence:
+        _require_recorded_changed_excerpts(snapshot, active_evidence)
     return snapshot
+
+
+def require_matching_selected_references(
+    state: ReviewState,
+    snapshot: PullRequestSnapshot,
+    candidate_files: Sequence[RetrievedFile] = (),
+    *,
+    source_scope: EvidenceSourceScope | None = None,
+) -> None:
+    """Verify each active selected citation in the observed source scope."""
+    if state.bundle is None:
+        return
+    recorded = {
+        (reference.source_scope, reference.file_path, reference.line_number, reference.excerpt)
+        for reference in active_references(state.bundle)
+        if source_scope is None or reference.source_scope is source_scope
+    }
+    if not recorded:
+        return
+    for line in _eligible_reference_lines(state, snapshot, list(candidate_files)):
+        recorded.discard((line.source_scope, line.file_path, line.line_number, line.excerpt))
+    if recorded:
+        raise SourceAttachmentUnavailable(
+            "Fresh source does not reproduce the recorded selected references.",
+            observed_conflict=True,
+        )
 
 
 def _validated_source(
@@ -315,24 +397,18 @@ def _validated_source(
             raise ValueError("Candidate source bytes exceed the existing bound.")
     except ValueError as error:
         raise SourceAttachmentUnavailable(str(error)) from error
+    if state.bundle is not None:
+        _require_recorded_excerpts(
+            state.bundle.evidence,
+            EvidenceSourceScope.UNCHANGED_CANDIDATE,
+            {
+                file.path: dict(enumerate(split_git_source_lines(file.content), start=1))
+                for file in candidates
+            },
+        )
     # Pending revisions use historical references only as explicit path context.
     # New analysis recomputes findings; it never copies or reaffirms old references.
-    recorded = {
-        (r.source_scope, r.file_path, r.line_number): SelectableReferenceLine.model_validate(
-            {name: getattr(r, name) for name in SelectableReferenceLine.model_fields}
-        )
-        for r in (active_references(state.bundle) if state.bundle is not None else [])
-    }
-    if recorded:
-        for line in _eligible_reference_lines(state, snapshot, list(candidates)):
-            key = (line.source_scope, line.file_path, line.line_number)
-            if recorded.get(key) == line:
-                del recorded[key]
-        if recorded:
-            raise SourceAttachmentUnavailable(
-                "Fresh source does not reproduce the recorded selected references.",
-                observed_conflict=True,
-            )
+    require_matching_selected_references(state, snapshot, candidates)
     return snapshot, tuple(sorted(candidates, key=lambda f: f.path))
 
 

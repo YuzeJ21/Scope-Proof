@@ -4,11 +4,22 @@ import pytest
 
 from apps.web import deferred_exports
 from scopeproof_core.reporting.exporters import export_html, export_json, export_markdown
-from scopeproof_core.reviews.lifecycle import append_resolution
-from scopeproof_core.schemas.models import ResolutionEvent
+from scopeproof_core.reviews.lifecycle import append_resolution, can_record_final_acceptance
+from scopeproof_core.schemas.models import (
+    EvidenceLevel,
+    GateVerdict,
+    HumanDecision,
+    ResolutionEvent,
+)
 from scopeproof_core.storage.json_store import JsonReviewStore, default_local_review_directory
 from tests.apps.test_deferred_exports import accepted_review_state
-from tests.apps.test_streamlit_app import new_app, select_saved_review
+from tests.apps.test_streamlit_app import (
+    analyzed_demo,
+    new_app,
+    resolve_all_criteria,
+    runtime_key,
+    select_saved_review,
+)
 
 NOTE = "Constructed rationale <keep as text>\nEvidence reviewed at the recorded head."
 
@@ -81,6 +92,96 @@ def test_changing_reviewer_clears_acceptance_rationale_without_recording_an_even
     assert event.comment == "Reviewer revoked final acceptance"
 
 
+def test_final_acceptance_locks_criterion_and_runtime_forms_until_revoked():
+    app, store, _, before = open_acceptance_review()
+    runtime_fields = (
+        ("text_input", "runtime_artifact_reference", "constructed-run"),
+        ("text_area", "runtime_scenario", "Export CSV"),
+        ("text_input", "runtime_environment", "staging"),
+        ("text_input", "runtime_result", "Export observed"),
+        ("text_input", "runtime_reviewer", "QA reviewer"),
+        ("text_area", "runtime_limitations", "Constructed observation."),
+        ("selectbox", "runtime_evidence_level", EvidenceLevel.E3),
+    )
+    locked_caption = (
+        "Revoke final acceptance before changing a criterion decision or recording "
+        "external verification."
+    )
+    assert not app.exception
+    assert not app.text_input(key="decision_reviewer").disabled
+    assert not app.button(key="revoke_final_acceptance").disabled
+    assert app.selectbox(key="resolution_decision").disabled
+    assert app.text_area(key="resolution_note").disabled
+    assert app.button(key="save_resolution").disabled
+    for widget, key, _ in runtime_fields:
+        assert getattr(app, widget)(key=runtime_key(app, key)).disabled
+    assert app.button(key=runtime_key(app, "save_runtime_evidence")).disabled
+    assert locked_caption in [item.value for item in app.caption]
+    assert store.load(before.review.review_id) == before
+
+    app = app.button(key="revoke_final_acceptance").click().run()
+    assert not app.exception
+    revoked = store.load(before.review.review_id)
+    assert not revoked.review.final_acceptance
+    assert revoked.resolution_events[:-1] == before.resolution_events
+    assert revoked.resolution_events[-1].final_acceptance is False
+    assert locked_caption not in [item.value for item in app.caption]
+
+    decision = app.selectbox(key="resolution_decision")
+    note = app.text_area(key="resolution_note")
+    assert not decision.disabled
+    assert not note.disabled
+    decision.set_value(HumanDecision.CHANGE_REQUIRED)
+    note.set_value("Follow up on the observed behavior.")
+    for widget, key, value in runtime_fields:
+        field = getattr(app, widget)(key=runtime_key(app, key))
+        assert not field.disabled
+        field.set_value(value)
+    app = app.run()
+    assert not app.exception
+    assert not app.button(key="save_resolution").disabled
+    assert not app.button(key=runtime_key(app, "save_runtime_evidence")).disabled
+    assert store.load(before.review.review_id) == revoked
+
+
+def test_queued_final_acceptance_does_not_approve_a_refreshed_saved_review():
+    app, store, path, before = open_acceptance_review(accepted=False)
+    old_approval = app.button(key="record_final_acceptance")
+    assert not old_approval.disabled
+    changed, _ = store.mutate(before.review.review_id, lambda state: append_resolution(
+        state,
+        ResolutionEvent(
+            criterion_id="AC-01", decision=HumanDecision.ACCEPTED,
+            reviewer="Constructed other reviewer", comment="Reviewed the updated rationale.",
+        ),
+    ))
+    raw = path.read_bytes()
+    assert changed.bundle is not None
+    assert changed.bundle.gate.verdict is GateVerdict.NEEDS_REVIEW
+    assert can_record_final_acceptance(changed)
+
+    app = old_approval.click().run()
+
+    assert not app.exception
+    after_stale_click = store.load(before.review.review_id)
+    assert not after_stale_click.review.final_acceptance
+    assert app.session_state["review_state"] == changed
+    assert after_stale_click == changed
+    assert path.read_bytes() == raw
+    current_approval = app.button(key="record_final_acceptance")
+    assert not current_approval.disabled
+
+    app = current_approval.click().run()
+
+    assert not app.exception
+    accepted = store.load(before.review.review_id)
+    assert accepted.review.final_acceptance
+    assert accepted.bundle is not None
+    assert accepted.bundle.gate.verdict is GateVerdict.READY
+    assert accepted.resolution_events[:-1] == changed.resolution_events
+    assert accepted.resolution_events[-1].final_acceptance is True
+
+
 def test_later_saved_state_cannot_be_replaced_by_an_older_acceptance_note():
     app, store, path, before = open_acceptance_review()
     app = open_note_editor(app)
@@ -150,3 +251,42 @@ def test_opening_note_editor_revokes_already_rendered_current_downloads(monkeypa
     with pytest.raises(deferred_exports.DeferredExportUnavailable, match="acceptance note"):
         old_download()
     assert "ScopeProof Acceptance Review" in html_callbacks[-1]()
+
+
+def test_unsaved_acceptance_revocation_expires_the_previous_review_download(monkeypatch):
+    json_callbacks = []
+    real_deferred = deferred_exports.deferred_review_export
+
+    def capture_json(source, renderer, **kwargs):
+        callback = real_deferred(source, renderer, **kwargs)
+        if renderer is export_json:
+            json_callbacks.append(callback)
+        return callback
+
+    def unavailable_save(*args, **kwargs):
+        raise OSError("Constructed unavailable local save")
+
+    monkeypatch.setattr(deferred_exports, "deferred_review_export", capture_json)
+    monkeypatch.setattr(JsonReviewStore, "list_review_ids", lambda _store: [])
+    monkeypatch.setattr(JsonReviewStore, "save", unavailable_save)
+    app = resolve_all_criteria(analyzed_demo(new_app()))
+    app = app.button(key="record_final_acceptance").click().run()
+
+    assert not app.exception
+    assert app.session_state["saved_review_fingerprint"] is None
+    old_download = json_callbacks[-1]
+    signed = json.loads(old_download())
+    assert signed["review"]["final_acceptance"] is True
+    assert signed["bundle"]["gate"]["verdict"] == "ready"
+
+    app = app.button(key="revoke_final_acceptance").click().run()
+
+    assert not app.exception
+    assert app.session_state["saved_review_fingerprint"] is None
+    assert app.session_state["review_state"].review.final_acceptance is False
+    with pytest.raises(deferred_exports.DeferredExportUnavailable, match="expired"):
+        old_download()
+    revoked = json.loads(json_callbacks[-1]())
+    assert revoked["review"]["review_id"] == signed["review"]["review_id"]
+    assert revoked["review"]["final_acceptance"] is False
+    assert revoked["bundle"]["gate"]["verdict"] == "needs_review"

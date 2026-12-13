@@ -49,9 +49,9 @@ def _rows(value):
     rendered = export_csv(value)
     reader = csv.DictReader(io.StringIO(rendered))
     rows = list(reader)
-    assert reader.fieldnames[-7:-1] == _GATE_COLUMNS
-    assert reader.fieldnames[-8] == "junit_limitations"
-    assert reader.fieldnames[-1] == "junit_import_audit"
+    assert reader.fieldnames[-9:] == [
+        "junit_limitations", *_GATE_COLUMNS, "junit_import_audit", "manual_verification_gap",
+    ]
     assert reader.fieldnames[:5] == [
         "review_id", "repository", "repository_visibility", "pr_number", "base_sha"
     ]
@@ -85,6 +85,37 @@ def test_csv_explains_missing_final_acceptance_after_every_criterion_is_accepted
         ]
     assert export_csv(value) == rendered
     assert value.model_dump(mode="json") == before
+
+
+def test_csv_distinguishes_recorded_final_acceptance_from_conditional_verdict():
+    state = _accept_all(new_review_state(build_demo_review()))
+    before = append_resolution(
+        state,
+        ResolutionEvent(
+            criterion_id="AC-04",
+            decision=HumanDecision.ACCEPTED_EXCEPTION,
+            reviewer="Synthetic reviewer",
+            comment="Accepted the synthetic exception for follow-up.",
+        ),
+    )
+    after = append_resolution(
+        before,
+        ResolutionEvent(
+            final_acceptance=True,
+            reviewer="Synthetic reviewer",
+            comment="Reviewed every criterion and recorded the exception.",
+        ),
+    )
+
+    assert before.review.final_acceptance is False
+    assert after.review.final_acceptance is True
+    assert before.bundle.gate == after.bundle.gate
+    for value, expected in [(before, "false"), (after, "true")]:
+        rendered, rows = _rows(value)
+        fieldnames = next(csv.reader(io.StringIO(rendered)))
+        assert fieldnames[fieldnames.index("review_status") + 1] == "recorded_final_acceptance"
+        assert {row["verdict"] for row in rows} == {"conditional"}
+        assert {row["recorded_final_acceptance"] for row in rows} == {expected}
 
 
 def test_csv_distinguishes_blocking_conditional_unresolved_and_resolved_exceptions():

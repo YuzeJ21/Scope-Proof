@@ -6,6 +6,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from tests.apps.test_historical_analysis import _panel, inspect, seeded, values
+from tests.historical_analysis_fixture import historical_analysis_state
 from tests.reviews.test_criteria_comparison import report_for
 
 
@@ -44,6 +45,25 @@ def test_unsaved_draft_never_becomes_saved_comparison(tmp_path):
     app = compare(app)
     assert not app.exception
     assert "DRAFT-MUST-NOT-ENTER-REQUIREMENTS" not in values(app.markdown)
+    assert path.read_bytes() == before
+
+
+def test_saved_criteria_preview_keeps_fenced_source_inert_and_literal(tmp_path):
+    state = historical_analysis_state()
+    source = "  <code>saved &amp; literal</code> **formatted**  \n\n~~~\n\t`value` | tail  "
+    state.criteria_revision.source_text = source
+    store, state, path = seeded(tmp_path, state)
+    before = path.read_bytes()
+    app = compare(inspect(AppTest.from_function(
+        _panel, args=(str(store.directory), state.review.review_id),
+    ).run()))
+    assert not app.exception
+    preview, = (
+        element for element in app.markdown
+        if element.value.startswith("# ScopeProof Criteria Revision Changes\n")
+    )
+    assert not preview.proto.allow_html
+    assert f"\n~~~~\n{source}\n~~~~\n" in preview.value
     assert path.read_bytes() == before
 
 

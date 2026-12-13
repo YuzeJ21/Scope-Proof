@@ -22,8 +22,14 @@ dependencies = [
 scopeproof = "scopeproof_core.cli:main"
 scopeproof-github-action = "scopeproof_core.github_action_runner:main"
 scopeproof-web = "apps.web.launcher:main"
+scopeproof-pilot = "apps.pilot.cli:main"
 
 [project.optional-dependencies]
+pilot = [
+  "streamlit==1.66.1",
+  "starlette==1.3.1",
+  "uvicorn==0.51.0",
+]
 dev = [
   "coverage>=7.15.2,<8",
   "playwright==1.62.0",

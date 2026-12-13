@@ -24,7 +24,7 @@ from scopeproof_core.criteria.confirmation import (
     read_exact_utf8_text,
 )
 from scopeproof_core.criteria.service import parse_criteria
-from scopeproof_core.demo import build_demo_review, build_review_from_paths
+from scopeproof_core.demo import build_demo_review, build_review_from_paths, load_demo_snapshot
 from scopeproof_core.evals.comparison_runner import run_bundled_comparison_benchmark
 from scopeproof_core.gates.evaluator import evaluate_gate
 from scopeproof_core.github.client import GitHubPaginationError
@@ -40,6 +40,7 @@ from scopeproof_core.schemas.models import (
     CriteriaSourceProvenance,
     Criterion,
     EvidenceLevel,
+    GateVerdict,
     HumanDecision,
     JUnitImportMutationMetadata,
     LifecycleMutationMetadata,
@@ -53,6 +54,7 @@ from scopeproof_core.schemas.models import (
 from scopeproof_core.storage.json_store import JsonReviewStore
 from scopeproof_core.version import __version__
 from tests.candidate_selection_fixture import selection_bundle
+from tests.ci_comparison_fixture import ci_comparison_inputs
 
 
 def action_evidence_data() -> dict:
@@ -736,6 +738,33 @@ def test_review_refuses_to_overwrite_report_before_reading_inputs(
     assert report.read_text(encoding="utf-8") == "keep me"
 
 
+def test_review_refuses_json_report_in_store_before_reading_inputs(tmp_path: Path, capsys) -> None:
+    storage, review_id = _save_demo_review(tmp_path)
+    record = storage / f"{review_id}.json"
+    before = record.read_bytes()
+    report = storage / "report.json"
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("Export CSV\n", encoding="utf-8")
+    confirmation = write_requirements_confirmation(requirements)
+    with (
+        patch.object(cli_module, "read_exact_utf8_text", wraps=read_exact_utf8_text) as read,
+        pytest.raises(SystemExit) as error,
+    ):
+        main([
+            "review", "--fixture", "evals/fixtures/complete_implementation_pr.json",
+            "--requirements", str(requirements), "--confirmation", str(confirmation),
+            "--storage-dir", str(storage), "--report", str(report),
+        ])
+
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "reserved for saved review records" in captured.err
+    read.assert_not_called()
+    assert list(storage.glob("*.json")) == [record]
+    assert record.read_bytes() == before
+
+
 def test_review_report_final_publication_does_not_overwrite_racing_target(
     tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1266,6 +1295,39 @@ def _save_demo_review(tmp_path: Path) -> tuple[Path, str]:
     return storage, state.review.review_id
 
 
+def _reanalyze_demo_review_at_revision_two(original: ReviewState) -> ReviewState:
+    revised_criteria = [
+        item.model_copy(
+            update={"text": "Failed export shows a retryable error message"}
+        )
+        if item.criterion_id == "AC-03" else item
+        for item in original.criteria_revision.criteria
+    ]
+    revised_source = "\n".join(item.text for item in revised_criteria)
+    pending = revise_criteria(original, revised_criteria, revised_source)
+    provenance = build_criteria_source_provenance(
+        source_uri="https://example.test/requirements",
+        source_revision="revision-2",
+        source_text=revised_source,
+        criteria=revised_criteria,
+        confirmed_by="Demo fixture owner",
+        confirmed_at=pending.criteria_revision.created_at + timedelta(seconds=1),
+    )
+    confirmed = confirm_criteria(pending, provenance)
+    snapshot = load_demo_snapshot().model_copy(update={"head_sha": original.review.head_sha})
+    reanalyzed = attach_analysis(
+        confirmed,
+        _build_bundle(
+            snapshot, revised_criteria, revised_source, provenance,
+            input_origin=original.review.input_origin,
+        ),
+    )
+    assert reanalyzed.review.review_id == original.review.review_id
+    assert reanalyzed.review.head_sha == original.review.head_sha
+    assert reanalyzed.criteria_revision.number == 2
+    return reanalyzed
+
+
 def test_resolve_command_appends_validated_resolution_and_reports_gate(
     tmp_path: Path, capsys
 ) -> None:
@@ -1297,6 +1359,57 @@ def test_resolve_command_appends_validated_resolution_and_reports_gate(
     assert payload["gate_reason_codes"] == saved.bundle.gate.reason_codes
     assert saved.bundle.resolutions[0].decision is HumanDecision.ACCEPTED
     assert saved.bundle.resolutions[0].reviewer == "CLI reviewer"
+
+
+def test_resolve_command_requires_current_criteria_revision(
+    tmp_path: Path, capsys
+) -> None:
+    storage, review_id = _save_demo_review(tmp_path)
+    store = JsonReviewStore(storage)
+    original = store.load(review_id)
+    original_note = tmp_path / "revision-1-note.txt"
+    original_note.write_text(
+        "Accepted the evidence boundary for the generic export error.", encoding="utf-8",
+    )
+    command = [
+        "resolve", review_id,
+        "--criterion-id", "AC-03",
+        "--decision", HumanDecision.ACCEPTED.value,
+        "--reviewer", "CLI reviewer",
+        "--storage-dir", str(storage),
+    ]
+    stale_command = [*command, "--comment-file", str(original_note)]
+    reanalyzed = _reanalyze_demo_review_at_revision_two(original)
+    assert reanalyzed.bundle is not None
+    assert "AC-03" in reanalyzed.bundle.gate.blocking_criteria
+    record = store.save(reanalyzed)
+    before = record.read_bytes()
+
+    for revision_flags in ([], ["--criteria-revision", "1"]):
+        with pytest.raises(SystemExit) as error:
+            main([*stale_command, *revision_flags])
+        assert error.value.code == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "--criteria-revision 2" in captured.err
+        assert record.read_bytes() == before
+
+    current_note = tmp_path / "revision-2-note.txt"
+    rationale = "Accepted the evidence boundary for the retryable export error."
+    current_note.write_text(rationale, encoding="utf-8")
+    assert main([
+        *command, "--comment-file", str(current_note), "--criteria-revision", "2",
+    ]) == 0
+    payload = LifecycleMutationMetadata.model_validate_json(capsys.readouterr().out)
+    saved = store.load(review_id)
+    event, = saved.resolution_events
+    assert payload.event_id == event.event_id
+    assert event.criteria_revision_number == 2
+    assert event.criterion_id == "AC-03"
+    assert event.decision is HumanDecision.ACCEPTED
+    assert event.comment == rationale
+    assert saved.bundle is not None
+    assert "AC-03" not in saved.bundle.gate.blocking_criteria
 
 
 def test_resolve_command_rejects_manual_verification_without_mutation(
@@ -1408,6 +1521,52 @@ def test_verify_runtime_command_atomically_appends_matching_evidence_and_resolut
     assert runtime.limitations == ["Constructed fixture only", "No target code executed"]
     assert resolution.decision is HumanDecision.MANUALLY_VERIFIED
     assert resolution.claimed_evidence_level is EvidenceLevel.E3
+
+
+def test_verify_runtime_command_requires_current_criteria_revision(
+    tmp_path: Path, capsys
+) -> None:
+    storage, review_id = _save_demo_review(tmp_path)
+    store = JsonReviewStore(storage)
+    original = store.load(review_id)
+    comment = tmp_path / "runtime-comment.txt"
+    comment.write_text("Observed the constructed export failure.", encoding="utf-8")
+    command = [
+        "verify-runtime", review_id,
+        "--criterion-id", "AC-03",
+        "--level", EvidenceLevel.E3.value,
+        "--reviewer", "Runtime reviewer",
+        "--scenario", "Exercise a failed export",
+        "--environment", "Local fixture",
+        "--result", "Observed the expected error message",
+        "--comment-file", str(comment),
+        "--storage-dir", str(storage),
+    ]
+    stale_artifact = ["--artifact-reference", "https://example.test/runtime/revision-1"]
+    record = store.save(_reanalyze_demo_review_at_revision_two(original))
+    before = record.read_bytes()
+
+    for revision_flags in ([], ["--criteria-revision", "1"]):
+        with pytest.raises(SystemExit) as error:
+            main([*command, *stale_artifact, *revision_flags])
+        assert error.value.code == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "--criteria-revision 2" in captured.err
+        assert record.read_bytes() == before
+
+    artifact = "https://example.test/runtime/revision-2"
+    assert main([
+        *command, "--artifact-reference", artifact, "--criteria-revision", "2",
+    ]) == 0
+    saved = store.load(review_id)
+    event, = saved.resolution_events
+    assert event.criteria_revision_number == 2
+    assert event.decision is HumanDecision.MANUALLY_VERIFIED
+    assert saved.bundle is not None
+    runtime, = saved.bundle.runtime_evidence
+    assert runtime.runtime_evidence_id == event.runtime_evidence_id
+    assert runtime.artifact_reference == artifact
 
 
 @pytest.mark.parametrize(
@@ -1523,6 +1682,64 @@ def test_final_acceptance_command_accepts_and_revokes_through_lifecycle(
     revoked = JsonReviewStore(storage).load(review_id)
     assert revoked.review.final_acceptance is False
     assert revoked_payload["event_id"] == revoked.resolution_events[-1].event_id
+
+
+@pytest.mark.parametrize(
+    ("action", "accepted", "expected_verdict"),
+    [
+        ("--accept", True, GateVerdict.READY),
+        ("--revoke", False, GateVerdict.NEEDS_REVIEW),
+    ],
+)
+def test_final_acceptance_command_requires_current_criteria_revision(
+    tmp_path: Path, capsys, action: str, accepted: bool, expected_verdict: GateVerdict
+) -> None:
+    storage, review_id = _save_final_acceptance_ready_review(tmp_path)
+    store = JsonReviewStore(storage)
+    command = [
+        "final-acceptance", review_id, action,
+        "--reviewer", "Final reviewer",
+        "--storage-dir", str(storage),
+    ]
+    reanalyzed = _reanalyze_demo_review_at_revision_two(store.load(review_id))
+    for criterion in reanalyzed.criteria_revision.criteria:
+        reanalyzed = append_resolution(
+            reanalyzed,
+            ResolutionEvent(
+                criterion_id=criterion.criterion_id,
+                decision=HumanDecision.ACCEPTED,
+                comment="Reviewed the revised criterion and its evidence.",
+                reviewer="Fixture reviewer",
+            ),
+        )
+    if action == "--revoke":
+        reanalyzed = append_resolution(
+            reanalyzed, ResolutionEvent(final_acceptance=True, reviewer="Fixture reviewer")
+        )
+    assert reanalyzed.review.final_acceptance is not accepted
+    record = store.save(reanalyzed)
+    before = record.read_bytes()
+
+    for revision_flags in ([], ["--criteria-revision", "1"]):
+        with pytest.raises(SystemExit) as error:
+            main([*command, *revision_flags])
+        assert error.value.code == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "--criteria-revision 2" in captured.err
+        assert record.read_bytes() == before
+
+    assert main([*command, "--criteria-revision", "2"]) == 0
+    payload = LifecycleMutationMetadata.model_validate_json(capsys.readouterr().out)
+    saved = store.load(review_id)
+    assert saved.review.final_acceptance is accepted
+    assert saved.bundle is not None
+    assert saved.bundle.gate.verdict is expected_verdict
+    assert payload.verdict is expected_verdict
+    event = saved.resolution_events[-1]
+    assert event.criteria_revision_number == 2
+    assert event.final_acceptance is accepted
+    assert payload.event_id == event.event_id
 
 
 def test_final_acceptance_command_rejects_premature_acceptance_without_mutation(
@@ -1671,6 +1888,22 @@ def _save_comparison_reviews(tmp_path: Path) -> tuple[Path, str, str]:
     store.save(previous)
     store.save(current)
     return storage, previous.review.review_id, current.review.review_id
+
+
+def test_compare_refuses_json_output_in_store_without_mutation(tmp_path: Path, capsys) -> None:
+    storage, previous_id, current_id = _save_comparison_reviews(tmp_path)
+    before = {path.name: path.read_bytes() for path in storage.glob("*.json")}
+    with pytest.raises(SystemExit) as error:
+        main([
+            "compare", previous_id, current_id, "--storage-dir", str(storage),
+            "--output", str(storage / "comparison.json"),
+        ])
+
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "reserved for saved review records" in captured.err
+    assert {path.name: path.read_bytes() for path in storage.glob("*.json")} == before
 
 
 def test_compare_command_writes_validated_json_to_stdout_without_mutating_reviews(
@@ -2377,6 +2610,22 @@ def test_action_evidence_command_validates_owner_supplied_record(tmp_path: Path,
 
     assert main(["validate-action-evidence", str(evidence_path)]) == 0
     assert '"repository": "acme/demo"' in capsys.readouterr().out
+
+
+def test_action_evidence_command_rejects_conflicting_fork_status(tmp_path: Path, capsys) -> None:
+    evidence_path = tmp_path / "action-evidence.json"
+    payload = json.dumps(action_evidence_data())
+    ambiguous = '{"fork_status": "excluded", "fork_status": "validated", ' + payload[1:]
+    evidence_path.write_text(ambiguous, encoding="utf-8")
+
+    with pytest.raises(SystemExit) as error:
+        main(["validate-action-evidence", str(evidence_path)])
+
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert "Action evidence record contains a duplicate JSON field" in captured.err
+    assert captured.out == ""
+    assert evidence_path.read_text(encoding="utf-8") == ambiguous
 
 
 def test_action_evidence_command_rejects_blank_owner_context(tmp_path: Path, capsys) -> None:
@@ -3113,6 +3362,60 @@ def test_import_junit_persists_one_non_gating_record(tmp_path: Path, capsys) -> 
     assert loaded.bundle.resolutions == []
 
 
+def test_import_junit_requires_current_criteria_revision(tmp_path: Path, capsys) -> None:
+    storage = tmp_path / "reviews"
+    original = save_exact_head_cli_review(storage)
+    store = JsonReviewStore(storage)
+    artifact, mapping = write_junit_cli_files(tmp_path, "AC-03")
+    command = [
+        "import-junit", original.review.review_id, str(artifact),
+        "--mapping", str(mapping),
+        "--importer", "QA owner",
+        "--storage-dir", str(storage),
+    ]
+    reanalyzed = _reanalyze_demo_review_at_revision_two(original)
+    assert reanalyzed.bundle is not None
+    provenance = reanalyzed.criteria_revision.source_provenance
+    original_provenance = original.criteria_revision.source_provenance
+    assert provenance is not None and original_provenance is not None
+    assert provenance.normalized_criteria_sha256 != original_provenance.normalized_criteria_sha256
+    record = store.save(reanalyzed)
+    before = record.read_bytes()
+
+    for revision_flags in ([], ["--criteria-revision", "1"]):
+        with pytest.raises(SystemExit) as error:
+            main([*command, *revision_flags])
+        assert error.value.code == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "--criteria-revision 2" in captured.err
+        assert record.read_bytes() == before
+
+    assert main([*command, "--criteria-revision", "2"]) == 0
+    receipt = JUnitImportMutationMetadata.model_validate_json(capsys.readouterr().out)
+    saved = store.load(original.review.review_id)
+    assert saved.bundle is not None
+    imported, = saved.bundle.junit_evidence_imports
+    assert receipt.import_id == imported.import_id
+    assert receipt.head_sha == imported.head_sha == original.review.head_sha
+    artifact_digest = sha256(artifact.read_bytes()).hexdigest()
+    assert receipt.artifact_sha256 == imported.artifact_sha256 == artifact_digest
+    assert receipt.mapped_criterion_ids == ["AC-03"]
+    mapping_record, = imported.criterion_mappings
+    assert mapping_record.criterion_id == "AC-03"
+    assert imported.criteria_revision_number == 2
+    assert imported.confirmed_criteria_sha256 == provenance.normalized_criteria_sha256
+    assert imported.criteria_source_provenance == provenance
+    assert receipt.evidence_boundary == "externally_supplied_non_gating"
+    assert receipt.verdict == saved.bundle.gate.verdict
+    assert saved.bundle.gate == reanalyzed.bundle.gate
+    assert saved.bundle.findings == reanalyzed.bundle.findings
+    assert saved.bundle.runtime_evidence == reanalyzed.bundle.runtime_evidence
+    assert saved.bundle.resolutions == reanalyzed.bundle.resolutions
+    assert saved.resolution_events == reanalyzed.resolution_events
+    assert saved.review.final_acceptance is reanalyzed.review.final_acceptance
+
+
 def test_import_junit_failure_preserves_saved_record_bytes(
     tmp_path: Path, capsys
 ) -> None:
@@ -3179,6 +3482,35 @@ def test_import_junit_rejects_extra_mapping_fields_without_mutation(
     assert "mapping document is invalid" in stderr.lower()
     assert "TOP-SECRET-MAPPING-CONTENT" not in stderr
     assert path.read_bytes() == before
+
+
+def test_import_junit_rejects_duplicate_mapping_fields_without_mutation(
+    tmp_path: Path, capsys
+) -> None:
+    state, *_ = ci_comparison_inputs()
+    assert {criterion.criterion_id for criterion in state.criteria_revision.criteria} >= {
+        "AC-01", "AC-02",
+    }
+    storage = tmp_path / "reviews"
+    record = JsonReviewStore(storage).save(state)
+    before = record.read_bytes()
+    artifact, mapping = write_junit_cli_files(tmp_path, "AC-01")
+    payload = mapping.read_text(encoding="utf-8").replace(
+        '"criterion_id": "AC-01"', '"criterion_id": "AC-01", "criterion_id": "AC-02"',
+    )
+    mapping.write_text(payload, encoding="utf-8")
+
+    with pytest.raises(SystemExit) as error:
+        main([
+            "import-junit", state.review.review_id, str(artifact),
+            "--mapping", str(mapping), "--importer", "QA", "--storage-dir", str(storage),
+        ])
+
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "JUnit mapping document is invalid" in output.err
+    assert record.read_bytes() == before
 
 
 def test_import_junit_rejects_unversioned_mapping_without_mutation(

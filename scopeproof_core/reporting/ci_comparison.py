@@ -70,8 +70,10 @@ def _run_record(run: CIStatusRun | None, side: str, number: int) -> str:
     )
 
 
-def export_ci_comparison_html(comparison: CIStatusComparison) -> str:
-    """Revalidate inputs and derive every displayed row; never update the saved review."""
+def export_ci_comparison_html(
+    comparison: CIStatusComparison, *, include_criteria_revision: bool = True,
+) -> str:
+    """Render a validated report with an opt-out for pinned legacy report bytes."""
     comparison = CIStatusComparison.model_validate(comparison.model_dump(mode="python"))
     previous, current = comparison.previous_snapshot, comparison.current_snapshot
     rows, runs = comparison.test_changes(), comparison.run_changes()
@@ -83,6 +85,10 @@ def export_ci_comparison_html(comparison: CIStatusComparison) -> str:
         ("Repository", review.repository),
         ("Pull request", f"#{review.pr_number}"),
         ("Reviewed commit", review.head_sha),
+        *(
+            (("Confirmed criteria revision", str(current.criteria_revision_number)),)
+            if include_criteria_revision else ()
+        ),
         ("Confirmed criteria SHA-256", current.criteria_sha256),
         ("Previous supplied manifest SHA-256", comparison.previous_sha256),
         ("Current supplied manifest SHA-256", comparison.current_sha256),

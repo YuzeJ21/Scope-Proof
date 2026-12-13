@@ -6,24 +6,26 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
+from io import BytesIO
 from os import getenv
 from pathlib import Path
 from threading import Event
 
 import streamlit as st
 
-from apps.web.ci_comparison import render_ci_comparison, retire_ci_comparison_download
-from apps.web.deferred_exports import DeferredExportUnavailable, ExportRenderer, ExportSource
+from apps.web.ci_comparison import (
+    render_ci_comparison,
+    render_ci_continuation,
+    retire_ci_comparison_download,
+)
+from apps.web.deferred_exports import ExportRenderer, deferred_ci_export
 from apps.web.launcher import CI_MANIFEST_DIR_ENV, is_ci_loopback_host
 from scopeproof_core.reporting.ci_snapshot import (
     build_ci_status_snapshot,
     export_ci_status_snapshot_html,
 )
 from scopeproof_core.reporting.references import render_artifact_reference_markdown
-from scopeproof_core.reviews.ci_handoff import (
-    load_exact_ci_manifest_with_payload,
-    load_exact_ci_manifest_with_sha256,
-)
+from scopeproof_core.reviews.ci_handoff import load_exact_ci_manifest_with_payload
 from scopeproof_core.reviews.ci_status import (
     CI_STATUS_LABELS,
     EXACT_HEAD_PATTERN,
@@ -34,7 +36,7 @@ from scopeproof_core.reviews.ci_status import (
     load_ci_status_manifest,
     summarize_ci_follow_up,
 )
-from scopeproof_core.schemas.models import ReviewBundle, ReviewState, normalized_criteria_sha256
+from scopeproof_core.schemas.models import ReviewBundle, normalized_criteria_sha256
 
 _SNAPSHOT_EXPIRED = (
     "CI snapshot expired because the review or manifest changed. "
@@ -51,49 +53,57 @@ def retire_ci_snapshot_download() -> None:
         st.session_state.pop("ci_snapshot_download_expired", None)
 
 
+def _current_manifest_guard(
+    payload: bytes, uploaded: BytesIO | None, handoff_directory: Path | None,
+) -> Callable[[ReviewBundle], None]:
+    """A change to the current input retires both its snapshot and its comparisons."""
+    expired = Event()
+
+    def require_current(bundle: ReviewBundle) -> None:
+        if expired.is_set():
+            raise ValueError(_SNAPSHOT_EXPIRED)
+        try:
+            if uploaded is not None:
+                current = uploaded.getvalue()
+            elif handoff_directory is not None:
+                _, current = load_exact_ci_manifest_with_payload(handoff_directory, bundle)
+            else:
+                raise ValueError(_SNAPSHOT_EXPIRED)
+            if current != payload or expired.is_set():
+                raise ValueError(_SNAPSHOT_EXPIRED)
+        except (OSError, ValueError):
+            expired.set()
+            raise
+
+    return require_current
+
+
 def _render_snapshot_download(
     bundle: ReviewBundle,
     manifest: CIStatusManifest,
     *,
-    manifest_sha256: str,
-    handoff_directory: Path | None,
+    manifest_payload: bytes,
+    manual_upload: bool,
+    require_current_manifest: Callable[[ReviewBundle], None],
     prepare_download: Callable[[ExportRenderer], Callable[[], str]],
 ) -> None:
     review = bundle.review
     snapshot = build_ci_status_snapshot(
-        bundle, manifest, manifest_sha256=manifest_sha256,
-        source="manual-upload" if handoff_directory is None else "configured-local",
+        bundle, manifest, manifest_payload=manifest_payload,
+        source="manual-upload" if manual_upload else "configured-local",
     )
     lease = Event()
     st.session_state["ci_snapshot_download_expired"] = lease
 
-    def require_current(source: ExportSource) -> None:
-        if lease.is_set():
-            raise DeferredExportUnavailable(_SNAPSHOT_EXPIRED)
-        if handoff_directory is not None:
-            authoritative = source.bundle if isinstance(source, ReviewState) else source
-            if authoritative is None:
-                raise DeferredExportUnavailable(_SNAPSHOT_EXPIRED)
-            try:
-                _, current_digest = load_exact_ci_manifest_with_sha256(
-                    handoff_directory, authoritative,
-                )
-            except (OSError, ValueError):
-                raise DeferredExportUnavailable(_SNAPSHOT_EXPIRED) from None
-            if current_digest != manifest_sha256 or lease.is_set():
-                raise DeferredExportUnavailable(_SNAPSHOT_EXPIRED)
-
-    def render(source: ExportSource) -> str:
-        require_current(source)
-        report = export_ci_status_snapshot_html(snapshot)
-        require_current(source)
-        return report
-
     st.download_button(
         "Download CI snapshot",
-        data=prepare_download(render),
+        data=deferred_ci_export(
+            prepare_download, lambda _: export_ci_status_snapshot_html(snapshot),
+            require_inputs=require_current_manifest, lease=lease, message=_SNAPSHOT_EXPIRED,
+        ),
         file_name=(
-            f"scopeproof-ci-pr-{review.pr_number}-{review.head_sha[:12]}-{manifest_sha256[:12]}.html"
+            f"scopeproof-ci-pr-{review.pr_number}-{review.head_sha[:12]}-"
+            f"{snapshot.manifest_sha256[:12]}.html"
         ),
         mime="application/octet-stream",
         key="download_ci_snapshot",
@@ -127,6 +137,7 @@ def _render_ci_follow_up(follow_up: CIFollowUpSummary) -> None:
 def render_criterion_ci_status(
     bundle: ReviewBundle, *, available: bool,
     prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None = None,
+    review_saved: bool = False,
 ) -> None:
     """Display a session upload scoped to the confirmed criteria and reviewed commit."""
     review = bundle.review
@@ -154,6 +165,17 @@ def render_criterion_ci_status(
         st.text(f"Reviewed pull request · {review.repository} #{review.pr_number}")
         st.text(f"Reviewed commit · {review.head_sha}")
         st.text(f"Confirmed criteria SHA-256 · {criteria_digest}")
+        if st.toggle(
+            "Resume from a saved CI comparison file",
+            key=f"ci_resume_mode_{widget_suffix}",
+            on_change=retire_ci_snapshot_download,
+        ):
+            render_ci_continuation(
+                bundle, widget_suffix=widget_suffix, prepare_download=prepare_download,
+                review_saved=review_saved,
+            )
+            return
+
         configured_directory = (
             getenv(CI_MANIFEST_DIR_ENV) if is_ci_loopback_host(st.get_option("server.address"))
             else None
@@ -170,7 +192,6 @@ def render_criterion_ci_status(
             on_change=retire_ci_snapshot_download,
         )
         manifest = None
-        manifest_sha256 = None
         manifest_payload = None
         if uploaded is not None:
             if uploaded.size > MAX_CI_STATUS_BYTES:
@@ -182,14 +203,12 @@ def render_criterion_ci_status(
                 except ValueError:
                     st.error("The file does not match the CI status manifest format.")
                 else:
-                    manifest_sha256 = hashlib.sha256(payload).hexdigest()
                     manifest_payload = payload
         elif handoff_directory:
             try:
                 manifest, manifest_payload = load_exact_ci_manifest_with_payload(
                     handoff_directory, bundle,
                 )
-                manifest_sha256 = hashlib.sha256(manifest_payload).hexdigest()
             except FileNotFoundError:
                 st.caption("No local CI manifest was found for this exact review.")
             except (OSError, ValueError):
@@ -222,18 +241,22 @@ def render_criterion_ci_status(
         follow_up = summarize_ci_follow_up(statuses)
         _render_ci_follow_up(follow_up)
         if any(run.head_sha == review.head_sha for run in manifest.runs):
+            assert manifest_payload is not None
+            require_current_manifest = _current_manifest_guard(
+                manifest_payload, uploaded, handoff_directory,
+            )
             if prepare_download is not None:
-                assert manifest_sha256 is not None
                 _render_snapshot_download(
-                    bundle, manifest, manifest_sha256=manifest_sha256,
-                    handoff_directory=handoff_directory if uploaded is None else None,
+                    bundle, manifest, manifest_payload=manifest_payload,
+                    manual_upload=uploaded is not None,
+                    require_current_manifest=require_current_manifest,
                     prepare_download=prepare_download,
                 )
-            assert manifest_payload is not None
             render_ci_comparison(
-                bundle, current_payload=manifest_payload, current_upload=uploaded,
-                handoff_directory=handoff_directory if uploaded is None else None,
+                bundle, current_payload=manifest_payload,
+                require_current_manifest=require_current_manifest,
                 widget_suffix=widget_suffix, prepare_download=prepare_download,
+                review_saved=review_saved,
             )
         else:
             st.caption(

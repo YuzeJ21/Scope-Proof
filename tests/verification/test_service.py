@@ -1,3 +1,5 @@
+import pytest
+
 from scopeproof_core.schemas.models import (
     ConfidenceBand,
     Criterion,
@@ -66,3 +68,45 @@ def test_e1_below_required_e2_is_partial() -> None:
     finding = build_findings([criterion], [evidence(0.9)], IngestionState.COMPLETE)[0]
     assert finding.status is FindingStatus.PARTIAL
     assert "E2" in finding.missing_evidence[0]
+
+
+@pytest.mark.parametrize(
+    ("test_relevance", "expected_status", "expected_confidence"),
+    [
+        pytest.param(0.40, FindingStatus.PARTIAL, ConfidenceBand.LOW, id="weak-test-match"),
+        pytest.param(
+            0.75, FindingStatus.EVIDENCE_FOUND, ConfidenceBand.MEDIUM, id="strong-test-match",
+        ),
+    ],
+)
+def test_strong_finding_requires_relevance_and_evidence_level_on_one_candidate(
+    test_relevance: float, expected_status: FindingStatus, expected_confidence: ConfidenceBand,
+) -> None:
+    criterion = Criterion(
+        criterion_id="AC-01",
+        text="Export CSV has an automated test",
+        required_evidence_level=EvidenceLevel.E2,
+    )
+    implementation = evidence(0.95)
+    test_definition = EvidenceItem.model_validate({
+        **evidence(test_relevance).model_dump(),
+        "evidence_id": "EV-AC-01-2",
+        "evidence_type": EvidenceType.TEST,
+        "evidence_level": EvidenceLevel.E2,
+        "file_path": "tests/test_export.py",
+        "permalink": "https://github.com/acme/widget/blob/head123/tests/test_export.py#L42-L42",
+        "excerpt": "assert export_csv(rows)",
+    })
+
+    finding, = build_findings(
+        [criterion], [implementation, test_definition], IngestionState.COMPLETE,
+    )
+
+    assert finding.status is expected_status
+    assert finding.confidence_band is expected_confidence
+    assert finding.evidence_level is EvidenceLevel.E2
+    assert finding.evidence_ids == [implementation.evidence_id, test_definition.evidence_id]
+    if expected_status is FindingStatus.PARTIAL:
+        assert any("E2" in explanation for explanation in finding.missing_evidence)
+    else:
+        assert finding.missing_evidence == []

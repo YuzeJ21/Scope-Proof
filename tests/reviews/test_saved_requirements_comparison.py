@@ -79,8 +79,11 @@ def test_requirements_view_accepts_github_case_variants_without_relaxing_evidenc
     store = JsonReviewStore(tmp_path)
     store.save(current)
     store.save(baseline)
-    with pytest.raises(ValueError, match="same repository"):
+    with pytest.raises(
+        api.SavedComparisonIncompatible, match="identical ordered criterion definitions",
+    ) as rejected:
         api.prepare_saved_comparison(store, current, baseline.review.review_id)
+    assert rejected.value.requirements_available
     selection = api.prepare_saved_requirements_comparison(store, current, baseline.review.review_id)
     with api.locked_saved_requirements_comparison(store, selection) as diff:
         assert diff.previous.repository == "ACME/WIDGET"

@@ -6,6 +6,7 @@ import base64
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha1
 from pathlib import PurePosixPath
 from urllib.parse import parse_qsl, quote, urlparse
 
@@ -26,7 +27,8 @@ from scopeproof_core.schemas.models import (
 from scopeproof_core.source_lines import split_git_source_lines
 
 _PR_PATH = re.compile(r"^/([^/]+)/([^/]+)/pull/(\d+)/?$")
-_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_NO_NEWLINE_MARKER = "\\ No newline"
 _FAILING_CONCLUSIONS = {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
 _PASSING_CONCLUSIONS = {"success"}
 _NEXT_RELATION = re.compile(
@@ -143,6 +145,18 @@ def _reported_total_note(payload: dict, label: str, valid_entry_count: int) -> s
     return None
 
 
+def _ci_response_payload(response: httpx.Response, label: str) -> tuple[dict, str | None]:
+    if not response.is_success:
+        return {}, f"GitHub {label} endpoint was unavailable"
+    try:
+        payload = response.json()
+    except (ValueError, RecursionError):
+        payload = None
+    if not isinstance(payload, dict):
+        return {}, f"GitHub {label} response was not a valid JSON object"
+    return payload, None
+
+
 def parse_pr_url(url: str) -> tuple[str, str, int]:
     """Return owner, repository, and PR number for a canonical GitHub PR URL."""
     parsed = urlparse(url.strip())
@@ -163,7 +177,7 @@ def _parse_patch(patch: str) -> list[ChangedLine]:
     for index, raw in enumerate(records):
         no_final_newline = (
             index + 1 < len(records)
-            and records[index + 1].startswith("\\ No newline")
+            and records[index + 1].startswith(_NO_NEWLINE_MARKER)
         )
         # GitHub may omit the final protocol LF even for a CRLF-terminated source.
         # The following Git marker, rather than patch termination, identifies EOF content.
@@ -171,9 +185,9 @@ def _parse_patch(patch: str) -> list[ChangedLine]:
             raw = raw.removesuffix("\r")
         header = _HUNK_HEADER.match(raw)
         if header:
-            old_line, new_line = (int(value) for value in header.groups())
+            old_line, new_line = int(header[1]), int(header[3])
             continue
-        if raw.startswith("\\ No newline"):
+        if raw.startswith(_NO_NEWLINE_MARKER):
             continue
         if raw.startswith("-"):
             lines.append(
@@ -204,6 +218,61 @@ def _parse_patch(patch: str) -> list[ChangedLine]:
             old_line += 1
             new_line += 1
     return lines
+
+
+def _api_patch_has_complete_hunks(
+    patch: str, *, additions: object, deletions: object,
+) -> bool:
+    """Check the original API patch for missing hunk records or omitted changes."""
+    old_remaining = new_remaining = 0
+    observed_additions = observed_deletions = 0
+    seen_hunk = False
+    for record in split_git_source_lines(patch, strip_crlf=False):
+        header = _HUNK_HEADER.match(record)
+        if header:
+            if old_remaining or new_remaining:
+                return False
+            try:
+                old_start, new_start = int(header[1]), int(header[3])
+                old_remaining, new_remaining = int(header[2] or "1"), int(header[4] or "1")
+            except ValueError:
+                return False
+            if (old_remaining and not old_start) or (new_remaining and not new_start):
+                return False
+            seen_hunk = True
+            continue
+        if not seen_hunk:
+            return False
+        if record.startswith(_NO_NEWLINE_MARKER):
+            continue
+        if record.startswith("+"):
+            new_remaining -= 1
+            observed_additions += 1
+        elif record.startswith("-"):
+            old_remaining -= 1
+            observed_deletions += 1
+        elif record.startswith(" "):
+            old_remaining -= 1
+            new_remaining -= 1
+        else:
+            return False
+        if old_remaining < 0 or new_remaining < 0:
+            return False
+    return (
+        seen_hunk
+        and old_remaining == new_remaining == 0
+        and (additions is None or (type(additions) is int and additions == observed_additions))
+        and (deletions is None or (type(deletions) is int and deletions == observed_deletions))
+    )
+
+
+def _complete_patch_prefix(encoded_patch: bytes, max_bytes: int) -> bytes:
+    """Keep complete Git records within the budget, including any EOF annotation."""
+    end = encoded_patch.rfind(b"\n", 0, max(0, max_bytes)) + 1
+    if end and encoded_patch.startswith(_NO_NEWLINE_MARKER.encode("ascii"), end):
+        # Without the marker the parser could interpret a literal trailing CR as CRLF.
+        end = encoded_patch.rfind(b"\n", 0, end - 1) + 1
+    return encoded_patch[:end]
 
 
 class GitHubClient:
@@ -337,6 +406,39 @@ class GitHubClient:
                 "GitHub did not provide enough metadata to verify public repository visibility."
             )
         return RepositoryVisibility.VERIFIED_PUBLIC
+
+    def _read_pull_metadata(
+        self,
+        response: httpx.Response,
+        *,
+        expected_repository: str,
+        expected_pr_number: int,
+    ) -> tuple[dict, RepositoryVisibility, str, str]:
+        self._raise_for_pr(response)
+        malformed = "GitHub returned malformed pull request metadata."
+        try:
+            payload = response.json()
+        except (ValueError, RecursionError) as error:
+            raise GitHubIngestionError(malformed) from error
+
+        visibility = self._verified_repository_visibility(
+            payload, expected_repository=expected_repository,
+        )
+        number = payload.get("number")
+        if type(number) is not int or number <= 0:
+            raise GitHubIngestionError(malformed)
+        if number != expected_pr_number:
+            raise GitHubIngestionError("GitHub returned metadata for a different pull request.")
+
+        base_sha = payload["base"].get("sha")
+        head = payload.get("head")
+        head_sha = head.get("sha") if isinstance(head, dict) else None
+        if any(
+            not isinstance(sha, str) or not sha.isascii() or not sha.isalnum()
+            for sha in (base_sha, head_sha)
+        ):
+            raise GitHubIngestionError(malformed)
+        return payload, visibility, base_sha, head_sha
 
     @staticmethod
     def _next_link(response: httpx.Response) -> str | None:
@@ -503,9 +605,9 @@ class GitHubClient:
         return path
 
     def fetch_candidate_files(
-        self, repository: str, head_sha: str, paths: list[str]
+        self, repository: str, head_sha: str, paths: list[str], *, allow_missing: bool = False,
     ) -> list[RetrievedFile]:
-        """Read a small justified set of unchanged files without scanning the repository."""
+        """Read unchanged files at the reviewed head, optionally skipping missing paths."""
         if not re.fullmatch(r"[^/]+/[^/]+", repository):
             raise ValueError("repository must be owner/name")
         if len(paths) > self.max_candidate_files:
@@ -523,7 +625,6 @@ class GitHubClient:
                 f"/repos/{repository}/contents/{encoded_path}",
                 params={"ref": head_sha},
             )
-            self._raise_for_pr(response)
             expected_path = f"/repos/{repository}/contents/{encoded_path}".encode()
             request_path = response.request.url.raw_path.split(b"?", maxsplit=1)[0]
             request_params = response.request.url.params.multi_items()
@@ -531,6 +632,9 @@ class GitHubClient:
                 raise GitHubIngestionError(
                     f"Candidate {path} response is not anchored to the requested path and SHA."
                 )
+            if allow_missing and response.status_code == 404:
+                continue
+            self._raise_for_pr(response)
             try:
                 payload = response.json()
                 encoded_content = payload.get("content") if isinstance(payload, dict) else None
@@ -542,14 +646,34 @@ class GitHubClient:
                 ):
                     raise ValueError("unexpected GitHub contents payload")
                 compact_content = "".join(encoded_content.split())
-                content = base64.b64decode(compact_content, validate=True).decode("utf-8")
+                raw_content = base64.b64decode(compact_content, validate=True)
+                content = raw_content.decode("utf-8")
             except (TypeError, UnicodeDecodeError, ValueError) as error:
                 raise GitHubIngestionError(
                     f"Candidate {path} is not a readable UTF-8 text file."
                 ) from error
-            total_bytes += len(content.encode("utf-8"))
+            if payload.get("path") != path:
+                raise GitHubIngestionError(
+                    f"GitHub's response for candidate {path} does not identify the requested file."
+                )
+            byte_count = len(raw_content)
+            total_bytes += byte_count
             if total_bytes > self.max_candidate_bytes:
                 raise DiffLimitExceeded("Candidate file bytes exceed the configured safety limit.")
+            declared_size = payload.get("size")
+            if "size" in payload and (
+                type(declared_size) is not int or declared_size != byte_count
+            ):
+                raise GitHubIngestionError(
+                    f"Candidate {path} has a contradictory declared byte size."
+                )
+            if "sha" in payload:
+                blob_sha = sha1(f"blob {byte_count}\x00".encode(), usedforsecurity=False)
+                blob_sha.update(raw_content)
+                if payload["sha"] != blob_sha.hexdigest():
+                    raise GitHubIngestionError(
+                        f"Candidate {path} has a contradictory declared blob SHA."
+                    )
             candidates.append(
                 RetrievedFile(
                     path=path,
@@ -565,8 +689,8 @@ class GitHubClient:
         check_runs: dict,
         commit_status: dict,
         *,
-        check_runs_available: bool = True,
-        legacy_status_available: bool = True,
+        expected_head_sha: str | None = None,
+        collection_notes: tuple[str, ...] = (),
     ) -> CIObservation:
         """Aggregate concrete GitHub workflow observations conservatively.
 
@@ -586,7 +710,14 @@ class GitHubClient:
         }
         skipped_names: list[str] = []
         malformed_check_run = len(dictionary_runs) != len(runs)
+        other_commit_run_count = 0
         for run in dictionary_runs:
+            if (
+                expected_head_sha is not None
+                and run.get("head_sha", expected_head_sha) != expected_head_sha
+            ):
+                other_commit_run_count += 1
+                continue
             conclusion = run.get("conclusion")
             status = run.get("status")
             normalized_status = (
@@ -626,7 +757,13 @@ class GitHubClient:
             else:
                 counts["neutral_check_runs"] += 1
 
-        raw_legacy_statuses = commit_status.get("statuses", [])
+        legacy_status_for_other_commit = (
+            expected_head_sha is not None
+            and commit_status.get("sha", expected_head_sha) != expected_head_sha
+        )
+        raw_legacy_statuses = (
+            [] if legacy_status_for_other_commit else commit_status.get("statuses", [])
+        )
         dictionary_legacy_statuses = (
             [status for status in raw_legacy_statuses if isinstance(status, dict)]
             if isinstance(raw_legacy_statuses, list)
@@ -660,11 +797,13 @@ class GitHubClient:
             else:
                 legacy_counts["neutral_legacy_statuses"] += 1
         concrete_legacy_status_count = sum(legacy_counts.values())
-        incomplete_collections: list[str] = []
-        if not check_runs_available:
-            incomplete_collections.append("GitHub check-runs endpoint was unavailable")
-        if not legacy_status_available:
-            incomplete_collections.append("GitHub legacy status endpoint was unavailable")
+        incomplete_collections = list(collection_notes)
+        if other_commit_run_count:
+            incomplete_collections.append("GitHub returned check runs for a different commit")
+        if legacy_status_for_other_commit:
+            incomplete_collections.append(
+                "GitHub legacy status response was for a different commit"
+            )
         if not isinstance(raw_runs, list) or malformed_check_run:
             incomplete_collections.append("GitHub check-runs response contained malformed entries")
         if not isinstance(raw_legacy_statuses, list) or malformed_legacy_status:
@@ -673,15 +812,16 @@ class GitHubClient:
             )
         categorized_check_run_count = sum(counts.values())
         check_run_total_note = _reported_total_note(
-            check_runs, "check runs", categorized_check_run_count
+            check_runs, "check runs", categorized_check_run_count + other_commit_run_count
         )
         if check_run_total_note:
             incomplete_collections.append(check_run_total_note)
-        legacy_status_total_note = _reported_total_note(
-            commit_status, "legacy statuses", concrete_legacy_status_count
-        )
-        if legacy_status_total_note:
-            incomplete_collections.append(legacy_status_total_note)
+        if not legacy_status_for_other_commit:
+            legacy_status_total_note = _reported_total_note(
+                commit_status, "legacy statuses", concrete_legacy_status_count
+            )
+            if legacy_status_total_note:
+                incomplete_collections.append(legacy_status_total_note)
 
         if counts["failing_check_runs"]:
             state = CheckState.FAILING
@@ -788,7 +928,12 @@ class GitHubClient:
             or total_commits < 0
             or total_commits > 250
             or len(comparison_commits) != total_commits
-            or any(not isinstance(item, dict) for item in comparison_files)
+            or any(
+                not isinstance(item, dict)
+                or not isinstance(item.get("filename"), str)
+                or not item["filename"]
+                for item in comparison_files
+            )
             or any(not isinstance(item, dict) for item in comparison_commits)
         ):
             raise GitHubIngestionError(mismatch)
@@ -809,7 +954,7 @@ class GitHubClient:
                 )
             )
 
-        immutable_by_path = {item.get("filename"): file_identity(item) for item in comparison_files}
+        immutable_by_path = {item["filename"]: file_identity(item) for item in comparison_files}
         mutable_by_path = {item.get("filename"): file_identity(item) for item in files.items}
         if (
             len(immutable_by_path) != len(comparison_files)
@@ -828,7 +973,9 @@ class GitHubClient:
 
     def fetch_pull_request(self, url: str) -> PullRequestSnapshot:
         owner, repository, pr_number = parse_pr_url(url)
-        root = f"/repos/{owner}/{repository}"
+        full_repository = f"{owner}/{repository}"
+        root = f"/repos/{full_repository}"
+        pr_path = f"{root}/pulls/{pr_number}"
         budget = _FetchBudget(
             max_requests=self.max_requests,
             max_pages=self.max_pagination_pages,
@@ -836,16 +983,16 @@ class GitHubClient:
             max_response_bytes=self.max_response_bytes,
             max_total_response_bytes=self.max_total_response_bytes,
         )
-        pr_response = self._get(f"{root}/pulls/{pr_number}", budget=budget)
-        self._raise_for_pr(pr_response)
-        pr_data = pr_response.json()
-        repository_visibility = self._verified_repository_visibility(
-            pr_data,
-            expected_repository=f"{owner}/{repository}",
+        pr_data, repository_visibility, base_sha, head_sha = self._read_pull_metadata(
+            self._get(pr_path, budget=budget),
+            expected_repository=full_repository,
+            expected_pr_number=pr_number,
         )
-        base = pr_data.get("base") if isinstance(pr_data, dict) else None
-        repository_data = base.get("repo") if isinstance(base, dict) else None
-        repository_id = repository_data.get("id") if isinstance(repository_data, dict) else None
+        title = pr_data.get("title", "")
+        body = pr_data.get("body")
+        if not isinstance(title, str) or (body is not None and not isinstance(body, str)):
+            raise GitHubIngestionError("GitHub returned malformed pull request metadata.")
+        repository_id = pr_data["base"]["repo"].get("id")
         verified_repository_id = (
             repository_id
             if isinstance(repository_id, int)
@@ -854,7 +1001,7 @@ class GitHubClient:
             else None
         )
 
-        files_path = f"{root}/pulls/{pr_number}/files"
+        files_path = f"{pr_path}/files"
         file_paths = {files_path}
         if verified_repository_id is not None:
             file_paths.add(f"/repositories/{verified_repository_id}/pulls/{pr_number}/files")
@@ -873,7 +1020,7 @@ class GitHubClient:
         raw_files = file_result.items[: self.max_files]
         observed_file_overflow = file_result.items[self.max_files :]
 
-        commits_path = f"{root}/pulls/{pr_number}/commits"
+        commits_path = f"{pr_path}/commits"
         commit_paths = {commits_path}
         if verified_repository_id is not None:
             commit_paths.add(f"/repositories/{verified_repository_id}/pulls/{pr_number}/commits")
@@ -900,7 +1047,6 @@ class GitHubClient:
                 raise GitHubIngestionError("GitHub returned malformed commit metadata.")
             all_commits.append(CommitInfo(sha=sha, message=message, html_url=html_url))
 
-        head_sha = pr_data["head"]["sha"]
         check_response = self._get(
             f"{root}/commits/{head_sha}/check-runs",
             params={"per_page": "100"},
@@ -911,13 +1057,13 @@ class GitHubClient:
             params={"per_page": "100"},
             budget=budget,
         )
-        check_data = check_response.json() if check_response.is_success else {}
-        status_data = status_response.json() if status_response.is_success else {}
+        check_data, check_issue = _ci_response_payload(check_response, "check-runs")
+        status_data, status_issue = _ci_response_payload(status_response, "legacy status")
 
         # The PR list endpoints can switch revisions between pages (even A→B→A).
         # Compare their retained data with GitHub's immutable base...head view.
         comparison_response = self._get(
-            f"{root}/compare/{pr_data['base']['sha']}...{head_sha}",
+            f"{root}/compare/{base_sha}...{head_sha}",
             budget=budget,
         )
         try:
@@ -929,7 +1075,7 @@ class GitHubClient:
             ) from error
         self._verify_immutable_comparison(
             comparison,
-            base_sha=pr_data["base"]["sha"],
+            base_sha=base_sha,
             files=file_result,
             commits=commit_result,
         )
@@ -964,21 +1110,31 @@ class GitHubClient:
                 continue
             if not isinstance(raw_patch, str):
                 raise GitHubIngestionError("GitHub returned malformed patch data.")
-            patch = raw_patch
-            patch_bytes = len(patch.encode("utf-8"))
-            truncated = patch_bytes > self.max_patch_bytes
-            if total_bytes + patch_bytes > self.max_total_diff_bytes:
+            encoded_patch = raw_patch.encode("utf-8")
+            truncated = len(encoded_patch) > self.max_patch_bytes
+            if truncated:
+                encoded_patch = _complete_patch_prefix(encoded_patch, self.max_patch_bytes)
+            if total_bytes + len(encoded_patch) > self.max_total_diff_bytes:
                 if filename not in skipped_files:
                     skipped_files.append(filename)
                 diff_limit_skipped_count += 1
                 ingestion_state = IngestionState.PARTIAL
                 continue
+            if not _api_patch_has_complete_hunks(
+                raw_patch, additions=item.get("additions"), deletions=item.get("deletions"),
+            ):
+                skipped_files.append(filename)
+                warnings.append(
+                    f"Patch incomplete or malformed for {filename}. The file was excluded."
+                )
+                ingestion_state = IngestionState.PARTIAL
+                continue
+            patch = raw_patch
             if truncated:
-                encoded_patch = patch.encode("utf-8")[: self.max_patch_bytes]
-                patch = encoded_patch.decode("utf-8", errors="ignore")
+                patch = encoded_patch.decode("utf-8")
                 warnings.append(f"Patch truncated for {filename}.")
                 ingestion_state = IngestionState.PARTIAL
-            total_bytes += len(patch.encode("utf-8"))
+            total_bytes += len(encoded_patch)
             files.append(
                 ChangedFile(
                     path=filename,
@@ -997,48 +1153,47 @@ class GitHubClient:
                 f"Total diff limit reached; skipped {diff_limit_skipped_count} changed files."
             )
 
+        skipped_paths = set(skipped_files)
+        skipped_previous_paths = sorted({
+            previous_path
+            for item in file_result.items
+            if item["filename"] in skipped_paths
+            and isinstance(previous_path := item.get("previous_filename"), str)
+            and previous_path
+        })
         commits = all_commits[: self.max_commits]
         ci_observation = self._check_observation(
             check_data,
             status_data,
-            check_runs_available=check_response.is_success,
-            legacy_status_available=status_response.is_success,
+            expected_head_sha=head_sha,
+            collection_notes=tuple(note for note in (check_issue, status_issue) if note),
         )
-        final_pr_response = self._get(f"{root}/pulls/{pr_number}", budget=budget)
-        self._raise_for_pr(final_pr_response)
-        try:
-            final_pr_data = final_pr_response.json()
-        except ValueError as error:
-            raise GitHubIngestionError(
-                "GitHub returned malformed final pull request metadata."
-            ) from error
-        self._verified_repository_visibility(
-            final_pr_data,
-            expected_repository=f"{owner}/{repository}",
+        _, _, final_base_sha, final_head_sha = self._read_pull_metadata(
+            self._get(pr_path, budget=budget),
+            expected_repository=full_repository,
+            expected_pr_number=pr_number,
         )
-        final_base = final_pr_data.get("base") if isinstance(final_pr_data, dict) else None
-        final_head = final_pr_data.get("head") if isinstance(final_pr_data, dict) else None
-        if not isinstance(final_base, dict) or not isinstance(final_head, dict):
-            raise GitHubIngestionError("GitHub returned malformed final pull request metadata.")
-        if final_base.get("sha") != pr_data["base"]["sha"] or final_head.get("sha") != head_sha:
+        if (final_base_sha, final_head_sha) != (base_sha, head_sha):
             raise GitHubIngestionError(
                 "Pull request head or base changed during ingestion. Retry the review."
             )
         return PullRequestSnapshot(
-            repository=f"{owner}/{repository}",
+            repository=full_repository,
             repository_visibility=repository_visibility,
             pr_number=pr_number,
-            title=pr_data.get("title", ""),
-            description=pr_data.get("body") or "",
-            html_url=pr_data.get("html_url", url),
-            base_sha=pr_data["base"]["sha"],
+            title=title,
+            description=body or "",
+            html_url=f"https://github.com/{full_repository}/pull/{pr_number}",
+            base_sha=base_sha,
             head_sha=head_sha,
             check_state=ci_observation.state,
             ci_observation=ci_observation,
             ingestion_state=ingestion_state,
             fetched_at=datetime.now(UTC),
             files=files,
+            changed_file_list_truncated=file_result.truncated,
             commits=commits,
             warnings=warnings,
             skipped_files=skipped_files,
+            skipped_previous_paths=skipped_previous_paths,
         )

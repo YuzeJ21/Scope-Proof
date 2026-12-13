@@ -100,6 +100,32 @@ def test_export_history_stdout_and_file_preserve_record(tmp_path, capsys, report
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize(
+    ("command", "report_format"),
+    [("export-history", "json"), ("export-criteria-changes", "markdown")],
+)
+def test_historical_outputs_refuse_reserved_review_record_destination(
+    tmp_path, capsys, command, report_format,
+):
+    state, store, path = saved(tmp_path)
+    before = path.read_bytes()
+    with pytest.raises(SystemExit) as error:
+        main([
+            command, state.review.review_id,
+            "--history-position", "1",
+            "--expected-state-fingerprint", store.state_fingerprint(state),
+            "--storage-dir", str(store.directory), "--format", report_format,
+            "--output", str(store.directory / "report.json"),
+        ])
+
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "reserved for saved review records" in captured.err
+    assert list(store.directory.glob("*.json")) == [path]
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("position", ["0", "-1", "2", "true", "1.0"])
 def test_export_invalid_position_no_fallback(tmp_path, capsys, position):
     state, store, _ = saved(tmp_path)

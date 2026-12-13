@@ -91,10 +91,10 @@ class FinalAcceptanceComparison(BaseModel):
     @model_validator(mode="after")
     def _shared_criteria(self) -> FinalAcceptanceComparison:
         if (
-            self.previous.repository, self.previous.pr_number,
+            self.previous.repository.casefold(), self.previous.pr_number,
             self.previous.normalized_criteria_sha256, self.previous.criterion_ids,
         ) != (
-            self.current.repository, self.current.pr_number,
+            self.current.repository.casefold(), self.current.pr_number,
             self.current.normalized_criteria_sha256, self.current.criterion_ids,
         ):
             raise ValueError("final-acceptance sides require the same repository/PR and criteria")

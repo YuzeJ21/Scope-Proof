@@ -21,6 +21,9 @@ from tests.ci_comparison_fixture import ci_comparison_inputs
 
 _MODE = "Compare with a previous CI manifest"
 _DOWNLOAD = "Download CI comparison"
+_RESUME_FILE_DOWNLOAD = "Download CI comparison file"
+_RESUME = "Resume from a saved CI comparison file"
+_RESUME_FILE_UPLOAD = "Saved CI comparison file"
 
 
 def _capture_downloads(monkeypatch, button_label):
@@ -91,8 +94,22 @@ def _ready(workbench):
     return _upload(app, previous, previous=True), storage, state, previous, current
 
 
-def _has_download(app):
-    return any(b.label == _DOWNLOAD and not b.disabled for b in app.get("download_button"))
+def _has_download(app, label=_DOWNLOAD):
+    return any(b.label == label and not b.disabled for b in app.get("download_button"))
+
+
+def _resume(app):
+    mode, = (toggle for toggle in _panel(app).get("toggle") if toggle.label == _RESUME)
+    app = mode.set_value(True).run()
+    assert not app.exception
+    return app
+
+
+def _upload_resume_file(app, payload):
+    uploader, = (u for u in _panel(app).get("file_uploader") if u.label == _RESUME_FILE_UPLOAD)
+    app = uploader.set_value(("comparison.json", payload, "application/json")).run()
+    assert not app.exception
+    return app
 
 
 def _expired(callback):
@@ -159,6 +176,7 @@ def test_stale_current_manifest_preserves_citations_and_requires_matching_upload
 
 def test_comparison_displays_effective_changes_with_original_run_citations(workbench, downloads):
     app, storage, state, previous, current = _ready(workbench)
+    assert not _panel(app).get("warning")
     table, = (t for t in _panel(app).get("table") if "Previous result" in t.value.columns)
     rows = table.value.to_dict(orient="records")
     assert [(r["Expected test"], r["Previous result"], r["Current result"],
@@ -178,6 +196,108 @@ def test_comparison_displays_effective_changes_with_original_run_citations(workb
     assert record.read_bytes() == before
     assert JsonReviewStore(storage).load(state.review.review_id) == state
     assert app.session_state["review_state"] == state
+
+
+@pytest.mark.parametrize("both_partial", [True, False])
+def test_passing_comparison_shows_unmapped_criteria_before_and_after_reopening(
+    workbench, downloads, monkeypatch, both_partial,
+):
+    files = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app, storage, state, previous, current = workbench
+    record = storage / f"{state.review.review_id}.json"
+    before = record.read_bytes()
+
+    def header_only(payload):
+        manifest = json.loads(payload)
+        manifest["expected_tests"] = {"AC-03": ["csv_header"]}
+        for run in manifest["runs"]:
+            run["outcomes"] = {"csv_header": run["outcomes"]["csv_header"]}
+        return json.dumps(manifest).encode()
+
+    if both_partial:
+        previous = header_only(previous)
+    app = _upload(_enable(_upload(app, header_only(current))), previous, previous=True)
+    expected = (
+        "Neither manifest maps a CI test to AC-01, AC-02." if both_partial else
+        "The current manifest has no CI test mapping for AC-01, AC-02."
+    )
+    assert expected in [item.value for item in _panel(app).get("warning")]
+    original_html = downloads[-1]()
+    pair = files[-1]()
+    reopened = _upload_resume_file(_resume(app), pair.encode())
+    assert expected in [item.value for item in _panel(reopened).get("warning")]
+    table, = _panel(reopened).get("table")
+    header = table.value[table.value["Current criteria"] == "AC-03"]
+    assert header["Current result"].tolist() == ["Passed"]
+    assert "Current criteria without a supplied test mapping: AC-01, AC-02." in original_html
+    assert original_html == downloads[-1]()
+    assert files[-1]() == pair
+    assert record.read_bytes() == before
+    assert reopened.session_state["review_state"] == state
+
+
+def test_previous_mapping_gap_is_distinct_from_a_current_missing_result(workbench):
+    app, _, _, previous, current = workbench
+    before = json.loads(previous)
+    del before["expected_tests"]["AC-01"]
+    after = json.loads(current)
+    for run in before["runs"] + after["runs"]:
+        run["outcomes"].pop("category_filter", None)
+    app = _upload(_enable(_upload(app, json.dumps(after).encode())),
+                  json.dumps(before).encode(), previous=True)
+    panel = _panel(app)
+    assert "The previous manifest has no CI test mapping for AC-01." in [
+        item.value for item in panel.get("caption")
+    ]
+    assert not panel.get("warning")
+    table, = (t for t in panel.get("table") if "Previous result" in t.value.columns)
+    row, = [r for r in table.value.to_dict(orient="records") if r["Current criteria"] == "AC-01"]
+    assert (row["Previous result"], row["Current result"]) == (
+        "Not mapped", "Unknown · no result supplied",
+    )
+
+
+def test_comparison_distinguishes_conflicts_from_missing_results_after_reopening(
+    workbench, downloads, monkeypatch,
+):
+    files = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app, storage, state, previous, _ = workbench
+    record = storage / f"{state.review.review_id}.json"
+    original = record.read_bytes()
+
+    def conflicting_runs(test_id):
+        manifest = json.loads(previous)
+        manifest["runs"] = [
+            {
+                "run_id": run_id, "head_sha": state.review.head_sha,
+                "source_url": f"https://ci.example.invalid/runs/{run_id}",
+                "outcomes": {test_id: outcome},
+            }
+            for run_id, outcome in (("B", "failed"), ("B-retry", "passed"))
+        ]
+        return json.dumps(manifest).encode()
+
+    def check_results(app):
+        table, = (t for t in _panel(app).get("table") if "Previous result" in t.value.columns)
+        rows = table.value.set_index("Expected test")
+        conflict = ("Unknown · conflicting results", "`B`, `B-retry`")
+        missing = ("Unknown · no result supplied", "")
+        for test, before, after in (
+            ("`category_filter`", conflict, missing), ("`csv_header`", missing, conflict),
+        ):
+            row = rows.loc[test]
+            assert (row["Previous result"], row["Previous runs"]) == before
+            assert (row["Current result"], row["Current runs"]) == after
+
+    app = _enable(_upload(app, conflicting_runs("csv_header")))
+    app = _upload(app, conflicting_runs("category_filter"), previous=True)
+    check_results(app)
+    html, pair = downloads[-1](), files[-1]()
+    reopened = _upload_resume_file(_resume(app), pair.encode())
+    check_results(reopened)
+    assert downloads[-1]() == html
+    assert files[-1]() == pair
+    assert record.read_bytes() == original
 
 
 def test_run_outcome_changes_are_visible_when_effective_test_result_is_retained(workbench):
@@ -266,7 +386,9 @@ def test_upload_byte_drift_is_checked_before_and_after_rendering(
 ):
     from apps.web import ci_comparison
 
-    _ready(workbench)
+    snapshots = _capture_downloads(monkeypatch, "Download CI snapshot")
+    files = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    _, _, state, previous, current = _ready(workbench)
     label = "Previous CI status manifest" if which == "previous" else "CI status manifest"
     uploaded = live_uploads[label]
 
@@ -286,6 +408,54 @@ def test_upload_byte_drift_is_checked_before_and_after_rendering(
     else:
         drift()
     _expired(downloads[-1])
+    uploaded.truncate(len(previous if which == "previous" else current))
+    _expired(files[-1])
+    if which == "previous":
+        assert state.review.head_sha in snapshots[-1]()
+    else:
+        _expired(snapshots[-1])
+
+
+@pytest.mark.parametrize("when", ["before", "during", "closed"])
+def test_manual_snapshot_invalidates_all_downloads_using_that_current_input(
+    workbench, downloads, live_uploads, monkeypatch, when,
+):
+    from apps.web import ci_status
+
+    snapshots = _capture_downloads(monkeypatch, "Download CI snapshot")
+    files = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app, _, state, _, current = _ready(workbench)
+    snapshot, comparison, saved_pair = snapshots[-1], downloads[-1], files[-1]
+    uploaded = live_uploads["CI status manifest"]
+    assert state.review.head_sha in snapshot()
+
+    def change():
+        uploaded.seek(0, 2)
+        uploaded.write(b"\n")
+
+    with monkeypatch.context() as patch:
+        if when == "during":
+            export = ci_status.export_ci_status_snapshot_html
+
+            def change_after_render(value):
+                html = export(value)
+                change()
+                return html
+
+            patch.setattr(ci_status, "export_ci_status_snapshot_html", change_after_render)
+        elif when == "closed":
+            uploaded.close()
+        else:
+            change()
+        _expired(snapshot)
+    if not uploaded.closed:
+        uploaded.truncate(len(current))
+    _expired(snapshot)
+    _expired(comparison)
+    _expired(saved_pair)
+    _upload(app, current)
+    assert state.review.head_sha in snapshots[-1]()
+    _expired(snapshot)
 
 
 @pytest.mark.parametrize("during", [False, True])
@@ -294,6 +464,8 @@ def test_configured_current_input_is_rechecked_without_changing_saved_review(
 ):
     from apps.web import ci_comparison
 
+    snapshots = _capture_downloads(monkeypatch, "Download CI snapshot")
+    files = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
     app, storage, state, previous, current = workbench
     handoff = (tmp_path / "manifests").resolve()
     handoff.mkdir()
@@ -325,11 +497,17 @@ def test_configured_current_input_is_rechecked_without_changing_saved_review(
     else:
         path.write_bytes(current + b"\n")
     _expired(old)
+    path.write_bytes(current)
+    _expired(files[-1])
+    _expired(snapshots[-1])
     assert record.read_bytes() == before
 
 
-def test_saved_record_change_blocks_captured_comparison(workbench, downloads):
+def test_saved_record_change_blocks_captured_comparison(workbench, downloads, monkeypatch):
+    files = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
     _, storage, state, _, _ = _ready(workbench)
+    record = storage / f"{state.review.review_id}.json"
+    before = record.read_bytes()
     JsonReviewStore(storage).mutate(
         state.review.review_id,
         lambda saved: append_resolution(saved, ResolutionEvent(
@@ -338,6 +516,9 @@ def test_saved_record_change_blocks_captured_comparison(workbench, downloads):
             reviewer="Constructed reviewer",
         )),
     )
+    _expired(downloads[-1])
+    record.write_bytes(before)
+    _expired(files[-1])
     _expired(downloads[-1])
 
 
@@ -454,3 +635,159 @@ def test_manual_current_selection_does_not_keep_following_configured_input(
     _expired(configured)
     path.unlink()
     assert sha256(current + b"\n").hexdigest() in downloads[-1]()
+
+
+def test_saved_comparison_reopens_from_one_file_in_a_new_session(workbench, downloads, monkeypatch):
+    continuation_downloads = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    _, storage, state, previous, current = _ready(workbench)
+    original_comparison = downloads[-1]()
+    continuation = continuation_downloads[-1]()
+    record = storage / f"{state.review.review_id}.json"
+    before = record.read_bytes()
+    identity = json.loads(continuation)
+    assert identity["review"]["review_id"] == state.review.review_id
+    assert identity["previous"]["sha256"] == sha256(previous).hexdigest()
+    assert identity["current"]["sha256"] == sha256(current).hexdigest()
+
+    reopened = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    reopened = _reopen(reopened, state.review.review_id)
+    assert not _has_download(reopened)
+    resumed = _resume(reopened)
+    assert [u.label for u in _panel(resumed).get("file_uploader")] == [_RESUME_FILE_UPLOAD]
+    assert not _has_download(resumed)
+    resumed = _upload_resume_file(resumed, continuation.encode())
+    assert _has_download(resumed)
+    assert _has_download(resumed, _RESUME_FILE_DOWNLOAD)
+    assert downloads[-1]() == original_comparison
+    assert continuation_downloads[-1]() == continuation
+    assert record.read_bytes() == before
+    assert resumed.session_state["review_state"] == state
+
+
+def test_ci_comparison_file_requires_a_local_save(workbench, downloads, monkeypatch):
+    continuation_downloads = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app, storage, state, _, _ = _ready(workbench)
+    review_id = state.review.review_id
+    store = JsonReviewStore(storage)
+    original_html = downloads[-1]()
+    original_download = continuation_downloads[-1]
+    original_file = original_download()
+
+    record = storage / f"{review_id}.json"
+    original_record = record.read_bytes()
+    retired_record = record.rename(storage.parent / "previous-review.json")
+    _expired(original_download)
+    app = app.run()
+
+    assert not app.exception
+    with pytest.raises(FileNotFoundError):
+        store.load(review_id)
+    assert retired_record.read_bytes() == original_record
+    assert app.session_state["review_state"] == state
+    assert _has_download(app)
+    assert downloads[-1]() == original_html
+    assert not _has_download(app, _RESUME_FILE_DOWNLOAD)
+    assert any(
+        caption.value.startswith("Save this review locally to download a CI comparison file")
+        for caption in _panel(app).get("caption")
+    )
+
+    app = app.button(key="save_review").click().run()
+    assert not app.exception
+    assert store.load(review_id) == state
+    assert _has_download(app, _RESUME_FILE_DOWNLOAD)
+    saved_file = continuation_downloads[-1]()
+    assert saved_file == original_file
+    _expired(original_download)
+
+    reopened = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    reopened = _reopen(reopened, review_id)
+    resumed = _upload_resume_file(_resume(reopened), saved_file.encode())
+    assert _has_download(resumed)
+    assert downloads[-1]() == original_html
+    assert store.load(review_id) == state
+
+
+@pytest.mark.parametrize("invalid", ["malformed", "other-review"])
+def test_resume_mode_refuses_invalid_replacement_and_expires_downloads(
+    workbench, downloads, monkeypatch, invalid,
+):
+    continuation_downloads = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app, _, _, _, _ = _ready(workbench)
+    manual_html = downloads[-1]
+    manual_file = continuation_downloads[-1]
+    raw = manual_file().encode()
+    app = _resume(app)
+    _expired(manual_html)
+    _expired(manual_file)
+    app = _upload_resume_file(app, raw)
+    resumed_html, resumed_file = downloads[-1], continuation_downloads[-1]
+    if invalid == "other-review":
+        value = json.loads(raw)
+        value["review"]["review_id"] = "00000000-0000-4000-8000-000000000001"
+        raw = json.dumps(value).encode()
+    else:
+        raw = b"{"
+    app = _upload_resume_file(app, raw)
+    assert any("saved CI comparison file is invalid" in error.value for error in app.error)
+    assert not _has_download(app)
+    assert not _has_download(app, _RESUME_FILE_DOWNLOAD)
+    _expired(resumed_html)
+    _expired(resumed_file)
+
+
+def test_pending_review_draft_prevents_reattachment_and_retires_downloads(
+    workbench, downloads, monkeypatch,
+):
+    continuation_downloads = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app, storage, state, _, _ = _ready(workbench)
+    record = storage / f"{state.review.review_id}.json"
+    before = record.read_bytes()
+    raw = continuation_downloads[-1]().encode()
+    app = _upload_resume_file(_resume(app), raw)
+    resumed_html, resumed_file = downloads[-1], continuation_downloads[-1]
+    app = app.text_input(key="criterion_text_AC-01").set_value("Unsubmitted edit").run()
+    assert not app.exception
+    assert not _panel(app).get("file_uploader")
+    assert not _has_download(app)
+    assert not _has_download(app, _RESUME_FILE_DOWNLOAD)
+    _expired(resumed_html)
+    _expired(resumed_file)
+    app = app.button(key="discard_criteria_draft").click().run()
+    assert not _has_download(app)
+    assert _has_download(_upload_resume_file(app, raw))
+    _expired(resumed_html)
+    _expired(resumed_file)
+    assert record.read_bytes() == before
+
+
+@pytest.mark.parametrize("during", [False, True])
+def test_resumed_upload_byte_drift_is_checked_before_and_after_rendering(
+    workbench, downloads, live_uploads, monkeypatch, during,
+):
+    from apps.web import ci_comparison
+
+    continuation_downloads = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app, _, _, _, _ = _ready(workbench)
+    raw = continuation_downloads[-1]().encode()
+    _upload_resume_file(_resume(app), raw)
+    uploaded = live_uploads[_RESUME_FILE_UPLOAD]
+
+    def drift():
+        uploaded.seek(0, 2)
+        uploaded.write(b"\n")
+
+    if during:
+        export = ci_comparison.export_ci_comparison_html
+
+        def change_after_render(comparison):
+            html = export(comparison)
+            drift()
+            return html
+
+        monkeypatch.setattr(ci_comparison, "export_ci_comparison_html", change_after_render)
+    else:
+        drift()
+    _expired(downloads[-1])
+    uploaded.truncate(len(raw))
+    _expired(continuation_downloads[-1])

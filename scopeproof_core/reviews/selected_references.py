@@ -20,7 +20,10 @@ from pydantic import (
 )
 
 from scopeproof_core.gates.validation import validated_review_state
-from scopeproof_core.retrieval.engine import classify_changed_path_evidence_type
+from scopeproof_core.retrieval.engine import (
+    classify_changed_path_evidence_type,
+    eligible_unchanged_candidate_paths,
+)
 from scopeproof_core.schemas.models import (
     MAX_REFERENCE_LINE_BYTES,
     MAX_REVIEWER_SELECTED_REFERENCES,
@@ -225,17 +228,6 @@ def _eligible_reference_lines(
 ) -> Iterator[SelectableReferenceLine]:
     """Apply the same source policy to discovery, pages, legacy views and saves."""
     state, snapshot = _validated_context(state, snapshot)
-    unchanged = [
-        RetrievedFile.model_validate(item.model_dump(mode="python"))
-        for item in unchanged_files or []
-    ]
-    assert state.review.changed_file_inventory is not None
-    blocked_paths = {
-        *state.review.skipped_files,
-        *snapshot.skipped_files,
-        *(item.path for item in snapshot.files),
-        *(item.previous_path for item in snapshot.files if item.previous_path is not None),
-    }
     for file in sorted(snapshot.files, key=lambda item: item.path):
         if source is not None and source != (EvidenceSourceScope.CHANGED_FILE, file.path):
             continue
@@ -267,14 +259,22 @@ def _eligible_reference_lines(
             if selected is not None:
                 yield selected
 
+    if snapshot.changed_file_list_truncated:
+        return
+    unchanged = [
+        RetrievedFile.model_validate(item.model_dump(mode="python"))
+        for item in unchanged_files or []
+    ]
     unchanged_path_counts = Counter(file.path for file in unchanged)
+    eligible_paths = set(eligible_unchanged_candidate_paths(snapshot, unchanged_path_counts))
+    eligible_paths.difference_update(state.review.skipped_files)
     for file in sorted(unchanged, key=lambda item: item.path):
         if source is not None and source != (EvidenceSourceScope.UNCHANGED_CANDIDATE, file.path):
             continue
         if (
             file.source_scope is not EvidenceSourceScope.UNCHANGED_CANDIDATE
             or file.commit_sha != state.review.head_sha
-            or file.path in blocked_paths
+            or file.path not in eligible_paths
             or unchanged_path_counts[file.path] != 1
         ):
             continue

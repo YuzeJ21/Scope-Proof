@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -2109,6 +2110,82 @@ def test_review_save_size_limit_matches_written_bytes_with_windows_newlines(
 
     assert len(path.read_bytes()) == expected_size
     assert store.load(state.review.review_id) == state
+
+
+@pytest.mark.parametrize("failure_point", ["write", "replace"])
+def test_review_save_cleans_failed_stage_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_point: str,
+) -> None:
+    store = JsonReviewStore(tmp_path)
+    state = review_state()
+    updated = revise_criteria(state, state.criteria_revision.criteria, "Revised requirements")
+    path = store.save(state)
+    original_bytes = path.read_bytes()
+    original_entries = set(tmp_path.iterdir())
+    fingerprint = store.state_fingerprint(state)
+    original_tempfile = json_store_module.tempfile.NamedTemporaryFile
+    save_error = OSError(f"simulated save {failure_point} failure")
+
+    @contextmanager
+    def fail_after_partial_write(*args, **kwargs):
+        with original_tempfile(*args, **kwargs) as handle:
+            original_write = handle.write
+
+            def write_partial(payload: bytes) -> int:
+                original_write(payload[: len(payload) // 2])
+                raise save_error
+
+            handle.write = write_partial
+            yield handle
+
+    def fail_before_replace(staged: Path, target: Path) -> Path:
+        assert target == path and staged.read_bytes() != original_bytes
+        raise save_error
+
+    with monkeypatch.context() as fault:
+        if failure_point == "write":
+            fault.setattr(
+                json_store_module.tempfile, "NamedTemporaryFile", fail_after_partial_write,
+            )
+        else:
+            fault.setattr(Path, "replace", fail_before_replace)
+        with pytest.raises(OSError) as raised:
+            store.save(updated, expected_fingerprint=fingerprint)
+
+    assert raised.value is save_error
+    assert path.read_bytes() == original_bytes
+    assert store.load(state.review.review_id) == state
+    assert set(tmp_path.iterdir()) == original_entries
+
+    assert store.save(updated, expected_fingerprint=fingerprint) == path
+    assert store.load(state.review.review_id) == updated
+    assert set(tmp_path.iterdir()) == original_entries
+
+
+def test_review_save_preserves_publication_when_replace_then_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = JsonReviewStore(tmp_path)
+    state = review_state()
+    updated = revise_criteria(state, state.criteria_revision.criteria, "Revised requirements")
+    path = store.save(state)
+    original_entries = set(tmp_path.iterdir())
+    original_replace = Path.replace
+    save_error = OSError("simulated exception after atomic replacement")
+
+    def fail_after_replace(staged: Path, target: Path) -> Path:
+        assert target == path
+        original_replace(staged, target)
+        raise save_error
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "replace", fail_after_replace)
+        with pytest.raises(OSError) as raised:
+            store.save(updated, expected_fingerprint=store.state_fingerprint(state))
+
+    assert raised.value is save_error
+    assert store.load(state.review.review_id) == updated
+    assert set(tmp_path.iterdir()) == original_entries
 
 
 def test_review_id_cannot_escape_store_directory(tmp_path: Path) -> None:

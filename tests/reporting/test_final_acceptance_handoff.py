@@ -1,3 +1,6 @@
+import csv
+import io
+import json
 from pathlib import Path
 
 import pytest
@@ -90,6 +93,15 @@ def test_full_state_handoff_explains_legacy_e3_below_e4(tmp_path: Path, accepted
     original = record.read_bytes()
     saved = store.load(state.review.review_id)
     structured_exports = (export_json(saved), export_csv(saved))
+    row, = csv.DictReader(io.StringIO(structured_exports[1]))
+    assert row["criterion_id"] == "AC-01"
+    assert row["verdict"] == expected_verdict.value
+    assert json.loads(row["recorded_final_acceptance"]) is accepted
+    assert json.loads(row["gate_reason_codes"]) == state.bundle.gate.reason_codes
+    assert json.loads(row["manual_verification_gap"]) == {
+        "recorded_evidence_level": "E3",
+        "required_evidence_level": "E4",
+    }
 
     markdown = export_markdown(saved)
     html = export_html(saved)
@@ -112,6 +124,26 @@ def test_full_state_handoff_explains_legacy_e3_below_e4(tmp_path: Path, accepted
     assert (export_json(saved), export_csv(saved)) == structured_exports
     assert store.load(state.review.review_id) == saved == state
     assert record.read_bytes() == original
+
+
+def test_csv_manual_verification_gap_ignores_superseded_evidence() -> None:
+    old = _previous_policy_record(accepted=False)
+    updated = append_resolution(
+        old,
+        ResolutionEvent(
+            criterion_id="AC-01", decision=HumanDecision.ACCEPTED,
+            reviewer="Fixture reviewer",
+            comment="Reviewed the retained E3 observation and accepted the limitation.",
+        ),
+    )
+    assert old.bundle is not None and updated.bundle is not None
+    assert updated.bundle.runtime_evidence == old.bundle.runtime_evidence
+    assert updated.resolution_events[:-1] == old.resolution_events
+
+    row, = csv.DictReader(io.StringIO(export_csv(updated)))
+    assert row["criterion_id"] == "AC-01"
+    assert row["human_decision"] == "accepted"
+    assert json.loads(row["manual_verification_gap"]) is None
 
 
 def test_full_state_handoff_explains_revocation_before_replacing_unlinked_verification() -> None:
@@ -180,4 +212,39 @@ def test_bare_bundle_and_historical_handoff_exclude_current_prerequisites(tmp_pa
         assert "Final Acceptance Prerequisites" not in export
         assert "Final Acceptance Guidance" not in export
         assert "Revoke recorded final acceptance" not in export
+    assert record.read_bytes() == original
+
+
+@pytest.mark.parametrize("recorded_acceptance", [False, True])
+def test_historical_conditional_status_shows_recorded_final_acceptance(
+    tmp_path: Path, recorded_acceptance: bool,
+) -> None:
+    state = append_resolution(
+        scope_state(),
+        ResolutionEvent(
+            criterion_id="AC-01", decision=HumanDecision.ACCEPTED_EXCEPTION,
+            reviewer="Fixture reviewer", comment="Reviewed the CSV candidate with an exception.",
+        ),
+    )
+    state = append_file_scope_decision(state, scope_decision(state))
+    if recorded_acceptance:
+        state = append_resolution(state, ResolutionEvent(final_acceptance=True))
+    assert state.bundle is not None
+    assert state.bundle.gate.verdict is GateVerdict.CONDITIONAL
+    state = revise_criteria(
+        state, [Criterion(criterion_id="AC-01", text="Export filtered CSV")],
+        "Export filtered CSV",
+    )
+    assert not state.review.final_acceptance
+    store = JsonReviewStore(tmp_path / "reviews")
+    record = store.save(state)
+    original = record.read_bytes()
+
+    with locked_historical_analysis(store, prepare_historical_analysis(store, state, 0)) as report:
+        assert report.analysis.review.final_acceptance is recorded_acceptance
+        historical = export_historical_markdown(report)
+
+    assert "Historical review status (installed policy):** Accepted with exceptions" in historical
+    assert f"- Recorded final acceptance: {'Yes' if recorded_acceptance else 'No'}" in historical
+    assert "Final Acceptance Guidance" not in historical
     assert record.read_bytes() == original

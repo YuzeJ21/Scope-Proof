@@ -60,6 +60,10 @@ _CHECK_ACCEPTANCE_BLOCKERS = {
     CheckState.PENDING: FinalAcceptanceBlocker.CHECKS_PENDING,
     CheckState.UNAVAILABLE: FinalAcceptanceBlocker.CHECKS_UNAVAILABLE,
 }
+REVOKE_BEFORE_CRITERION_WRITE = (
+    "Revoke final acceptance before changing a criterion decision "
+    "or recording external verification."
+)
 
 
 def _validated_state(state: ReviewState) -> ReviewState:
@@ -329,20 +333,7 @@ def append_resolution(state: ReviewState, event: ResolutionEvent) -> ReviewState
             "manual verification must be recorded with append_external_verification"
         )
     if event.criterion_id is not None and state.review.final_acceptance:
-        active_resolutions = {
-            resolution.criterion_id: resolution
-            for resolution in current_resolutions(
-                state.resolution_events, state.criteria_revision.number
-            )
-        }
-        current_resolution = active_resolutions.get(event.criterion_id)
-        if (
-            current_resolution is not None
-            and current_resolution.decision is HumanDecision.MANUALLY_VERIFIED
-        ):
-            raise ValueError(
-                "final acceptance must be revoked before replacing manual verification"
-            )
+        raise ValueError(REVOKE_BEFORE_CRITERION_WRITE)
     if event.final_acceptance is True and not can_record_final_acceptance(state):
         below_required = below_required_manual_verification_ids(state.bundle)
         if below_required:
@@ -514,6 +505,8 @@ def append_external_verification(
     event = ResolutionEvent.model_validate(event.model_dump())
     if state.bundle is None:
         raise ValueError("Run a confirmed analysis before recording external verification")
+    if state.review.final_acceptance:
+        raise ValueError(REVOKE_BEFORE_CRITERION_WRITE)
     if evidence.runtime_evidence_id is None:
         raise ValueError("runtime evidence must include the active review identity")
     if (
@@ -559,22 +552,6 @@ def append_external_verification(
         raise ValueError("runtime evidence ID must be unique")
     if any(existing.event_id == event.event_id for existing in state.resolution_events):
         raise ValueError("resolution event ID must be unique")
-    active_resolutions = {
-        resolution.criterion_id: resolution
-        for resolution in current_resolutions(
-            state.resolution_events, state.criteria_revision.number
-        )
-    }
-    current_resolution = active_resolutions.get(evidence.criterion_id)
-    if (
-        state.review.final_acceptance
-        and current_resolution is not None
-        and current_resolution.decision is HumanDecision.MANUALLY_VERIFIED
-    ):
-        raise ValueError(
-            "final acceptance must be revoked before replacing manual verification"
-        )
-
     bound_event = ResolutionEvent.model_validate(
         {
             **event.model_dump(),
