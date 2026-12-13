@@ -88,6 +88,41 @@ def test_blind_ranges_label_the_complete_verified_universe(tmp_path):
     assert [item.reason for item in annotation] == ["unrelated_candidate", "test_intent_candidate"]
 
 
+def test_implementation_patch_with_a_test_file_blocks_the_entire_projection():
+    case = _fixture_case()
+    patch = _changed("src/example.py") + _changed("tests/test_example.py")
+    projection, parsed = evidence._project_case(case, _fixture_row(case, patch=patch))
+    assert projection.blocked_reason == "implementation patch contains a test path"
+    assert not projection.required_files and not parsed
+
+
+def test_verified_test_line_cannot_be_rebound_to_an_implementation_patch(tmp_path):
+    path = "tests/test_example.py"
+    verified = _verified_test_lines(tmp_path, path)
+    projection = verified.projection.model_dump()
+    projection["required_files"][0]["stream"] = evidence.R002DiffStream.PATCH
+    with pytest.raises(ValidationError, match="implementation patch contains a test path"):
+        evidence.R003EvidenceProjection.model_validate(projection)
+    line = verified.lines[-1].model_dump()
+    line.update(stream=evidence.R002DiffStream.PATCH, hunk_id=f"patch:{path}:H1")
+    with pytest.raises(ValidationError, match="implementation patch contains a test path"):
+        evidence.R003VerifiedLine.model_validate(line)
+
+
+@pytest.mark.parametrize("reason", ["direct_static_candidate", "unrelated_candidate"])
+def test_standalone_label_refuses_test_paths_in_the_implementation_stream(tmp_path, reason):
+    path = "tests/test_example.py"
+    verified = _verified_test_lines(tmp_path, path)
+    line = verified.lines[-1].model_copy(update={
+        "stream": evidence.R002DiffStream.PATCH, "hunk_id": f"patch:{path}:H1",
+    })
+    with pytest.raises(ValidationError, match="implementation patch contains a test path"):
+        labels.R003CandidateLabel(
+            case_id="R003-001", line=line, relevant=reason == "direct_static_candidate",
+            reason=reason, evidence_type=evidence.EvidenceType.TEST,
+        )
+
+
 @pytest.mark.parametrize("wrong_range", ["overlap", "outside", "wrong_stream", "support"])
 def test_blind_ranges_refuse_invalid_or_promoted_lines(tmp_path, wrong_range):
     path = "sphinx/testing/util.py" if wrong_range == "support" else "tests/test_example.py"

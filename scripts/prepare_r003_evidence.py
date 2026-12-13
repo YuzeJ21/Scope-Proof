@@ -66,7 +66,16 @@ _Role = Literal["candidate", "test_support_context"]
 _SUPPORT = ("R003-017", "sphinx-doc/sphinx", "sphinx/testing/util.py")
 
 
+def _reject_test_path_in_patch(stream: R002DiffStream, path: str) -> None:
+    if (
+        stream is R002DiffStream.PATCH
+        and classify_changed_path_evidence_type(path) is EvidenceType.TEST
+    ):
+        raise ValueError("implementation patch contains a test path")
+
+
 def _file_role(case: R003CohortCase, stream: R002DiffStream, path: str) -> _Role:
+    _reject_test_path_in_patch(stream, path)
     if (
         stream is R002DiffStream.TEST_PATCH
         and classify_changed_path_evidence_type(path) is not EvidenceType.TEST
@@ -134,6 +143,12 @@ class R003HeadIndex(R002StrictModel):
 
 class R003VerifiedLine(R002VerifiedLine):
     role: _Role
+
+    @model_validator(mode="after")
+    def check_patch_path(self) -> Self:
+        # A standalone blind label embeds the line without its file projection.
+        _reject_test_path_in_patch(self.stream, self.path)
+        return self
 
 
 class R003VerifiedCase(R002StrictModel):
