@@ -12,7 +12,7 @@ from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Literal, Self
 
-from pydantic import Field, ValidationError, model_validator
+from pydantic import Field, model_validator
 
 from scopeproof_core.cli import _read_bounded_regular_file
 from scopeproof_core.evals.r002_models import (
@@ -30,7 +30,13 @@ from scopeproof_core.evals.r002_models import (
 from scopeproof_core.evals.r002_source import _validate_parquet_container
 from scopeproof_core.schemas.models import GITHUB_REPOSITORY_PATTERN
 from scopeproof_core.storage.atomic_files import atomic_create_text
-from scripts.prepare_r003_cohort import _R002_MANIFEST, R003CohortManifest, _canonical_path
+from scripts.prepare_r003_cohort import (
+    _R002_MANIFEST,
+    _STATEMENT_LIMIT,
+    R003CohortManifest,
+    _canonical_path,
+    _Instance,
+)
 from scripts.review_r003_criteria import _MIB, _R003, _read_canonical
 
 _EXTENSIONS = frozenset({
@@ -47,11 +53,17 @@ _COLUMNS = ("repo", "instance_id", "base_commit", "problem_statement")
 
 class ExactPathCase(R002StrictModel):
     repository: str = Field(pattern=GITHUB_REPOSITORY_PATTERN, max_length=140)
-    instance_id: str = Field(min_length=4, max_length=150)
+    instance_id: _Instance = Field(max_length=150)
     dataset_base_commit: GitSha
     declared_path: R002LogicalPath
     declared_path_span: R002SourceSpan
     problem_statement_sha256: Sha256
+
+    @model_validator(mode="after")
+    def bind_identity(self) -> Self:
+        if self.instance_id.rpartition("-")[0] != self.repository.replace("/", "__"):
+            raise ValueError("source repository differs from the instance ID")
+        return self
 
 
 class ExactPathPreselection(R002StrictModel):
@@ -143,12 +155,15 @@ def declared_path(
     return next(iter(paths.items()))
 
 
-def _select(parquet_path: Path) -> ExactPathPreselection:
+def select_statements(
+    parquet_path: Path, *, manifest: Path,
+) -> tuple[ExactPathPreselection, dict[str, str]]:
+    """Reproduce the preselection and keep only its issue statements in memory."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     r002 = load_source_manifest(_R002_MANIFEST)
-    r003 = _read_canonical(_R003 / "source-manifest.json", R003CohortManifest, limit=_MIB)
+    r003 = _read_canonical(manifest, R003CohortManifest, limit=_MIB)
     excluded = {item.instance_id for pack in (r002, r003) for item in pack.cases}
     r002_digest = canonical_sha256(r002)
     if r003.source != r002.source or r003.excluded_r002_manifest_sha256 != r002_digest:
@@ -157,10 +172,29 @@ def _select(parquet_path: Path) -> ExactPathPreselection:
         _canonical_path(parquet_path), max_bytes=r002.source.byte_length, label="pinned dataset",
     )
     parquet = _validate_parquet_container(BytesIO(raw), r002.source, pa=pa, pq=pq)
-    rows = parquet.read(columns=list(_COLUMNS)).to_pylist()
-    instances = {row["instance_id"] for row in rows}
-    if len(instances) != 500 or len(excluded) != 40 or not excluded <= instances:
+    try:
+        rows = parquet.read(columns=list(_COLUMNS)).to_pylist()
+    except Exception:
+        raise R002SourceError("parquet_schema_mismatch") from None
+    if any(
+        not all(isinstance(row[key], str) for key in _COLUMNS)
+        or not 0 < len(row["problem_statement"].encode()) <= _STATEMENT_LIMIT
+        for row in rows
+    ):
+        raise ValueError("invalid identity or statement in the pinned population")
+    statements = {row["instance_id"]: row["problem_statement"] for row in rows}
+    if len(rows) != 500 or len(statements) != len(rows) or len(excluded) != 40:
         raise ValueError("the pinned population or its exclusions differ")
+    for case in (*r002.cases, *r003.cases):
+        row = rows[case.row_index]
+        digest = sha256(row["problem_statement"].encode()).hexdigest()
+        if (
+            row["instance_id"] != case.instance_id
+            or row["repo"] != case.repository
+            or row["base_commit"] != case.dataset_base_commit
+            or digest != case.problem_statement_sha256
+        ):
+            raise ValueError("an excluded case differs from its pinned source row")
     eligible = []
     for row in rows:
         instance = row["instance_id"]
@@ -190,28 +224,36 @@ def _select(parquet_path: Path) -> ExactPathPreselection:
         selected.append(case)
         if len(selected) == _LIMIT:
             break
-    return ExactPathPreselection(
+    selection = ExactPathPreselection(
         source_sha256=r002.source.sha256,
         excluded_r002_sha256=r002_digest,
         excluded_r003_sha256=canonical_sha256(r003),
         eligible_rows=len(eligible),
         selected=tuple(selected),
     )
+    return selection, {case.instance_id: statements[case.instance_id] for case in selected}
+
+
+def _select(parquet_path: Path) -> ExactPathPreselection:
+    return select_statements(parquet_path, manifest=_R003 / "source-manifest.json")[0]
+
+
+class _SelectionParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        self.exit(2, "Invalid preselection arguments. Use --help for supported options.\n")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _SelectionParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--parquet", type=Path, required=True)
+    parser.add_argument("--manifest", type=Path, default=_R003 / "source-manifest.json")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        selection = _select(args.parquet)
+        selection, _ = select_statements(args.parquet, manifest=args.manifest)
         atomic_create_text(_canonical_path(args.output), canonical_json_bytes(selection).decode())
-    except ValidationError:
-        print("Exact-path preselection refused invalid source records.", file=sys.stderr)
-        return 2
-    except (OSError, ValueError, R002SourceError) as error:
-        print(f"Exact-path preselection refused the input. {error}", file=sys.stderr)
+    except (OSError, ValueError, R002SourceError):
+        print("Could not verify the pinned inputs or create the preselection.", file=sys.stderr)
         return 2
     print(
         f"Found {selection.eligible_rows} eligible rows and selected "
