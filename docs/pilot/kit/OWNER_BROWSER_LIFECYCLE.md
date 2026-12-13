@@ -20,13 +20,12 @@ shasum -a 256 -c SHA256SUMS.txt
 PILOT_PYTHON=python3
 "$PILOT_PYTHON" --version
 PILOT_ROOT="$HOME/ScopeProofPilot"
-"$PILOT_PYTHON" scripts/prepare_owner_pilot.py --preflight \
-  --root "$PILOT_ROOT" \
-  --wheel "$PWD/artifacts/scopeproof-0.2.10.dev0-py3-none-any.whl" \
-  --packet "$PWD/artifacts/constructed-ci-walkthrough.zip"
+"$PILOT_PYTHON" scripts/prepare_owner_pilot.py --preflight --root "$PILOT_ROOT"
 ```
 
-Use the owner-selected canonical absolute path if it differs from the default.
+The helper checks the installer and Build B packet in the kit’s `artifacts`
+directory. Keep the extracted kit together. Use the owner-selected canonical
+absolute path for the pilot root if it differs from the default.
 The first preflight reports a pending TLS method when none is supplied. Carry
 the chosen TLS flags into a second preflight before running the matching setup
 command below.
@@ -36,9 +35,7 @@ change, run this setup command in the same Terminal.
 
 ```sh
 "$PILOT_PYTHON" scripts/prepare_owner_pilot.py --root "$PILOT_ROOT" \
-  --tls-method mkcert --approve-local-trust \
-  --wheel "$PWD/artifacts/scopeproof-0.2.10.dev0-py3-none-any.whl" \
-  --packet "$PWD/artifacts/constructed-ci-walkthrough.zip"
+  --tls-method mkcert --approve-local-trust
 ```
 
 For an existing owner-approved trusted localhost certificate, substitute the
@@ -48,9 +45,7 @@ real absolute certificate and private-key paths in this alternative command.
 "$PILOT_PYTHON" scripts/prepare_owner_pilot.py --root "$PILOT_ROOT" \
   --tls-method provided \
   --certificate /absolute/path/to/localhost-cert.pem \
-  --private-key /absolute/path/to/localhost-key.pem \
-  --wheel "$PWD/artifacts/scopeproof-0.2.10.dev0-py3-none-any.whl" \
-  --packet "$PWD/artifacts/constructed-ci-walkthrough.zip"
+  --private-key /absolute/path/to/localhost-key.pem
 ```
 
 Use the hidden Terminal prompt for the new password. The normal browser

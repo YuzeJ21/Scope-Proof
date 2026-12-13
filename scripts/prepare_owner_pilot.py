@@ -25,6 +25,12 @@ DEFAULT_WHEEL = (
     REPOSITORY / "dist/owner-pilot-browser-candidate/scopeproof-0.2.10.dev0-py3-none-any.whl"
 )
 DEFAULT_PACKET = REPOSITORY / "docs/examples/ci-handoff/reader/constructed-ci-walkthrough.zip"
+# An extracted kit has its own inventory and guide. Resolve both inputs together
+# relative to this script, even if a bundled file is missing or the caller moved.
+if all((REPOSITORY / name).is_file() for name in ("SHA256SUMS.txt", "OWNER_BROWSER_LIFECYCLE.md")):
+    DEFAULT_WHEEL = REPOSITORY / "artifacts" / DEFAULT_WHEEL.name
+    DEFAULT_PACKET = REPOSITORY / "artifacts" / DEFAULT_PACKET.name
+
 PACKET_SHA256 = "827679498935d839be05ac14dd3382b186daefa9b4936853122cc33a31ba8582"
 # These installers share a filename. Only the original Build B report omits the revision.
 LEGACY_WHEEL_SHA256 = "f0e0a8d799bc0a52aabfe033ba4693252e3a1984ee2df233bfbe02d2377e072b"
