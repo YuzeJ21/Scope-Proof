@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import re
+import shutil
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 
 from pydantic import ValidationError
 
@@ -17,7 +20,13 @@ from apps.pilot.config import (
     load_config,
     pilot_review_ids,
 )
-from scopeproof_core.storage.atomic_files import atomic_create_text, read_text_no_follow
+from scopeproof_core.storage.atomic_files import (
+    UnsafeAtomicPath,
+    _assert_directory_identity,
+    _directory_identity,
+    atomic_create_text,
+    read_text_no_follow,
+)
 from scripts import prepare_owner_pilot as setup
 from scripts.verify_owner_recovery import (
     _ARCHIVE,
@@ -36,6 +45,23 @@ def _require_original(path: Path, expected: bytes) -> None:
     actual = read_text_no_follow(path, max_bytes=len(expected), preserve_newlines=True)
     if actual.encode() != expected:
         raise ValueError(f"{path.name} differs from the original Build B input")
+
+
+@contextmanager
+def _staging_directory(backups: Path) -> Iterator[tuple[Path, tuple[int, int]]]:
+    stage = Path(mkdtemp(prefix=".build-b-", dir=backups))
+    identity = _directory_identity(stage)
+    try:
+        yield stage, identity
+    finally:
+        # A successful rename leaves no stage. Never remove a replacement.
+        try:
+            _private_directory(backups)
+            _assert_directory_identity(stage, identity)
+        except (OSError, UnsafeAtomicPath):
+            pass
+        else:
+            shutil.rmtree(stage)
 
 
 def prepare_recovery(root: Path, *, config: str, report: str, name: str) -> tuple[Path, str]:
@@ -71,12 +97,10 @@ def prepare_recovery(root: Path, *, config: str, report: str, name: str) -> tupl
     if sha256(html.encode()).hexdigest() != expected_report:
         raise ValueError("The selected comparison differs from the pinned Build B report")
 
-    with exclusive_pilot_store(owner) as store, TemporaryDirectory(dir=backups) as temp:
+    with exclusive_pilot_store(owner) as store, _staging_directory(backups) as (stage, identity):
         if pilot_review_ids(store, max_records=1) != [setup.REVIEW_ID]:
             raise ValueError("The pilot must contain only the constructed Build B review")
         _require_original(store / f"{setup.REVIEW_ID}.json", originals[_REVIEW])
-        stage = Path(temp) / "set"
-        stage.mkdir(mode=0o700)
         (stage / "archive").mkdir(mode=0o700)
         receipt = backup_reviews(store, stage / _ARCHIVE)
         # Only the allowlisted, byte-checked files are eligible for recovery.
@@ -92,10 +116,17 @@ def prepare_recovery(root: Path, *, config: str, report: str, name: str) -> tupl
         )
         atomic_create_text(stage / _INVENTORY, inventory)
         digest = sha256(inventory.encode()).hexdigest()
-        verify_recovery(stage, digest, wheel=wheel, packet=packet)
+        _assert_directory_identity(stage, identity)
         _sync_directory(stage)
+        _assert_directory_identity(stage, identity)
+        verify_recovery(stage, digest, wheel=wheel, packet=packet)
+        _assert_directory_identity(stage, identity)
         _publish_directory(stage, destination)
         _sync_directory(backups)
+        # Leave a published set intact on error, but never report an unverified copy.
+        _assert_directory_identity(destination, identity)
+        verify_recovery(destination, digest, wheel=wheel, packet=packet)
+        _assert_directory_identity(destination, identity)
     return destination, digest
 
 

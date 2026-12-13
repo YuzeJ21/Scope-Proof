@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from hashlib import sha256
 from zipfile import ZipFile
 
@@ -135,3 +136,63 @@ def test_failed_readback_discards_only_staging(pilot, monkeypatch):
     monkeypatch.setattr(prepare, "verify_recovery", fail)
     assert prepare.main(["--root", str(pilot), *_ARGS]) == 2
     assert list((pilot / "backups").iterdir()) == [earlier]
+
+
+@pytest.mark.parametrize("damage", ["missing", "modified", "extra"])
+def test_check_synced_bytes_before_publishing(pilot, monkeypatch, capsys, damage):
+    sync = prepare._sync_directory
+    backups = pilot / "backups"
+
+    def alter(stage):
+        sync(stage)
+        if stage == backups:
+            return
+        if damage == "missing":
+            (stage / "archive/reviews.json").unlink()
+        elif damage == "modified":
+            (stage / "exports/comparison.html").write_bytes(b"changed")
+        else:
+            (stage / "unexpected.pem").write_bytes(b"extra")
+
+    monkeypatch.setattr(prepare, "_sync_directory", alter)
+    assert prepare.main(["--root", str(pilot), *_ARGS]) == 2
+    assert not list(backups.iterdir())
+    assert not capsys.readouterr().out
+
+
+def test_preserve_a_replacement_even_if_it_contains_the_same_files(pilot, monkeypatch):
+    sync = prepare._sync_directory
+    backups = pilot / "backups"
+    original = pilot / "original"
+
+    def replace(stage):
+        sync(stage)
+        if stage != backups:
+            stage.rename(original)
+            shutil.copytree(original, stage)
+
+    monkeypatch.setattr(prepare, "_sync_directory", replace)
+    assert prepare.main(["--root", str(pilot), *_ARGS]) == 2
+    replacement, = backups.iterdir()
+    assert replacement.name != "build-b-001"
+    assert (replacement / "archive/reviews.json").read_bytes() == (
+        original / "archive/reviews.json"
+    ).read_bytes()
+
+
+def test_failed_final_readback_preserves_published_files_without_claiming_success(
+    pilot, monkeypatch, capsys,
+):
+    sync = prepare._sync_directory
+    backups = pilot / "backups"
+    published = backups / "build-b-001"
+
+    def alter(directory):
+        sync(directory)
+        if directory == backups:
+            (published / "exports/comparison.html").unlink()
+
+    monkeypatch.setattr(prepare, "_sync_directory", alter)
+    assert prepare.main(["--root", str(pilot), *_ARGS]) == 2
+    assert (published / "archive/reviews.json").is_file()
+    assert not capsys.readouterr().out
