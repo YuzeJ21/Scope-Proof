@@ -25,6 +25,7 @@ from scopeproof_core.schemas.models import EvidenceType
 from scopeproof_core.storage.atomic_files import atomic_create_text
 from scripts.prepare_r003_cohort import _CASE_IDS, _canonical_path, _CaseId
 from scripts.prepare_r003_evidence import (
+    SUPPORT_CASE_ID,
     R003EvidenceInputs,
     R003HeadIndex,
     R003VerifiedCase,
@@ -82,6 +83,8 @@ class R003CandidateLabel(R002StrictModel):
         if self.relevant != (self.reason in _POSITIVE):
             raise ValueError("label relevance must agree with the reason")
         if self.line.role == "test_support_context":
+            if self.case_id != SUPPORT_CASE_ID:
+                raise ValueError("test support belongs only to the pinned case")
             if self.reason != "test_support_context" or self.evidence_type is not None:
                 raise ValueError("test support must remain context only")
         elif (

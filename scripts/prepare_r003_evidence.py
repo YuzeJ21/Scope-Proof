@@ -63,27 +63,29 @@ _COLUMNS = ("repo", "instance_id", "base_commit", "problem_statement", "patch", 
 _DIFF_LIMITS = R002DiffLimits()
 _HEAD_LIMITS = R002HeadFileLimits()
 _Role = Literal["candidate", "test_support_context"]
-_SUPPORT = ("R003-017", "sphinx-doc/sphinx", "sphinx/testing/util.py")
+SUPPORT_CASE_ID = "R003-017"
+_SUPPORT_REPOSITORY = "sphinx-doc/sphinx"
+_SUPPORT_PATH = "sphinx/testing/util.py"
 
 
-def _reject_test_path_in_patch(stream: R002DiffStream, path: str) -> None:
-    if (
-        stream is R002DiffStream.PATCH
-        and classify_changed_path_evidence_type(path) is EvidenceType.TEST
-    ):
+def _stream_role(stream: R002DiffStream, path: str) -> _Role:
+    is_test = classify_changed_path_evidence_type(path) is EvidenceType.TEST
+    if stream is R002DiffStream.PATCH and is_test:
         raise ValueError("implementation patch contains a test path")
+    if stream is R002DiffStream.TEST_PATCH and not is_test:
+        return "test_support_context"
+    return "candidate"
 
 
 def _file_role(case: R003CohortCase, stream: R002DiffStream, path: str) -> _Role:
-    _reject_test_path_in_patch(stream, path)
+    role = _stream_role(stream, path)
     if (
-        stream is R002DiffStream.TEST_PATCH
-        and classify_changed_path_evidence_type(path) is not EvidenceType.TEST
+        role == "test_support_context"
+        and (case.case_id, case.repository, path)
+        != (SUPPORT_CASE_ID, _SUPPORT_REPOSITORY, _SUPPORT_PATH)
     ):
-        if (case.case_id, case.repository, path) != _SUPPORT:
-            raise ValueError("projected test stream contains an unrecognized non-test path")
-        return "test_support_context"
-    return "candidate"
+        raise ValueError("projected test stream contains an unrecognized non-test path")
+    return role
 
 
 class R003RequiredFile(R002StrictModel):
@@ -145,9 +147,14 @@ class R003VerifiedLine(R002VerifiedLine):
     role: _Role
 
     @model_validator(mode="after")
-    def check_patch_path(self) -> Self:
+    def check_stream_role(self) -> Self:
         # A standalone blind label embeds the line without its file projection.
-        _reject_test_path_in_patch(self.stream, self.path)
+        if self.role != _stream_role(self.stream, self.path):
+            raise ValueError("verified line differs from the evidence role of its stream")
+        if self.role == "test_support_context" and self.permalink != _permalink(
+            _SUPPORT_REPOSITORY, self.head_sha, _SUPPORT_PATH, self.new_line_number,
+        ):
+            raise ValueError("test support must cite the pinned repository and file")
         return self
 
 

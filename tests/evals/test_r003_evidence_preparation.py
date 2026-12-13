@@ -142,6 +142,35 @@ def test_blind_ranges_refuse_invalid_or_promoted_lines(tmp_path, wrong_range):
         assert all(not item.relevant and item.evidence_type is None for item in context)
 
 
+@pytest.mark.parametrize("reason", ["test_intent_candidate", "unrelated_candidate"])
+def test_standalone_label_cannot_promote_support_to_static_evidence(tmp_path, reason):
+    verified = _verified_test_lines(tmp_path, "sphinx/testing/util.py", support=True)
+    line = verified.lines[0].model_copy(update={"role": "candidate"})
+    with pytest.raises(ValidationError, match="verified line differs"):
+        labels.R003CandidateLabel(
+            case_id="R003-017", line=line, relevant=reason == "test_intent_candidate",
+            reason=reason, evidence_type=evidence.classify_changed_path_evidence_type(line.path),
+        )
+
+
+@pytest.mark.parametrize("swap", ["repository", "case", "path", "stream"])
+def test_standalone_support_label_requires_the_pinned_exception(tmp_path, swap):
+    verified = _verified_test_lines(tmp_path, "sphinx/testing/util.py", support=True)
+    line = verified.lines[0]
+    path = "sphinx/testing/elsewhere.py" if swap == "path" else line.path
+    stream = evidence.R002DiffStream.PATCH if swap == "stream" else line.stream
+    repo = "other/project" if swap == "repository" else "sphinx-doc/sphinx"
+    changed = line.model_copy(update={
+        "stream": stream, "path": path, "hunk_id": f"{stream}:{path}:H1",
+        "permalink": evidence._permalink(repo, line.head_sha, path, line.new_line_number),
+    })
+    with pytest.raises(ValidationError, match=r"verified line differs|test support"):
+        labels.R003CandidateLabel(
+            case_id="R003-001" if swap == "case" else "R003-017",
+            line=changed, relevant=False, reason="test_support_context", evidence_type=None,
+        )
+
+
 def test_pinned_test_support_is_verified_but_not_a_candidate(tmp_path):
     path = "sphinx/testing/util.py"
     case = _fixture_case(support=True)
