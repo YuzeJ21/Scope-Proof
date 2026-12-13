@@ -80,6 +80,25 @@ The version must be `0.2.10.dev0`. These commands have not run against an owner
 directory. The wheel is exact; third-party dependencies still resolve under
 its declared constraints, rather than an asserted fully locked environment.
 
+## Rebuild the portable kit
+
+From this candidate's checkout or unpacked source distribution, use a Python
+environment with ScopeProof and its pilot dependencies. Select the matching
+wheel from the same candidate. Choose an existing output directory and a
+new ZIP filename.
+
+```sh
+python -m scripts.build_owner_kit \
+  --wheel /absolute/path/to/scopeproof-0.2.10.dev0-py3-none-any.whl \
+  --output "$PWD/ScopeProof_Owner_Pilot_Kit.zip"
+```
+
+Retain the printed kit SHA-256 separately. The kit includes the current
+installer, frozen Build B packet, three setup and recovery helpers, two
+guides and a checksum inventory. It requires no access to the owner store or
+a previous kit. Follow the [portable instructions](kit/README.md) after
+extracting the ZIP. Keep older kits with their matching recovery sets.
+
 ## Guided owner setup
 
 The [setup helper](../../scripts/prepare_owner_pilot.py) makes the selected
