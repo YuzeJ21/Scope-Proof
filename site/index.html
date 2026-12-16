@@ -3,8 +3,8 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="description" content="Explain a saved PR decision, share its evidence offline, and revisit it after changes. ScopeProof is a local evidence assistant for public GitHub pull requests.">
-    <title>ScopeProof — Explain and revisit a PR decision</title>
+    <meta name="description" content="Compare test runs against confirmed requirements, trace results to a reviewed commit and share the recorded decision offline for public GitHub pull requests.">
+    <title>ScopeProof — Review acceptance evidence for public pull requests</title>
     <link rel="canonical" href="https://yuzej21.github.io/Scope-Proof/">
     <meta property="og:type" content="website">
     <meta property="og:url" content="https://yuzej21.github.io/Scope-Proof/">
@@ -35,33 +35,71 @@
     <main id="main">
       <section class="hero" aria-labelledby="hero-title">
         <div class="hero-copy">
-          <p class="eyebrow">Local-first · deterministic · public PRs only</p>
-          <h1 id="hero-title">Explain a saved PR decision</h1>
-          <p class="lede">Keep confirmed requirements, exact-head evidence and recorded decisions together. Share the report offline, then revisit it when the work changes.</p>
+          <p class="eyebrow">Acceptance evidence · Public GitHub PRs</p>
+          <h1 id="hero-title">What changed after the rerun?</h1>
+          <p class="lede">Match each requirement to the evidence for the reviewed commit. See which checks still fail and share the recorded decision in one offline report.</p>
           <div class="actions">
             <a class="button button-primary" href="https://github.com/YuzeJ21/Scope-Proof/blob/main/docs/evaluation-guide.md">Start the evaluation guide</a>
-            <a class="button button-secondary" href="https://github.com/YuzeJ21/Scope-Proof/releases/tag/v0.2.8">View v0.2.8 release</a>
+            <a class="button button-secondary" href="https://github.com/YuzeJ21/Scope-Proof/releases/tag/v0.2.9">View v0.2.9 release</a>
           </div>
-          <p class="disclosure">Published evaluation download: v0.2.8, with publicly verified wheel, source archive and checksums in its <a href="https://github.com/YuzeJ21/Scope-Proof/releases/tag/v0.2.8">Release entry</a>. Release source: <a href="https://github.com/YuzeJ21/Scope-Proof/commit/7c5603fc59b1e33b199a4f9b3219f11b47eeec7d">0.2.8 at 7c5603f</a>. See <a href="https://github.com/YuzeJ21/Scope-Proof/releases">all evaluation releases</a> for earlier versions.</p>
-          <p class="boundary">Evidence assistant, not a correctness oracle. ScopeProof does not execute pull-request code, replace QA, or turn static evidence into runtime verification.</p>
+          <p class="disclosure">The <a href="https://github.com/YuzeJ21/Scope-Proof/releases/tag/v0.2.9">published v0.2.9 evaluation release</a> includes a verified wheel, source archive and checksums. It was built from <a href="https://github.com/YuzeJ21/Scope-Proof/commit/33e4a714305b6fadfbe503484eda06215a04c6c2">commit 33e4a71</a>. See <a href="https://github.com/YuzeJ21/Scope-Proof/releases">all evaluation releases</a> for earlier versions.</p>
+          <p class="boundary">ScopeProof inspects public pull requests without running their code. CI results come from supplied files. Reviewers decide what to accept.</p>
         </div>
-        <div class="hero-visual">
-          <img src="assets/scopeproof-linkedin-alpha.png" width="1200" height="1200" alt="Earlier constructed ScopeProof visual labelled Public Alpha; Stage 1 is now closed">
-          <p>Earlier constructed visual; Stage 1 is closed.</p>
-        </div>
+        <aside class="hero-visual" aria-labelledby="example-title">
+          <p class="eyebrow">Constructed example · Build B</p>
+          <h2 id="example-title">Action required</h2>
+          <p>Only row access ran again. It failed, leaving two checks to investigate.</p>
+          <table>
+            <caption>Each current result shows its source run for the same commit.</caption>
+            <thead>
+              <tr>
+                <th scope="col">Check</th>
+                <th scope="col">Initial B</th>
+                <th scope="col">After rerun</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Category filter</th>
+                <td>Failed</td>
+                <td class="failed">Failed <small>B</small></td>
+              </tr>
+              <tr>
+                <th scope="row">Row access</th>
+                <td>Skipped</td>
+                <td class="failed">Failed <small>B-targeted</small></td>
+              </tr>
+              <tr>
+                <th scope="row">CSV header</th>
+                <td>Passed</td>
+                <td class="passed">Passed <small>B</small></td>
+              </tr>
+            </tbody>
+          </table>
+          <p class="acceptance">Final acceptance <strong>No</strong></p>
+          <details>
+            <summary>Inspect the two failures</summary>
+            <p><a href="https://github.com/YuzeJ21/Scope-Proof/blob/main/docs/examples/ci-handoff/reader/inputs/B-ci.json">Category filter · B</a><br>Expected <code>['A']</code>. Observed <code>['A', 'B']</code>.</p>
+            <p><a href="https://github.com/YuzeJ21/Scope-Proof/blob/main/docs/examples/ci-handoff/reader/inputs/B-targeted-ci.json">Row access · B-targeted</a><br>Expected <code>[]</code>. Observed <code>[3]</code>.</p>
+          </details>
+        </aside>
       </section>
 
       <section id="workflow" class="section" aria-labelledby="workflow-title">
-        <p class="eyebrow">The v0.2.8 evaluation workflow</p>
-        <h2 id="workflow-title">Confirm intent → Inspect evidence → Record decisions → Share → Revisit</h2>
+        <p class="eyebrow">The v0.2.9 evaluation workflow</p>
+        <h2 id="workflow-title">Follow a review from requirements to a decision</h2>
+        <ol class="walkthrough">
+          <li><strong>Explore without installing.</strong> <a href="https://github.com/YuzeJ21/Scope-Proof/raw/refs/heads/main/docs/examples/ci-handoff/reader/constructed-ci-walkthrough.zip">Download the example ZIP</a>, extract it and open <code>index.html</code>. The three snapshots were produced by the <code>0.2.9.dev0</code> build at <code>f8be510</code>.</li>
+          <li><strong>Continue with v0.2.9.</strong> <a href="https://github.com/YuzeJ21/Scope-Proof/blob/main/docs/evaluation-guide.md#continue-the-walkthrough-with-v029">Import the saved Build B review</a> and compare the two supplied CI files from the same ZIP. The second file already includes both runs.</li>
+        </ol>
         <div class="workflow-grid">
           <article><span>01</span><h3>Confirm intent</h3><p>Load a public PR without executing its code. Explicitly confirm normalized criteria before analysis.</p></article>
-          <article><span>02</span><h3>Inspect evidence</h3><p>See exact-head static candidates, missing evidence and unresolved file scope. Candidates do not prove execution.</p></article>
-          <article><span>03</span><h3>Record decisions</h3><p>Save reviewer decisions and reasons with their history. Recorded identities and runtime statements are assertions, not authenticated proof.</p></article>
-          <article><span>04</span><h3>Share</h3><p>A recipient can open the HTML report offline without installing ScopeProof. Transfer the complete saved record to continue in another local workbench.</p></article>
-          <article><span>05</span><h3>Revisit</h3><p>Reopen saved work, inspect recorded history and compare eligible analyses or requirements. Changed criteria need fresh confirmation; earlier decisions are not carried forward.</p></article>
+          <article><span>02</span><h3>Inspect evidence</h3><p>Inspect code and test definitions at the reviewed commit. Check which requirements still lack evidence of execution.</p></article>
+          <article><span>03</span><h3>Record decisions</h3><p>Save each decision and its reason. Check reviewer identities and reported runtime results independently.</p></article>
+          <article><span>04</span><h3>Share</h3><p>Share an offline HTML report. Transfer the complete record to continue in another local workbench.</p></article>
+          <article><span>05</span><h3>Revisit</h3><p>Compare saved reviews. If requirements change, confirm them again and make a fresh decision.</p></article>
         </div>
-        <p>Share an offline CI snapshot of externally reported check results for the exact commit under review.</p>
+        <p>Share an offline CI snapshot of externally reported check results. <a href="https://github.com/YuzeJ21/Scope-Proof/blob/main/docs/evaluation-guide.md#compare-two-ci-contexts-for-the-same-reviewed-commit">Compare two supplied CI manifests for the same reviewed commit</a> to see what changed and which runs reported the results.</p>
       </section>
 
       <section id="demo" class="section demo-section" aria-labelledby="demo-title">
@@ -73,7 +111,7 @@
           <a href="demo-transcript.html">Read the full demo transcript</a>
         </div>
         <p class="disclosure">This is a deliberately constructed demo case. ScopeProof uses deterministic evidence rules and human review; it does not guarantee correctness or replace QA.</p>
-        <p>This earlier 60-second recording does not demonstrate the complete saved-review lifecycle. Use the <a href="https://github.com/YuzeJ21/Scope-Proof/blob/main/docs/evaluation-guide.md">current evaluation guide</a> for saving, offline handoff and revisiting.</p>
+        <p>This earlier 60-second recording does not demonstrate the complete saved-review lifecycle. The <a href="https://github.com/YuzeJ21/Scope-Proof/blob/main/docs/evaluation-guide.md#follow-the-constructed-two-build-handoff-before-installing">constructed two-build walkthrough</a> shows the CI handoff before you install.</p>
         <video controls preload="metadata" poster="assets/scopeproof-demo-poster.jpg" aria-label="ScopeProof deliberately constructed 60-second demo">
           <source src="assets/scopeproof-captioned-demo.mp4" type="video/mp4">
           <track kind="captions" src="assets/scopeproof-captioned-demo.vtt" srclang="en" label="English" default>
@@ -84,7 +122,7 @@
       <section id="alpha" class="section alpha-section" aria-labelledby="alpha-title">
         <div>
           <p class="eyebrow">Bounded evaluation</p>
-          <h2 id="alpha-title">Evaluate locally; report a reproducible problem</h2>
+          <h2 id="alpha-title">Evaluate locally</h2>
           <p>ScopeProof is an acceptance-coverage assistant, not an AI code reviewer or correctness oracle. Stage 1 is closed as not pursued, with every external-evidence count at zero. Owner-led Stage 2 maintains a bounded engineering reference product. Stage 3 is dormant and gated. No paid product or billing is active.</p>
           <p>Evaluation downloads require no public case, qualifying review, or participant feedback. Optional design-partner discovery remains inactive until separately authorized; a download does not authorize outreach or establish customer validation.</p>
           <p class="metric-boundary">Likes, views, stars, impressions, downloads, constructed demos, and automated checks are not product validation.</p>

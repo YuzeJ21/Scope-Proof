@@ -96,6 +96,57 @@ Reopen the review ID from the receipt. In **CI status by criterion**, upload
 These commands use the installed release and the constructed ZIP inputs. The original
 snapshot provenance is recorded in the [walkthrough guide](examples/ci-handoff/README.md).
 
+### Prepare a comparison from separate results in development
+
+Use the unpublished development checkout for this route. For the published v0.2.9
+package, follow the two-manifest instructions above. Keep the original result files.
+The workbench exports normalized results and excludes raw JUnit logs.
+
+From the [development environment](development-environment.md), launch the workbench
+with a fresh, private review directory.
+
+```sh
+uv run --locked scopeproof-web --host 127.0.0.1 --port 8501 --storage-dir ./walkthrough-reviews
+```
+
+**For a first review**, choose **Load deliberately constructed demo**, inspect the
+four draft criteria, enter a reviewer, confirm and run the analysis. Use the dashboard to
+inspect gaps and open **Report**. The demo uses a placeholder commit. To try exact-commit
+test results, use the separate Build B example below.
+
+**For the constructed rerun**, start from the extracted walkthrough ZIP.
+
+1. Select `inputs/B-review.json` under **Saved review record to import**. Inspect and
+   confirm the original review before importing. Reopen it, or reopen the existing
+   record if it was imported previously.
+2. Open **CI status by criterion** and select **Prepare CI results from individual attempts**.
+   Upload `inputs/B-ci.json` as **Initial results**. Select **Include a targeted rerun**
+   and upload `inputs/B-targeted-ci.json` as **Rerun results**.
+3. Review the three mappings. Check the supplying runs and the two failure observations.
+   Confirm the tested commit, attempts and mappings. This confirms the comparison inputs
+   only. The recorded status remains **Action required** and final acceptance stays **No**.
+4. Expect one new failure and one retained failure. The header still passes from B.
+   Choose **Group test results by requirement in the HTML comparison** for a recipient
+   who wants the current and previous checks beside each requirement.
+5. Download the HTML to read offline. Retain the **CI comparison file** to reopen the
+   pair with the same saved review. **Download prepared manifest** keeps the selected
+   history and can supply mapping suggestions for a later review of the same PR and
+   criteria. Reusing mappings never imports prior outcomes.
+
+**For another confirmed review**, upload one or two JUnit XML reports or one-run
+ScopeProof manifests of the same format. Each input is limited to 1 MiB. Each JUnit
+file can contain up to 512 uniquely identified cases. For JUnit, enter the run ID,
+attempt number, tested commit and HTTPS attempt URL. Use the commit actually checked
+out by the tests. A merge build may differ from the PR head. Check partial history,
+map every supplied test and confirm. Missing results remain unknown and conflicts
+require investigation. An omitted or skipped check cannot erase an earlier observation
+on the same commit.
+
+On a live public PR, an explicit GitHub refresh can preview up to 20 matching runs and
+up to 20 artifacts for a run. The attempt view does not download archives, authenticate
+the supplied files, or infer the tested commit. If GitHub is unavailable, use local
+files with their original source references. A changed PR requires a new review.
+
 ### Published and development packages
 
 **v0.2.9 is the default evaluation download.** The [GitHub Release](https://github.com/YuzeJ21/Scope-Proof/releases/tag/v0.2.9)

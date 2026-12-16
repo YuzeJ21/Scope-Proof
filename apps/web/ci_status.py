@@ -18,6 +18,7 @@ from apps.web.ci_comparison import (
     render_ci_continuation,
     retire_ci_comparison_download,
 )
+from apps.web.ci_preparation import render_ci_preparation
 from apps.web.deferred_exports import ExportRenderer, deferred_ci_export
 from apps.web.launcher import CI_MANIFEST_DIR_ENV, is_ci_loopback_host
 from scopeproof_core.reporting.ci_snapshot import (
@@ -32,6 +33,7 @@ from scopeproof_core.reviews.ci_status import (
     MAX_CI_STATUS_BYTES,
     CIFollowUpSummary,
     CIStatusManifest,
+    CriterionCIStatus,
     criterion_ci_statuses,
     load_ci_status_manifest,
     summarize_ci_follow_up,
@@ -138,7 +140,7 @@ def render_criterion_ci_status(
     bundle: ReviewBundle, *, available: bool,
     prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None = None,
     review_saved: bool = False,
-) -> None:
+) -> list[CriterionCIStatus] | None:
     """Display a session upload scoped to the confirmed criteria and reviewed commit."""
     review = bundle.review
     with st.expander(
@@ -170,11 +172,18 @@ def render_criterion_ci_status(
             key=f"ci_resume_mode_{widget_suffix}",
             on_change=retire_ci_snapshot_download,
         ):
-            render_ci_continuation(
+            return render_ci_continuation(
                 bundle, widget_suffix=widget_suffix, prepare_download=prepare_download,
                 review_saved=review_saved,
             )
-            return
+        if st.toggle(
+            "Prepare CI results from individual attempts",
+            key=f"ci_prepare_mode_{widget_suffix}", on_change=retire_ci_snapshot_download,
+        ):
+            return render_ci_preparation(
+                bundle, widget_suffix=widget_suffix, prepare_download=prepare_download,
+                review_saved=review_saved,
+            )
 
         configured_directory = (
             getenv(CI_MANIFEST_DIR_ENV) if is_ci_loopback_host(st.get_option("server.address"))
@@ -289,3 +298,4 @@ def render_criterion_ci_status(
             if run.run_id in run_ids:
                 st.text(f"CI run {run.run_id} · {run.head_sha}")
                 st.markdown(render_artifact_reference_markdown(run.source_url))
+        return statuses

@@ -9,10 +9,17 @@ from threading import Event
 import streamlit as st
 
 from apps.web.deferred_exports import DeferredExportUnavailable, ExportRenderer, deferred_ci_export
-from scopeproof_core.reporting.ci_comparison import export_ci_comparison_html
+from scopeproof_core.presentation import review_status_label
+from scopeproof_core.reporting.ci_comparison import (
+    CI_CHANGE_GUIDE,
+    change_label,
+    export_ci_comparison_html,
+    summarize_ci_results,
+)
 from scopeproof_core.reviews.ci_comparison import (
     CI_COMPARISON_BOUNDARY,
     CIStatusComparison,
+    CITestComparison,
     compare_ci_status,
 )
 from scopeproof_core.reviews.ci_continuation import (
@@ -20,7 +27,13 @@ from scopeproof_core.reviews.ci_continuation import (
     export_ci_continuation,
     load_ci_continuation,
 )
-from scopeproof_core.reviews.ci_status import CI_STATUS_LABELS, MAX_CI_STATUS_BYTES, CITestStatus
+from scopeproof_core.reviews.ci_status import (
+    CI_STATUS_LABELS,
+    MAX_CI_STATUS_BYTES,
+    CITestStatus,
+    CriterionCIStatus,
+    criterion_ci_statuses,
+)
 from scopeproof_core.schemas.models import ReviewBundle
 
 _LEASE_KEY = "ci_comparison_download_expired"
@@ -84,7 +97,7 @@ def render_ci_comparison(
         if previous_upload.getvalue() != previous_payload:
             raise DeferredExportUnavailable(_EXPIRED)
 
-    _render_comparison(
+    render_prepared_comparison(
         comparison, require_current_inputs, prepare_download, review_saved=review_saved,
     )
 
@@ -95,14 +108,14 @@ def render_ci_continuation(
     widget_suffix: str,
     prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None,
     review_saved: bool,
-) -> None:
+) -> list[CriterionCIStatus] | None:
     """Attach an explicitly selected manifest pair to the current review for this session."""
     if prepare_download is None:
         st.caption(
             "Use a current review with confirmed criteria and resolve any pending inputs "
             "before attaching a saved CI comparison file."
         )
-        return
+        return None
     uploaded = st.file_uploader(
         "Saved CI comparison file", type=["json"],
         key=f"ci_continuation_upload_{widget_suffix}",
@@ -111,10 +124,10 @@ def render_ci_continuation(
         on_change=retire_ci_comparison_download,
     )
     if uploaded is None:
-        return
+        return None
     if uploaded.size > MAX_CI_CONTINUATION_BYTES:
         st.error("The saved CI comparison file exceeds the size limit.")
-        return
+        return None
     try:
         payload = uploaded.getvalue()
         comparison = load_ci_continuation(bundle, payload)
@@ -123,15 +136,16 @@ def render_ci_continuation(
             "The saved CI comparison file is invalid or belongs to another review, "
             "criteria revision, or reviewed commit."
         )
-        return
+        return None
 
     def require_current_inputs(authoritative: ReviewBundle) -> None:
         if uploaded.getvalue() != payload or authoritative != comparison.bundle:
             raise DeferredExportUnavailable(_EXPIRED)
 
-    _render_comparison(
+    render_prepared_comparison(
         comparison, require_current_inputs, prepare_download, review_saved=review_saved,
     )
+    return criterion_ci_statuses(bundle, comparison.current_manifest)
 
 
 def _result_label(test: CITestStatus | None) -> str:
@@ -145,7 +159,30 @@ def _result_label(test: CITestStatus | None) -> str:
     return label
 
 
-def _render_comparison(
+def render_ci_result_summary(comparison: CIStatusComparison) -> tuple[CITestComparison, ...]:
+    """Show the reviewer decision and follow-up without requiring an export."""
+    rows = comparison.test_changes()
+    summary = summarize_ci_results(
+        rows, unmapped=tuple(
+            criterion.criterion_id for criterion in comparison.bundle.criteria
+            if criterion.criterion_id not in comparison.current_manifest.expected_tests
+        ),
+    )
+    review = comparison.bundle
+    status = review_status_label(review.gate.verdict)
+    accepted = "Yes" if review.review.final_acceptance else "No"
+    st.markdown(f"**Recorded review · {status}** — Final acceptance · **{accepted}** (unchanged)")
+    st.text(summary.outcomes)
+    st.text(summary.transitions)
+    st.text(summary.context)
+    st.markdown("**What to check next**")
+    for step in summary.next_steps:
+        st.text(step)
+    st.caption(CI_COMPARISON_BOUNDARY)
+    return rows
+
+
+def render_prepared_comparison(
     comparison: CIStatusComparison,
     require_current_inputs: Callable[[ReviewBundle], None],
     prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None,
@@ -153,10 +190,12 @@ def _render_comparison(
     review_saved: bool,
 ) -> None:
     st.subheader("CI context comparison")
-    st.caption(CI_COMPARISON_BOUNDARY)
-    st.text(f"Previous input SHA-256 · {comparison.previous_sha256}")
-    st.text(f"Current input SHA-256 · {comparison.current_sha256}")
-    changes = comparison.test_changes()
+    changes = render_ci_result_summary(comparison)
+    with st.expander("How to read changes and verify inputs"):
+        st.caption(CI_CHANGE_GUIDE)
+        st.text(f"Reviewed commit · {comparison.bundle.review.head_sha}")
+        st.text(f"Previous input SHA-256 · {comparison.previous_sha256}")
+        st.text(f"Current input SHA-256 · {comparison.current_sha256}")
     # A criterion absent from both manifests has no test row to carry a warning.
     previous, current = (
         ", ".join(
@@ -175,7 +214,9 @@ def _render_comparison(
     st.table([
         {
             "Expected test": f"`{row.test_id}`",
-            "Context change": _CHANGES[row.change],
+            "Context change": (
+                change_label(row) if row.change == "changed" else _CHANGES[row.change]
+            ),
             "Previous criteria": ", ".join(row.previous_criterion_ids),
             "Current criteria": ", ".join(row.current_criterion_ids),
             "Previous result": _result_label(row.previous),
@@ -236,9 +277,25 @@ def _render_comparison(
         f"scopeproof-ci-comparison-pr-{review.pr_number}-{review.head_sha[:12]}-"
         f"{comparison.previous_sha256[:12]}-{comparison.current_sha256[:12]}"
     )
+    group_by_requirement = st.checkbox(
+        "Group test results by requirement in the HTML comparison",
+        help="Bring each requirement together with previous and current results and run links. "
+             "Both formats include the confirmed wording.",
+        key=(
+            f"ci_wording_{review.review_id}_{comparison.bundle.criteria_revision_number}_"
+            f"{comparison.previous_sha256}_{comparison.current_sha256}"
+        ),
+        on_change=retire_ci_comparison_download,
+    )
+
+    def report(value: CIStatusComparison) -> str:
+        if group_by_requirement:
+            return export_ci_comparison_html(value, group_by_requirement=True)
+        return export_ci_comparison_html(value)
+
     st.download_button(
         "Download CI comparison",
-        data=guarded(lambda value: export_ci_comparison_html(value)),
+        data=guarded(report),
         file_name=f"{filename}.html",
         mime="application/octet-stream", key="download_ci_comparison", on_click="ignore",
     )

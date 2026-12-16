@@ -9,7 +9,22 @@ its linked release entry for the exact published source and assets.
 
 ## Unreleased
 
-Development source is `0.2.10.dev0`. No additional product changes are recorded.
+Development source is `0.2.10.dev0`. These changes are local and unpublished.
+
+- Preview flat Markdown or Jira checklists with their source lines. Confirm the wording
+  before running the review. Switching from the sample to a new PR clears the sample criteria.
+- Use the dashboard to locate gaps, outstanding decisions and reported CI failures.
+  Compare the saved decisions and evidence for changed commits.
+- Prepare a CI snapshot or rerun comparison from separate JUnit XML reports, one-run
+  manifests or the original walkthrough results. Reuse mappings with explicit confirmation.
+  Original reports and downloaded comparisons retain separate identities.
+- See outcome changes separately from source, commit and mapping changes. Choose a
+  requirement-by-requirement HTML handoff when the recipient needs test and source links
+  beside the confirmed wording.
+- Inspect related code and test definitions when a criterion has no automatic candidate.
+  The reviewer controls selection. These suggestions cannot change acceptance.
+- Preview linked issue descriptions, workflow attempts and run-level artifact metadata
+  for supported public GitHub reviews on demand. Supply the actual tested SHA separately.
 
 ## 0.2.9 — Evaluation release
 

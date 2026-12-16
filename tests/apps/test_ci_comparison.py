@@ -791,3 +791,20 @@ def test_resumed_upload_byte_drift_is_checked_before_and_after_rendering(
     _expired(downloads[-1])
     uploaded.truncate(len(raw))
     _expired(continuation_downloads[-1])
+
+
+def test_link_only_comparison_keeps_outcomes_and_saved_decision_clear(workbench, downloads):
+    app, _, _, previous, _ = workbench
+    changed = json.loads(previous)
+    changed["runs"][-1]["source_url"] += "?renamed"
+    app = _upload(_enable(_upload(app, json.dumps(changed).encode())), previous, previous=True)
+    panel = _panel(app)
+    summary, = [item.value for item in panel.get("text") if "Outcome changes" in item.value]
+    assert "Outcome changes 0" in summary and "Source changes 3" in summary
+    assert summary in downloads[-1]()
+    assert any(
+        "Recorded review · Action required" in item.value and "acceptance · **No**" in item.value
+        for item in panel.get("markdown")
+    )
+    table, = (item for item in panel.get("table") if "Previous result" in item.value.columns)
+    assert table.value["Context change"].tolist() == ["Source"] * 3

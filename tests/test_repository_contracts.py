@@ -2562,19 +2562,29 @@ def test_public_pages_site_and_captioned_demo_are_truthful_and_self_contained() 
     assert html.count("<h1") == 1
     assert disclosure in html
     assert disclosure in transcript
-    assert "published v0.2.8 workflow" in transcript
+    assert f"published {RELEASE_BUILD_TAG} workflow" in transcript
+    assert "comparing CI manifests for the same reviewed commit" in transcript
     assert "offline CI snapshot of externally reported check results" in html
-    assert "Confirm intent → Inspect evidence → Record decisions → Share → Revisit" in html
-    assert "Published evaluation download: v0.2.8" in html
-    assert "View v0.2.8 release" in html
-    assert f"{PUBLIC_RELEASES_INDEX}/tag/v0.2.8" in parser.links
-    site_source = "7c5603fc59b1e33b199a4f9b3219f11b47eeec7d"
-    assert f"https://github.com/YuzeJ21/Scope-Proof/commit/{site_source}" in parser.links
-    assert "Development source: 0.2.7.dev0, unpublished" not in html
+    steps = ("Confirm intent", "Inspect evidence", "Record decisions", "Share", "Revisit")
+    assert re.findall(r"<h3>(.*?)</h3>", html) == list(steps)
+    assert f"published {RELEASE_BUILD_TAG} evaluation release" in html
+    assert f"View {RELEASE_BUILD_TAG} release" in html
+    assert f"{PUBLIC_RELEASES_INDEX}/tag/{RELEASE_BUILD_TAG}" in parser.links
+    assert f"https://github.com/YuzeJ21/Scope-Proof/commit/{RELEASE_SOURCE_SHA}" in parser.links
+    assert SOURCE_VERSION not in html
+    assert "v0.2.8" not in html + transcript
     assert (
         "https://github.com/YuzeJ21/Scope-Proof/blob/main/docs/evaluation-guide.md"
         in parser.links
     )
+    for anchor in (
+        "compare-two-ci-contexts-for-the-same-reviewed-commit",
+        "follow-the-constructed-two-build-handoff-before-installing",
+    ):
+        assert (
+            f"https://github.com/YuzeJ21/Scope-Proof/blob/main/docs/evaluation-guide.md#{anchor}"
+            in parser.links
+        )
     assert "Earlier constructed coverage walkthrough" in html
     assert "does not demonstrate the complete saved-review lifecycle" in html
     assert "does not demonstrate the complete saved-review lifecycle" in transcript
@@ -2614,6 +2624,46 @@ def test_public_pages_site_and_captioned_demo_are_truthful_and_self_contained() 
         assert poster.size == (1280, 720)
     with Image.open(alpha_visual_path) as alpha_visual:
         assert alpha_visual.size == (1200, 1200)
+
+
+def test_site_distinguishes_the_constructed_rerun_from_the_installed_comparison() -> None:
+    github = "https://github.com/YuzeJ21/Scope-Proof"
+    guide = f"{github}/blob/main/docs/evaluation-guide.md"
+    archive = "docs/examples/ci-handoff/reader/constructed-ci-walkthrough.zip"
+    installed = f"{guide}#continue-the-walkthrough-with-v029"
+    assert Path(archive).is_file()
+    for page in ("index.html", "demo-transcript.html"):
+        html = Path("site", page).read_text(encoding="utf-8")
+        parser = _PublicSiteParser()
+        parser.feed(html)
+        assert f"{github}/raw/refs/heads/main/{archive}" in parser.links
+        assert installed in parser.links
+        assert "0.2.9.dev0" in html and "f8be510" in html
+        assert "index.html" in html and "without installing" in html
+
+    home = Path("site/index.html").read_text(encoding="utf-8")
+    preview = home.split('<aside class="hero-visual"', 1)[1].split("</aside>", 1)[0]
+    assert "Constructed example" in preview
+    assert "Action required" in preview and "Final acceptance" in preview
+    assert "<strong>No</strong>" in preview
+    assert "<caption>" in preview and preview.count('scope="col"') == 3
+    assert preview.count('scope="row"') == 3
+    for label, before, after, run in (
+        ("Category filter", "Failed", "Failed", "B"),
+        ("Row access", "Skipped", "Failed", "B-targeted"),
+        ("CSV header", "Passed", "Passed", "B"),
+    ):
+        row = preview.split(f'<th scope="row">{label}</th>', 1)[1].split("</tr>", 1)[0]
+        assert re.sub(r"<[^>]*>", "", row).split() == [before, after, run]
+    for run in ("B", "B-targeted"):
+        source = f"docs/examples/ci-handoff/reader/inputs/{run}-ci.json"
+        record = json.loads(Path(source).read_bytes())
+        assert f'{github}/blob/main/{source}' in preview
+        for check in record["checks"]:
+            if check["outcome"] == "failed":
+                expected, observed = check["observed"].removesuffix(".").split("; observed ")
+                assert f"Expected <code>{expected.removeprefix('Expected ')}</code>" in preview
+                assert f"Observed <code>{observed}</code>" in preview
 
 
 def test_public_site_declares_a_static_link_preview() -> None:

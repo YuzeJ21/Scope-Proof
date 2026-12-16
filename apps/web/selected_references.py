@@ -12,6 +12,7 @@ from scopeproof_core.reviews.reference_audit import (
     reference_status,
     withdraw_reviewer_selected_reference,
 )
+from scopeproof_core.reviews.related_source import find_related_source
 from scopeproof_core.reviews.selected_references import (
     MAX_REFERENCE_LINE_BYTES,
     MAX_REFERENCE_PAGE_LINES,
@@ -26,6 +27,7 @@ from scopeproof_core.schemas.models import (
     MAX_SELECTED_REFERENCE_EVENTS,
     MAX_SELECTED_REFERENCE_RECORDS,
     EvidenceSourceScope,
+    EvidenceType,
     PullRequestSnapshot,
     RetrievedFile,
     ReviewBundle,
@@ -168,6 +170,57 @@ def render_selected_reference_records(bundle: ReviewBundle, criterion_id: str) -
                 st.text(event.occurred_at.isoformat())
 
 
+def _render_related_source(
+    state: ReviewState,
+    snapshot: PullRequestSnapshot,
+    criterion_id: str,
+    unchanged_files: list[RetrievedFile] | None,
+) -> None:
+    if state.bundle is None or any(e.criterion_id == criterion_id for e in state.bundle.evidence):
+        return
+    if not st.toggle(
+        "Find related code and test definitions", key=f"related_source_{criterion_id}",
+        help="Look across eligible loaded files for a criterion without automatic candidates.",
+    ):
+        return
+    try:
+        result = find_related_source(state, snapshot, criterion_id, unchanged_files)
+    except ValueError:
+        st.warning("Refresh this review and its matching source before looking for related lines.")
+        return
+    st.caption(
+        f"Checked {result.examined:,} eligible code and test lines. "
+        f"Excluded {result.weak_matches:,} weak matches. "
+        "Compound identifiers must match in order. Other text needs two distinct words, "
+        "including one on the line itself. A nearby Python declaration or file name can "
+        "supply the second word."
+    )
+    if not result.suggestions:
+        st.caption("No related lines found. Choose a file below to search it directly.")
+        return
+    st.caption(
+        "Up to one location per type. These are reading suggestions only. Test files "
+        "show test intent. Opening a page clears the line selection and leaves evidence, "
+        "execution status and acceptance unchanged."
+    )
+    if result.shared_names:
+        st.text("Shared identifier after normalization · " + ", ".join(result.shared_names))
+    for hint in result.suggestions:
+        line = hint.line
+        label = "test" if line.evidence_type is EvidenceType.TEST else "implementation"
+        with st.container(border=True):
+            location = _source_label(_source_key(line.source_scope, line.file_path))
+            st.text(f"{label.title()} · {location} · line {line.line_number}")
+            st.code(line.excerpt, language=None, wrap_lines=True)
+            st.text(hint.explanation)
+            if st.button(f"Inspect {label} page", key=f"inspect_related_{label}"):
+                st.session_state["selected_reference_source"] = _source_key(
+                    line.source_scope, line.file_path,
+                )
+                _source_changed()
+                st.session_state["selected_reference_page"] = hint.page_index
+
+
 def _render_source_selection(
     state: ReviewState,
     snapshot: PullRequestSnapshot,
@@ -189,6 +242,7 @@ def _render_source_selection(
     )
     st.text(f"Criterion {criterion_id} · revision {state.criteria_revision.number}")
     st.code(state.review.head_sha, language=None)
+    _render_related_source(state, snapshot, criterion_id, unchanged_files)
     sources = {_source_key(item.source_scope, item.file_path): item for item in catalog}
     source = st.selectbox(
         "Reference source",

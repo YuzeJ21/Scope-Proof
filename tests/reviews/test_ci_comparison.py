@@ -201,3 +201,35 @@ def test_unconfirmed_review_cannot_be_used_to_compare_ci():
     })
     with pytest.raises(ValueError):
         _compare(bundle, previous, current)
+
+
+def test_changes_classify_sources_and_commit_metadata_independently():
+    state, previous, _ = comparison_inputs()
+    current = previous.model_copy(deep=True)
+    current.runs[-1].source_url += "?renamed"
+    rows = _compare(state.bundle, previous, current).test_changes()
+    assert all(row.source_changed for row in rows)
+    assert not any(row.outcome_changed or row.mapping_changed or row.metadata_changed
+                   for row in rows)
+
+    # A revised assertion about an older build must never count as a current pass.
+    previous.runs[-1].outcomes.pop("csv_header")
+    current = previous.model_copy(deep=True)
+    current.runs[0].head_sha = "a" * 40
+    rows = _compare(state.bundle, previous, current).test_changes()
+    changed, = [r for r in rows if r.metadata_changed]
+    assert changed.test_id == "csv_header"
+    assert changed.current.status == "stale"
+    assert not changed.outcome_changed and not changed.source_changed
+
+
+def test_coverage_loss_and_added_mapping_have_no_comparable_outcome():
+    state, previous, _ = comparison_inputs()
+    current = previous.model_copy(deep=True)
+    current.expected_tests["AC-01"] = ["replacement"]
+    for run in current.runs:
+        run.outcomes["replacement"] = run.outcomes.pop("category_filter")
+    changed = [row for row in _compare(state.bundle, previous, current).test_changes()
+               if row.mapping_changed]
+    assert [r.change for r in changed] == ["removed", "added"]
+    assert not any(r.outcome_changed or r.source_changed for r in changed)

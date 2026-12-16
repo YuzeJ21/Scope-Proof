@@ -18,9 +18,11 @@ import pytest
 from playwright.sync_api import expect, sync_playwright
 
 from scripts.prepare_owner_pilot import (
-    CURRENT_REPORT_SHA256,
-    LEGACY_REPORT_SHA256,
+    CURRENT_WHEEL_SHA256,
     LEGACY_WHEEL_SHA256,
+    PREVIOUS_WHEEL_SHA256,
+    REVISION_WHEEL_SHA256,
+    report_digest_for_wheel,
 )
 from scripts.stage_browser_candidate import WHEEL_SHA_ENV
 from tests.browser.test_ci_status import _open_build
@@ -37,6 +39,7 @@ from tests.browser.test_packaged_workbench import (
 from tests.browser.test_packaged_workbench import installed_wheel as installed_wheel
 
 pytestmark = pytest.mark.browser
+_SUMMARY_REPORT_SHA256 = "a9139caead0a5dcd52a0556d1b3e9fe3d9149e72c2a32b553e34246cab195f86"
 _OWNER = "owner"
 _PASSWORD = "CONSTRUCTED-pilot-browser-password-2026"
 _ROTATED_PASSWORD = "CONSTRUCTED-rotated-browser-password-2026"
@@ -181,6 +184,9 @@ def _read_offline(browser, destination, review, inputs, requests, *, legacy_repo
         report.on("request", lambda request: requests.append(request.url)
                   if request.url.startswith(("http:", "https:")) else None)
         report.goto(destination.as_uri(), wait_until="load")
+        if sha256(destination.read_bytes()).hexdigest() == _SUMMARY_REPORT_SHA256:
+            expect(report.get_by_text("Outcome changes 1", exact=False)).to_be_visible()
+            report.get_by_text("Review identity and input fingerprints", exact=True).click()
         for value in [review["head_sha"], *[
             sha256((inputs / name).read_bytes()).hexdigest() for name in (
                 "B-scopeproof-manifest.json", "B-targeted-scopeproof-manifest.json",
@@ -211,8 +217,14 @@ def _read_offline(browser, destination, review, inputs, requests, *, legacy_repo
 )
 def test_installed_pilot_tls_auth_download_restart_and_recovery(tmp_path, pilot_install):
     # The installed-wheel fixture verifies the requested hash when staging a wheel.
-    legacy_report = os.getenv(WHEEL_SHA_ENV) == LEGACY_WHEEL_SHA256
-    expected_report_sha = LEGACY_REPORT_SHA256 if legacy_report else CURRENT_REPORT_SHA256
+    wheel_digest = os.getenv(WHEEL_SHA_ENV)
+    legacy_report = wheel_digest == LEGACY_WHEEL_SHA256
+    if wheel_digest in (
+        LEGACY_WHEEL_SHA256, REVISION_WHEEL_SHA256, PREVIOUS_WHEEL_SHA256, CURRENT_WHEEL_SHA256,
+    ):
+        expected_report_sha = report_digest_for_wheel(wheel_digest)
+    else:
+        expected_report_sha = _SUMMARY_REPORT_SHA256
     runtime = tmp_path / "pilot-runtime"
     runtime.mkdir(mode=0o700)
     packet = runtime / "walkthrough"

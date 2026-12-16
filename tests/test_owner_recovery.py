@@ -91,7 +91,7 @@ def test_recovery_pairs_each_installer_with_its_own_report(
         report = export_ci_comparison_html(compare_ci_status(
             state.bundle, (inputs / "B-scopeproof-manifest.json").read_bytes(),
             (inputs / "B-targeted-scopeproof-manifest.json").read_bytes(),
-        ))
+        ), include_summary=False)
         (root / "exports/comparison.html").write_bytes(report.encode())
     digest = _inventory(root)
     if (installer != "LEGACY") != current_report:

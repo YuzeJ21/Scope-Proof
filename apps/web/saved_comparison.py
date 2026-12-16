@@ -171,7 +171,22 @@ def _render_saved_requirements(
         f"Recorded source provenance changed: {'Yes' if diff.source_provenance_changed else 'No'}"
     )
     st.text(f"Shared criterion order changed: {'Yes' if diff.criterion_order_changed else 'No'}")
-    for change in diff.criterion_changes:
+    changes = diff.criterion_changes
+    revisit = [
+        change.criterion_id for change in changes
+        if change.kind in {"only_current", "fields_changed"}
+    ]
+    if revisit:
+        st.text(
+            "Review the new or edited definitions against the current commit · "
+            + ", ".join(revisit)
+        )
+    elif diff.source_text_changed or diff.source_provenance_changed or diff.criterion_order_changed:
+        st.caption(
+            "Check the source and criterion order before comparing evidence. "
+            "Matching IDs alone do not establish that the requirements are equivalent."
+        )
+    for change in changes:
         st.text(
             f"{change.criterion_id} · {change.kind.replace('_', ' ').capitalize()}\n"
             f"Baseline position: {change.previous_position or 'None'}\n"

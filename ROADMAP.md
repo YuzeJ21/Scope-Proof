@@ -13,6 +13,23 @@ Pages workflow.
 These engineering outcomes do not create customer validation. Stage 3 is dormant and gated.
 The owner is not pursuing personal testing or qualifying participant reviews.
 
+## Current priorities — 2026-12-15
+
+| Area | Available now | Next decision or check |
+| --- | --- | --- |
+| Published evaluation | v0.2.9 and the constructed two-build walkthrough | Website source reflects v0.2.9. Publication remains separate. |
+| Internal workbench | [Guided preparation](docs/evaluation-guide.md#prepare-a-comparison-from-separate-results-in-development), confirmed mappings, separate attempt citations, dashboard and decision history | Validate the development wheel in a supported browser. Rehearse the initial and targeted uploads, grouping by requirement, recovery and stale downloads. |
+| Public GitHub | Explicit issue and run previews with local artifact import | Verify real public metadata separately. Keep artifact selection and tested commit confirmation manual. |
+| Owner pilot | [Draft #316](https://github.com/YuzeJ21/Scope-Proof/pull/316) passed [CI](https://github.com/YuzeJ21/Scope-Proof/actions/runs/49066583645) at `2e362f9`. Local workbench changes are separate. | Persistent installation, owner-controlled TLS and encrypted off-machine restore remain open. |
+| Retrieval | Related-source inspection is advisory. R-003 criteria are confirmed. | Wait for approval of the line labels before running the frozen baseline. Keep historical thresholds unchanged. |
+
+The handoff priority is a single recipient report showing each confirmed requirement,
+which test attempts supply its results and which decisions still require review.
+An inconsistent source reference or missing prior attempt must stay visible. Use
+one PR at a time. Multi-PR summaries, aggregate trends and policy configuration
+remain deferred until a recurring need establishes how they should work. Stage 3
+remains dormant. The dated checkpoints below retain their original test evidence.
+
 ## Protected single-owner pilot — 2026-11-30
 
 The owner authorized a bounded implementation stage around one complete
@@ -73,7 +90,7 @@ single comparison file to the same review. The expanded installed browser journe
 passed against the newly pinned wheel with a fixture certificate and constructed
 credentials.
 
-## Current priorities — 2026-12-06
+## Historical checkpoint — 2026-12-06
 
 The public evaluation release is [v0.2.9](https://github.com/YuzeJ21/Scope-Proof/releases/tag/v0.2.9)
 from `33e4a71`. GitHub [main](https://github.com/YuzeJ21/Scope-Proof/commit/17de539ffda4b2c189e3fe2be8e20e635933777b)
@@ -111,7 +128,7 @@ recorded benchmark level until it is measured again.
 
 <a id="current-priorities--2026-11-07"></a>
 
-## Current priorities — 2026-11-27
+## Historical checkpoint — 2026-11-27
 
 ### Next implementation stages — 2026-11-29
 

@@ -66,7 +66,7 @@ def pilot(tmp_path, monkeypatch):
     report = export_ci_comparison_html(compare_ci_status(
         state.bundle, (inputs / "B-scopeproof-manifest.json").read_bytes(),
         (inputs / "B-targeted-scopeproof-manifest.json").read_bytes(),
-    ))
+    ), include_summary=False)
     (root / "exports" / _REPORT).write_bytes(report.encode())
     return root
 

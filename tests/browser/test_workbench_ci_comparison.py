@@ -134,6 +134,7 @@ def test_installed_workbench_exports_explicit_ci_comparison_without_saving_revie
                 report.goto(destination.as_uri(), wait_until="load")
                 expect(report.get_by_role("heading", name="ScopeProof CI Context Comparison"))\
                     .to_be_visible()
+                report.get_by_text("Review identity and input fingerprints", exact=True).click()
                 for digest in (previous_digest, current_digest):
                     expect(report.get_by_text(digest, exact=True)).to_be_visible()
                 row = report.locator('tr[data-test-id="row_access"]')
@@ -282,6 +283,8 @@ def test_installed_build_b_comparison_recovers_from_stale_current_upload(
                 report.on("request", lambda request: report_requests.append(request.url)
                           if request.url.startswith(("http:", "https:")) else None)
                 report.goto(destination.as_uri(), wait_until="load")
+                expect(report.get_by_text("Outcome changes 1", exact=False)).to_be_visible()
+                report.get_by_text("Review identity and input fingerprints", exact=True).click()
                 for value in (review["head_sha"], *digests):
                     expect(report.get_by_text(value, exact=True).first).to_be_visible()
                 expect(report.get_by_text(
@@ -317,9 +320,10 @@ def test_installed_build_b_comparison_recovers_from_stale_current_upload(
                 )).to_be_visible()
                 expect(report.get_by_text(
                     "Inspect the current supplied results and cited runs for "
-                    "category_filter, row_entitlement. Resolve missing mappings separately.",
+                    "category_filter, row_entitlement.",
                     exact=True,
                 )).to_be_visible()
+                _exercise_guided_handoff(page, panel, report, inputs, runtime)
                 recipient.close()
                 assert _download_review_state(page) == original
         finally:
@@ -327,3 +331,43 @@ def test_installed_build_b_comparison_recovers_from_stale_current_upload(
     assert record.read_bytes() == originals["inputs/B-review.json"]
     assert {name: (packet / name).read_bytes() for name in originals} == originals
     assert external_requests == report_requests == []
+
+
+def _exercise_guided_handoff(page, panel, report, inputs: Path, runtime: Path) -> None:
+    """Repeat the same handoff from raw attempts, including narrow-screen review."""
+    def toggle(label):
+        _run_and_wait_for_streamlit_rerun(page, lambda: panel.get_by_text(
+            label, exact=True,
+        ).click())
+
+    def upload(label, filename):
+        field = panel.get_by_test_id("stFileUploader").filter(
+            has=page.get_by_text(label, exact=True),
+        ).locator("input[type=file]")
+        _run_and_wait_for_streamlit_rerun(page, lambda: field.set_input_files(inputs / filename))
+
+    toggle("Prepare CI results from individual attempts")
+    upload("Initial results", "B-ci.json")
+    toggle("Include a targeted rerun")
+    upload("Rerun results", "B-targeted-ci.json")
+    download = panel.get_by_role("button", name="Download CI comparison", exact=True)
+    expect(download).to_have_count(0)
+    confirm = "I confirm the tested commit, selected attempts and test mappings for this review"
+    toggle(confirm)
+    expect(download).to_be_enabled()
+    toggle("Group test results by requirement in the HTML comparison")
+    dest = runtime / "grouped.html"
+    _download_with_retry(page, button_name="Download CI comparison").save_as(dest)
+    report.goto(dest.as_uri(), wait_until="load")
+    for width in (1280, 390):
+        report.set_viewport_size({"width": width, "height": 844})
+        assert report.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        expect(report.get_by_role(
+            "heading", name="Confirmed requirements and supplied results", exact=True,
+        )).to_be_visible()
+        expect(report.get_by_text("New failures 1", exact=False)).to_be_visible()
+        expect(report.get_by_text(
+            "Recorded final acceptance (unchanged): No.", exact=True,
+        )).to_be_visible()
+    toggle(confirm)
+    expect(download).to_have_count(0)

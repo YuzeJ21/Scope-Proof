@@ -32,6 +32,15 @@ def test_ci_context_comparison_is_readable_offline_and_scrolls_by_keyboard(tmp_p
                 expect(page.get_by_role("heading", name="ScopeProof CI Context Comparison"))\
                     .to_be_visible()
                 assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+                expect(page.get_by_text("Outcome changes 1", exact=False)).to_be_visible()
+                expect(page.get_by_text("Retained failures 1", exact=False)).to_be_visible()
+                digest = page.get_by_text(comparison.previous_sha256, exact=True)
+                expect(digest).to_be_hidden()
+                disclosure = page.get_by_text("Review identity and input fingerprints", exact=True)
+                disclosure.press("Enter")
+                expect(digest).to_be_visible()
+                disclosure.press("Enter")
+                expect(digest).to_be_hidden()
                 rows = page.get_by_role("table", name="CI test changes").get_by_role("row")
                 assert rows.count() == 4
                 access = page.locator('tr[data-test-id="row_entitlement"]')
