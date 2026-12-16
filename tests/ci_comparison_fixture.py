@@ -5,6 +5,8 @@ from pathlib import Path
 from scopeproof_core.reviews.ci_status import load_ci_status_manifest
 from scopeproof_core.storage.json_store import JsonReviewStore
 
+SUMMARY_REPORT_SHA256 = "e19bcab857233fd3f8f07f0badd09328db0b28235a7529c72e2c0ea04665ef7d"
+
 
 def ci_comparison_inputs():
     root = Path(__file__).resolve().parents[1] / "docs/examples/ci-handoff/source/inputs"

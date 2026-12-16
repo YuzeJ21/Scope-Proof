@@ -36,6 +36,21 @@ class CITestComparison(BaseModel):
     current_criterion_ids: tuple[str, ...]
     previous: CITestStatus | None
     current: CITestStatus | None
+    source_changed: bool = False
+    metadata_changed: bool = False
+    assertion_changed: bool = False
+
+    @property
+    def outcome_changed(self) -> bool:
+        """Only compare the effective status of a test mapped in both inputs."""
+        return (
+            self.previous is not None and self.current is not None
+            and self.previous.status != self.current.status
+        )
+
+    @property
+    def mapping_changed(self) -> bool:
+        return self.previous_criterion_ids != self.current_criterion_ids
 
 
 class CIRunComparison(BaseModel):
@@ -73,16 +88,6 @@ def _tests(
                 raise ValueError("inconsistent supplied status for a shared test")
             criteria.setdefault(test.test_id, []).append(criterion.criterion_id)
     return tests, {test: tuple(ids) for test, ids in criteria.items()}
-
-
-def _cited_run_details(
-    test: CITestStatus, runs: dict[str, CIStatusRun],
-) -> tuple[tuple[str, str, str], ...]:
-    cited_runs = (runs[run_id] for run_id in test.run_ids)
-    return tuple(
-        (run.head_sha, run.source_url, run.outcomes[test.test_id])
-        for run in cited_runs
-    )
 
 
 class CIStatusComparison(BaseModel):
@@ -177,18 +182,23 @@ class CIStatusComparison(BaseModel):
             change = _change(before, after)
             before_ids = previous_criteria.get(test_id, ())
             after_ids = current_criteria.get(test_id, ())
-            if (
-                before is not None and after is not None and change == "unchanged"
-                and (before_ids != after_ids or (
-                    _cited_run_details(before, previous_runs)
-                    != _cited_run_details(after, current_runs)
-                ))
-            ):
-                change = "changed"
+            source = metadata = assertion = False
+            if before is not None and after is not None:
+                # Compare shared citations by ID. A different source is not by
+                # itself a new outcome or a change to the tested commit.
+                source = before.run_ids != after.run_ids
+                for run_id in set(before.run_ids).intersection(after.run_ids):
+                    old, new = previous_runs[run_id], current_runs[run_id]
+                    source |= old.source_url != new.source_url
+                    metadata |= old.head_sha != new.head_sha
+                    assertion |= old.outcomes[test_id] != new.outcomes[test_id]
+                if before_ids != after_ids or source or metadata or assertion:
+                    change = "changed"
             rows.append(CITestComparison(
                 test_id=test_id, change=change,
                 previous_criterion_ids=before_ids, current_criterion_ids=after_ids,
                 previous=before, current=after,
+                source_changed=source, metadata_changed=metadata, assertion_changed=assertion,
             ))
         return tuple(rows)
 

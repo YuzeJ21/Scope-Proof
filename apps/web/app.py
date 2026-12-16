@@ -14,7 +14,9 @@ from uuid import uuid4
 import streamlit as st
 
 from apps.pilot.storage import workbench_store
+from apps.web.ci_discovery import render_linked_requirements
 from apps.web.ci_status import render_criterion_ci_status, retire_ci_snapshot_download
+from apps.web.dashboard import render_dashboard, render_intake_guide
 from apps.web.decision_context_comparison import render_decision_context_comparison
 from apps.web.deferred_exports import deferred_review_export, deferred_saved_comparison_export
 from apps.web.final_acceptance_comparison import render_final_acceptance_comparison
@@ -37,6 +39,7 @@ from apps.web.junit_correction import (
 )
 from apps.web.junit_mapping import clear_junit_mapping_draft, render_junit_mapping_draft
 from apps.web.launcher import WORKBENCH_STORAGE_ENV
+from apps.web.reverification import render_reverification_guide
 from apps.web.review_transfer import render_review_transfer
 from apps.web.saved_comparison import (
     clear_saved_comparison_selection,
@@ -96,6 +99,7 @@ from scopeproof_core.alpha.storage import (
     default_alpha_case_directory,
 )
 from scopeproof_core.build_identity import current_core_source_identity
+from scopeproof_core.criteria.checklist import parse_checklist
 from scopeproof_core.criteria.confirmation import (
     build_criteria_source_provenance,
     canonical_criteria_sha256,
@@ -295,6 +299,50 @@ st.markdown(
     }
     [data-testid="stAlert"] {
         border-left: 3px solid var(--scopeproof-warning);
+    }
+    .sp-journey {
+        display: flex;
+        flex-wrap: wrap;
+        gap: .25rem 1rem;
+        border-block: 1px solid #36434c;
+        padding-block: .4rem;
+    }
+    .sp-journey > a, .sp-journey > span {
+        flex: 1 0 auto;
+        padding: .5rem .1rem;
+        font-weight: 600;
+        font-size: .95rem;
+        white-space: nowrap;
+    }
+    .sp-journey > a {
+        color: var(--scopeproof-cyan);
+        text-underline-offset: .25em;
+    }
+    .sp-journey > span { color: #a7b3c3; }
+    .sp-journey [aria-hidden] {
+        color: #a7b3c3;
+        margin-right: .3rem;
+        font: .78rem ui-monospace, monospace;
+    }
+    .sp-summary {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: .75rem;
+        margin: .25rem 0;
+    }
+    .sp-summary dt { color: #bfced7; font-weight: 500; font-size: .9rem; }
+    .sp-summary dd {
+        margin: 0;
+        font-weight: 600;
+        font-size: 1.75rem;
+        font-variant-numeric: tabular-nums;
+    }
+    .st-key-review_dashboard {
+        border-top: 2px solid var(--scopeproof-cyan);
+    }
+    @media (max-width: 50rem) {
+        .sp-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        [data-testid="stMainBlockContainer"] { padding-inline: 1rem; }
     }
     @media (prefers-reduced-motion: reduce) {
         *, *::before, *::after {
@@ -798,11 +846,11 @@ def _saved_requirements_for_refresh(
     return saved.criteria_revision
 
 
-def _prepare_from_text(text: str) -> None:
-    drafts = parse_criteria(text)
+def _prepare_from_text(text: str, checklist: list[Criterion] | None = None) -> None:
     st.session_state["staged_requirements_pr"] = None
-    st.session_state["criteria"] = [
-        Criterion(criterion_id=draft.criterion_id, text=draft.text) for draft in drafts
+    st.session_state["criteria"] = checklist if checklist is not None else [
+        Criterion(criterion_id=draft.criterion_id, text=draft.text)
+        for draft in parse_criteria(text)
     ]
     _clear_criteria_draft(st.session_state["criteria"])
     _reset_analysis()
@@ -1224,6 +1272,13 @@ def _render_loaded_source_identity(snapshot: PullRequestSnapshot) -> None:
         )
 
 
+def _clear_matrix_view() -> None:
+    st.session_state.update(
+        matrix_search="", matrix_order="Confirmed order", status_filter=[],
+        priority_filter=[], blocking_only=False, evidence_level_filter=[],
+    )
+
+
 def _render_ci_observation_summary(bundle: ReviewBundle) -> None:
     observation = bundle.review.ci_observation
     with st.container(border=True):
@@ -1465,14 +1520,12 @@ if autosaved and current_review_state is not None:
     )
 
 st.title("ScopeProof")
-st.markdown(
-    "**See which acceptance criteria have credible PR evidence—and which still need review.**"
+st.markdown("See which acceptance criteria have credible PR evidence and which need review.")
+st.caption(
+    "No paid LLM API. ScopeProof does not replace QA or prove correctness. "
+    "You decide what to accept."
 )
-st.markdown(
-    "> ScopeProof surfaces auditable candidate evidence. "
-    "It does not replace QA or prove correctness."
-)
-st.caption("No paid LLM API. Deterministic rules. Human acceptance stays visible.")
+review_header = st.container()
 
 has_unsaved_review = bool(
     current_review_state is not None
@@ -1537,20 +1590,19 @@ if source_observation_conflict:
     )
 
 st.header("1 · Start Review")
-st.markdown("**Public PR → Confirm criteria → Review coverage → Record decisions → Export**")
-st.caption(
-    "Five bounded stages keep source loading, human confirmation, candidate analysis, "
-    "reviewer decisions, and exports separate."
-)
-pr_url = st.text_input(
+st.caption("Public PR → Confirm criteria → Review coverage → Record decisions → Export")
+public_entry, sample_entry = st.columns([3, 2], gap="medium")
+pr_url = public_entry.text_input(
     "Public GitHub pull request URL",
     placeholder="https://github.com/owner/repository/pull/123",
     key="pr_url",
 )
 pr_url_is_valid = False
+switching_source = False
+discard_staged_required = False
 if pr_url.strip():
     try:
-        parse_pr_url(pr_url)
+        target_owner, target_repo, target_number = parse_pr_url(pr_url)
     except InvalidPullRequestUrl:
         st.warning(
             "Enter a public GitHub pull request URL in this format: "
@@ -1558,15 +1610,44 @@ if pr_url.strip():
         )
     else:
         pr_url_is_valid = True
-fetch_action_placeholder = st.empty()
+        previous_snapshot = st.session_state["snapshot"]
+        demo_source = st.session_state["criteria_source_mode"] == "demo"
+        switching_source = demo_source or (
+            previous_snapshot is not None and (
+                previous_snapshot.repository.casefold(), previous_snapshot.pr_number,
+            ) != (f"{target_owner}/{target_repo}".casefold(), target_number)
+        )
+        if switching_source and current_review_state is None:
+            staged_text = st.session_state["requirements_input"]
+            staged_criteria = st.session_state["criteria"]
+            has_unsaved_source = bool(
+                (staged_text or staged_criteria) and not st.session_state["staged_requirements_pr"]
+            )
+            if demo_source:
+                sample = load_demo_labels()
+                has_unsaved_source = (
+                    staged_text != sample["source_text"]
+                    or staged_criteria != [Criterion.model_validate(c) for c in sample["criteria"]]
+                )
+            if has_pending_review_drafts or has_unsaved_source:
+                discard_staged_required = not public_entry.checkbox(
+                    "Discard the staged requirements when the new pull request loads",
+                    key=(
+                        f"discard_staged_{source_text_sha256(pr_url)}_"
+                        f"{source_text_sha256(staged_text)}_"
+                        f"{canonical_criteria_sha256(staged_criteria)}"
+                    ),
+                )
+            else:
+                public_entry.caption("The new pull request starts with its own requirements.")
+fetch_action_placeholder = public_entry.empty()
 alpha_feedback_mode = bool(st.session_state.get("alpha_feedback_mode", False))
 
-with st.container(border=True):
+with sample_entry.container(border=True):
     st.markdown("**Deliberately constructed demonstration**")
     st.caption(
-        "A visible practice-data path. Any saved record remains constructed-demo-tagged and "
-        "segregated from genuine review claims. It is not a public PR, customer case, production "
-        "result, or validation claim."
+        "Practice with four CSV export criteria offline. Saved records remain "
+        "constructed-demo-tagged and segregated from genuine review claims."
     )
     if st.button(
         "Load deliberately constructed demo",
@@ -1714,10 +1795,11 @@ if fetch_action_placeholder.button(
     disabled=(
         not pr_url_is_valid
         or not alpha_qualification_ready
+        or discard_staged_required
         or replacement_blocked
     ),
     use_container_width=True,
-) and not has_pending_scope_draft:
+) and not (has_pending_scope_draft or discard_staged_required):
     head_check_state = None
     if (
         checking_reopened_review
@@ -1733,7 +1815,8 @@ if fetch_action_placeholder.button(
     snapshot = None
     try:
         client = GitHubClient(token=github_token or None)
-        snapshot = client.fetch_pull_request(pr_url)
+        with st.spinner("Loading the public pull request and checks…"):
+            snapshot = client.fetch_pull_request(pr_url)
         if head_check_state is not None:
             observe_current_head(head_check_state, snapshot)
         candidate_files = []
@@ -1760,7 +1843,10 @@ if fetch_action_placeholder.button(
             else None
         )
         staged_pr = st.session_state["staged_requirements_pr"]
-        if checking_reopened_review or (staged_pr is not None and staged_pr != loaded_pr):
+        if (
+            checking_reopened_review or switching_source
+            or (staged_pr is not None and staged_pr != loaded_pr)
+        ):
             criteria = saved_requirements.criteria if saved_requirements is not None else []
             source_text = saved_requirements.source_text if saved_requirements is not None else ""
             st.session_state["staged_requirements_pr"] = (
@@ -2002,6 +2088,15 @@ if ingestion_limitations_source is None and current_review_state is not None:
     ingestion_limitations_source = current_review_state.review
 _render_ingestion_limitations(ingestion_limitations_source)
 
+st.markdown("### Requirements input")
+if (
+    loaded_snapshot is not None
+    and not alpha_feedback_mode
+    and not requirements_submission_blocked
+    and current_review_state is None
+):
+    render_linked_requirements(loaded_snapshot)
+
 requirements_text = st.text_area(
     "Product requirements or acceptance criteria",
     height=150,
@@ -2027,17 +2122,49 @@ requirements_are_prepared = (
     and st.session_state["bundle"] is None
     and requirements_text == st.session_state["source_text"]
 )
-if st.button(
-    "Prepare criteria",
-    key="prepare_criteria",
-    disabled=(
-        not bool(requirements_text.strip())
-        or requirements_submission_blocked
-        or requirements_are_prepared
+checklist_preview: list[Criterion] | None = None
+checklist_mode = bool(requirements_text.strip()) and not requirements_are_prepared and st.toggle(
+    "Preview a Markdown or Jira checklist",
+    key="checklist_mode",
+    help=(
+        "Paste one list or a ticket with an Acceptance Criteria heading. Use bullets, "
+        "numbers, Markdown tasks or Jira # list items. Keep each item on one line."
     ),
-) and not has_pending_scope_draft:
+)
+if checklist_mode:
+    try:
+        checklist_preview = parse_checklist(requirements_text)
+    except ValueError as error:
+        st.warning(str(error))
+    else:
+        st.caption(
+            f"Review {len(checklist_preview)} proposed items and their source lines. "
+            "Only the rows below become criteria. The full source remains attached. "
+            "Checked boxes do not count as decisions."
+        )
+        st.code(
+            "\n".join(
+                f"{item.source_span} · {item.criterion_id}   {item.text}"
+                for item in checklist_preview
+            ),
+            language=None, wrap_lines=True,
+        )
+prepare_disabled = (
+    not bool(requirements_text.strip())
+    or requirements_submission_blocked
+    or requirements_are_prepared
+    or (checklist_mode and not checklist_preview)
+)
+if st.button(
+    "Prepare listed criteria" if checklist_mode else "Prepare criteria",
+    key=(
+        f"prepare_list_{source_text_sha256(requirements_text)}" if checklist_mode
+        else "prepare_criteria"
+    ),
+    disabled=prepare_disabled,
+) and not prepare_disabled:
     st.session_state["source_text"] = requirements_text
-    _prepare_from_text(requirements_text)
+    _prepare_from_text(requirements_text, checklist_preview)
     st.rerun()
 
 if requirements_are_prepared and not st.session_state["criteria_confirmed"]:
@@ -2281,6 +2408,7 @@ else:
         key="confirm_criteria",
         disabled=(
             bool(blank_criterion_ids)
+            or has_pending_requirements_draft
             or explicit_draft_resolution_required
             or not criteria_source_reference
             or not criteria_source_confirmer
@@ -2307,7 +2435,7 @@ else:
             "Unconfirmed criteria edits discarded without changing the review."
         )
         st.rerun()
-    if confirm_clicked and not has_pending_scope_draft:
+    if confirm_clicked and not has_pending_scope_draft and not has_pending_requirements_draft:
         state: ReviewState | None = st.session_state["review_state"]
         alpha_case = None
         try:
@@ -2417,6 +2545,8 @@ elif has_pending_criteria_source:
         "Criteria source changes are pending confirmation. The saved review still uses the "
         "last confirmed source snapshot. Reconfirm before analysis, export, or acceptance."
     )
+elif has_pending_requirements_draft and criteria:
+    st.caption("Prepare or discard the changed requirements before confirmation and analysis.")
 elif criteria_edits_pending:
     st.warning(
         "Criteria edits are pending confirmation. Visible evidence and verdict still use "
@@ -2448,6 +2578,7 @@ analysis_disabled = not (
     and st.session_state["criteria_confirmed"]
     and bool(st.session_state["criteria"])
     and not criteria_edits_pending
+    and not has_pending_requirements_draft
     and not has_pending_criteria_source
     and not has_missing_active_provenance
     and (
@@ -2460,7 +2591,9 @@ if not analysis_disabled and analysis_continuation_placeholder is not None:
         "[Continue to run deterministic analysis](#run-deterministic-analysis)"
     )
 st.markdown("### Run deterministic analysis")
-if st.button("Run deterministic analysis", key="run_analysis", disabled=analysis_disabled):
+if st.button(
+    "Run deterministic analysis", key="run_analysis", disabled=analysis_disabled,
+) and not analysis_disabled:
     try:
         existing_state = st.session_state["review_state"]
         saved_continuation = (
@@ -2541,6 +2674,14 @@ saved_comparison, saved_comparison_selection = render_saved_comparison_selector(
     ),
 )
 if bundle is None:
+    with review_header:
+        render_intake_guide(
+            has_source=loaded_snapshot is not None,
+            prepared=bool(criteria),
+            demo=st.session_state["criteria_source_mode"] == "demo",
+            can_analyze=not analysis_disabled,
+            pending_text=has_pending_requirements_draft,
+        )
     st.info("Confirm criteria and run analysis to generate the evidence matrix.")
     if review_save_notice is not None:
         st.success(review_save_notice)
@@ -2586,6 +2727,7 @@ else:
             )
     if comparison is not None and not source_observation_conflict:
         st.markdown("### Re-review comparison")
+        render_reverification_guide(comparison, bundle)
         st.caption("Automatic candidates and recorded selected-reference context stay separate.")
         st.caption(f"Previous head: {comparison.previous_head_sha}")
         st.caption(f"Current head: {comparison.current_head_sha}")
@@ -3663,6 +3805,16 @@ else:
         f"None {evidence_strength_counts[EvidenceStatus.NO_CANDIDATE]} · "
         f"Incomplete {evidence_strength_counts[EvidenceStatus.ANALYSIS_INCOMPLETE]}"
     )
+    search_column, sort_column = st.columns([3, 2])
+    matrix_search = search_column.text_input(
+        "Search criterion ID or requirement", key="matrix_search",
+        placeholder="For example, AC-02 or active filters",
+    ).strip().casefold()
+    matrix_order = sort_column.selectbox(
+        "Order evidence by",
+        options=["Confirmed order", "Blocking first", "Fewest candidates", "Awaiting decision"],
+        key="matrix_order",
+    )
     with st.expander("Filter evidence matrix (optional)", expanded=False):
         status_filter = st.multiselect(
             "Filter evidence status",
@@ -3687,8 +3839,24 @@ else:
             key="evidence_level_filter",
             help="Match the candidate level or the level linked to the current manual decision.",
         )
+    if (
+        matrix_search or matrix_order != "Confirmed order" or status_filter
+        or priority_filter or blocking_only or evidence_level_filter
+    ):
+        st.button("Reset evidence view", key="reset_matrix", on_click=_clear_matrix_view)
     matrix = []
-    for criterion in bundle.criteria:
+    matrix_criteria = list(bundle.criteria)
+    if matrix_order == "Blocking first":
+        matrix_criteria.sort(key=lambda c: c.criterion_id not in blocking_criteria)
+    elif matrix_order == "Fewest candidates":
+        matrix_criteria.sort(key=lambda c: len(finding_by_id[c.criterion_id].evidence_ids))
+    elif matrix_order == "Awaiting decision":
+        matrix_criteria.sort(key=lambda c: c.criterion_id in resolution_by_id)
+    for criterion in matrix_criteria:
+        if matrix_search and matrix_search not in (
+            f"{criterion.criterion_id} {criterion.text}".casefold()
+        ):
+            continue
         finding = finding_by_id[criterion.criterion_id]
         coverage = coverage_by_id[criterion.criterion_id]
         if status_filter and coverage.evidence_status not in status_filter:
@@ -3735,8 +3903,8 @@ else:
         st.info("No criteria match the current filters.")
     else:
         st.caption(
-            "Each evidence card preserves the criterion, requirement, priority, evidence "
-            "status, evidence types, and reviewer decision without hiding mobile content."
+            f"Showing {len(matrix)} of {len(bundle.criteria)} criteria. "
+            "Filters and sorting affect this view only."
         )
         for row in matrix:
             with st.container(border=True):
@@ -4182,7 +4350,8 @@ else:
                     "level for " + ", ".join(below_required_verification) + ". "
                     "E4 requires explicit human acceptance for the reviewed commit."
                 )
-        render_criterion_ci_status(
+        st.markdown("### Verification")
+        ci_statuses = render_criterion_ci_status(
             bundle,
             available=not review_truth_conflict,
             prepare_download=(
@@ -4192,6 +4361,12 @@ else:
             ),
             review_saved=expected_export_fingerprint is not None,
         )
+        with review_header:
+            render_dashboard(
+                bundle, statuses=ci_statuses, comparison=comparison,
+                pending=has_pending_current_review, conflict=review_truth_conflict,
+                unresolved=unresolved_ids, blockers=overview_blocker_ids,
+            )
         st.header("6 · Summary & Export")
         review_status = (
             "Refresh required"
@@ -4403,11 +4578,15 @@ with st.sidebar:
         )
     else:
         _render_sidebar_step("Next — Load a public PR or demo", "#1-start-review")
-    if has_criteria:
+    if has_pending_requirements_draft:
+        _render_sidebar_step("Next — Prepare the changed requirements", "#requirements-input")
+    elif has_criteria:
         _render_sidebar_step("Complete — Criteria prepared", "#2-confirm-criteria")
     else:
         _render_sidebar_step("Locked — Prepare at least one criterion")
-    if criteria_edits_pending:
+    if has_pending_requirements_draft:
+        _render_sidebar_step("Locked — Confirm criteria")
+    elif criteria_edits_pending:
         _render_sidebar_step("Next — Confirm updated criteria", "#2-confirm-criteria")
     elif criteria_are_confirmed:
         _render_sidebar_step("Complete — Criteria confirmed", "#2-confirm-criteria")
@@ -4417,7 +4596,7 @@ with st.sidebar:
         _render_sidebar_step("Locked — Confirm criteria")
     if has_analysis:
         _render_sidebar_step("Complete — Analysis generated", "#3-decision-progress")
-    elif criteria_are_confirmed:
+    elif not analysis_disabled:
         _render_sidebar_step(
             "Next — Run deterministic analysis", "#run-deterministic-analysis"
         )

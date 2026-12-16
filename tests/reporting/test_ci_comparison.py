@@ -7,7 +7,7 @@ import pytest
 
 from scopeproof_core.reporting.ci_comparison import export_ci_comparison_html
 from scopeproof_core.reviews.ci_comparison import CI_COMPARISON_BOUNDARY, compare_ci_status
-from tests.ci_comparison_fixture import ci_comparison_inputs
+from tests.ci_comparison_fixture import SUMMARY_REPORT_SHA256, ci_comparison_inputs
 from tests.test_offline_handoff_sample import ReportParser
 
 
@@ -119,3 +119,86 @@ def test_run_reference_query_parameters_are_escaped():
     assert "?task=one&amp;scope=two" in html
     assert "?task=one&scope=two" not in html
     assert sha256(after).hexdigest() in html
+
+
+def test_executive_summary_separates_link_changes_from_failed_tests():
+    state, current, _, before, _ = ci_comparison_inputs()
+    current.runs[-1].source_url += "?renamed"
+    value = compare_ci_status(state.bundle, before, current.model_dump_json().encode())
+    html = export_ci_comparison_html(value)
+    summary = html.split("<details>")[0]
+    assert "Outcome changes 0" in summary
+    assert "Source changes 3" in summary
+    assert "Retained failures 1" in summary
+    assert "New failures 0" in summary
+    assert "Recorded final acceptance (unchanged): <strong>No</strong>" in summary
+    assert "What to check next" in summary and "category_filter" in summary
+    assert "Expected and observed values" in summary
+    assert value.previous_sha256 not in summary
+
+
+def test_follow_up_requests_mapping_only_for_current_gaps():
+    state, _, current, before, _ = ci_comparison_inputs()
+
+    def summary():
+        report = compare_ci_status(state.bundle, before, current.model_dump_json().encode())
+        return export_ci_comparison_html(report).split("<details>")[0]
+
+    complete = summary()
+    assert "Resolve missing mappings" not in complete
+    assert "Confirm test mappings" not in complete
+    assert "original test output" in complete
+
+    del current.expected_tests["AC-03"]
+    for run in current.runs:
+        del run.outcomes["csv_header"]
+    assert "Confirm test mappings for AC-03." in summary()
+
+
+def test_first_failure_resolution_and_conflict_stay_distinct():
+    state, current, _, before, _ = ci_comparison_inputs()
+    current.runs[-1].outcomes.update(category_filter="passed", csv_header="failed")
+    html = export_ci_comparison_html(
+        compare_ci_status(state.bundle, before, current.model_dump_json().encode())
+    )
+    assert "Outcome changes 2" in html
+    assert "New failures 1" in html and "Resolved failures 1" in html
+    assert "Retained failures 0" in html and "Skipped 1" in html
+    current.runs.append(current.runs[-1].model_copy(update={
+        "run_id": "conflict", "outcomes": {"category_filter": "failed"},
+    }))
+    html = export_ci_comparison_html(
+        compare_ci_status(state.bundle, before, current.model_dump_json().encode())
+    )
+    assert "Resolved failures 0" in html and "Conflicts 1" in html
+    assert "Unknown 1" in html and "Exact-build results conflict" in html
+
+
+def test_original_report_formats_regenerate_their_pinned_bytes():
+    from scripts.prepare_owner_pilot import CURRENT_REPORT_SHA256, LEGACY_REPORT_SHA256
+
+    value = comparison()
+    for options, digest in [
+        ({"include_criteria_revision": False}, LEGACY_REPORT_SHA256),
+        ({"include_summary": False}, CURRENT_REPORT_SHA256),
+        ({}, SUMMARY_REPORT_SHA256),
+    ]:
+        assert sha256(export_ci_comparison_html(value, **options).encode()).hexdigest() == digest
+
+
+def test_grouped_requirement_handoff_keeps_wording_once_and_retains_run_links():
+    from html import escape
+
+    value = comparison()
+    report = export_ci_comparison_html(value, group_by_requirement=True)
+    default = export_ci_comparison_html(value)
+    assert "Confirmed requirements and supplied results" in report
+    for criterion in value.bundle.criteria:
+        assert report.count(escape(criterion.text)) == default.count(escape(criterion.text)) == 1
+    row = report.split("<h3>AC-02</h3>")[1].split("<h3>AC-03</h3>")[0]
+    assert "Previous · Explicitly skipped" in row and "Current · Failed" in row
+    assert ">B-targeted</a>" in row
+    for link in re.findall(r'href="#([^"]+)"', report):
+        assert report.count(f'id="{link}"') == 1
+    assert export_ci_comparison_html(value, group_by_requirement=True) == report
+    assert "Recorded final acceptance (unchanged): <strong>No</strong>" in report

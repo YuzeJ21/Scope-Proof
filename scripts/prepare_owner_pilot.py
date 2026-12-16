@@ -7,6 +7,7 @@ Real passwords are entered only through the existing pilot CLI's hidden prompts.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import os
 import shlex
@@ -74,7 +75,10 @@ def _validate_owner_root(root: Path) -> Path:
     if any((parent / ".git").exists() for parent in (root, *root.parents)):
         raise ValueError("Owner storage must be outside every repository checkout")
     if not root.parent.is_dir() or not os.access(root.parent, os.W_OK | os.X_OK):
-        raise ValueError("The owner directory's parent is unwritable in this session")
+        raise ValueError(
+            "The owner directory's parent is unwritable in this session. "
+            "Use --root with a new directory beneath a writable parent outside the checkout."
+        )
     return root
 
 
@@ -105,7 +109,10 @@ def _validate_tls_method(
     certificate: Path | None, private_key: Path | None, *, interactive: bool,
 ) -> None:
     if tls_method not in {"mkcert", "provided"}:
-        raise ValueError("Choose mkcert or an existing trusted certificate")
+        raise ValueError(
+            "Use --tls-method provided with --certificate and --private-key for a trusted "
+            "localhost certificate, or select --tls-method mkcert with explicit trust approval."
+        )
     if tls_method == "mkcert":
         if not approve_local_trust:
             raise ValueError("mkcert installation and local trust changes need explicit approval")
@@ -155,11 +162,19 @@ def report_digest_for_wheel(digest: str) -> str:
         return CURRENT_REPORT_SHA256
     if digest == LEGACY_WHEEL_SHA256:
         return LEGACY_REPORT_SHA256
-    raise ValueError("The installer wheel differs from the verified SHA-256 pins or is missing")
+    raise ValueError(
+        "The installer wheel differs from the verified SHA-256 pins. "
+        "Stop and check the original pilot kit against its independently retained checksum."
+    )
 
 
 def _verified_installer(wheel: Path) -> tuple[str, str]:
     digest = _artifact_digest(wheel)
+    if not digest:
+        raise ValueError(
+            "No installer file found. Run the helper from the extracted kit "
+            "or specify its verified installer with --wheel."
+        )
     return digest, report_digest_for_wheel(digest)
 
 
@@ -198,6 +213,8 @@ def preflight(
         wheel_digest, report_digest = _verified_installer(wheel)
         print(f"Installer SHA-256 {wheel_digest}")
         print(f"Expected Build B comparison SHA-256 {report_digest}")
+        if wheel_digest != CURRENT_WHEEL_SHA256:
+            print("Earlier pilot installer. Confirm the version and matching recovery kit.")
 
     checks = (
         ("Interactive Terminal", partial(_require_terminal, sys.stdin.isatty())),
@@ -223,9 +240,15 @@ def preflight(
         except (ValueError, OSError) as exc:
             reason = str(exc) if isinstance(exc, ValueError) else exc.strerror
             print(f"Blocked — {label}. {reason or 'Prerequisite unavailable.'}")
+            if check is _socket_preflight and isinstance(exc, OSError):
+                if exc.errno == errno.EADDRINUSE:
+                    print("Port 8443 is already in use. Check for an existing pilot before setup.")
+                elif exc.errno in (errno.EACCES, errno.EPERM):
+                    print("Retry --preflight in a Terminal that permits local connections.")
             ready = False
         else:
             print(f"Passed — {label}.")
+    print("No files were installed. This check does not verify browser trust or backup recovery.")
     return 0 if ready else 2
 
 

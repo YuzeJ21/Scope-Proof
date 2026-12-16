@@ -13,6 +13,12 @@ in one offline HTML report. The commands use the released wheel and the ZIP's ex
 The walkthrough snapshots retain their original `0.2.9.dev0` producer.
 Development source is **0.2.10.dev0**, unpublished.
 
+**Using the development checkout?** [Prepare a report from individual attempts](docs/evaluation-guide.md#prepare-a-comparison-from-separate-results-in-development).
+Select individual reports or choose a file from each report-only ZIP. Review the mappings
+and confirm the tested commit and attempts. You can inspect a
+targeted rerun without writing a CI manifest. The workbench keeps reported results
+separate from your acceptance decision.
+
 **A protected single-owner pilot is available on development source.**
 The [pilot runbook](docs/pilot/single-owner.md) covers TLS-only owner access,
 explicit persistent storage, restart and backup recovery, and the complete
@@ -82,7 +88,7 @@ at main `388b7dae276253ac015efd852cd510bc3999f9fd`; its resulting-main CI passed
 authorized [Pages publication](https://github.com/YuzeJ21/Scope-Proof/actions/runs/42494611672)
 then published that exact revision. All 12 public files matched source, 20 link destinations and
 desktop/mobile/media checks passed for that earlier publication. The later v0.2.7 site alignment also has separate publication evidence. The current site source
-points to v0.2.8. Website deployments are recorded by the
+points to v0.2.9. This source change has not been deployed. Website deployments are recorded by the
 [manual Pages workflow](https://github.com/YuzeJ21/Scope-Proof/actions/workflows/pages.yml).
 The [live evaluation site](https://yuzej21.github.io/Scope-Proof/) is verified separately from the package.
 The historical

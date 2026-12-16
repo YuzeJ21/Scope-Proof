@@ -120,6 +120,12 @@ def _require_archive_and_report(payloads: dict[str, bytes], report_digest: str) 
         and "include_criteria_revision" in signature(export_ci_comparison_html).parameters
     ):
         report_html = export_ci_comparison_html(comparison, include_criteria_revision=False)
+    elif (
+        report_digest == setup.CURRENT_REPORT_SHA256
+        and "include_summary" in signature(export_ci_comparison_html).parameters
+    ):
+        # The revision-bearing pinned installers predate the executive summary.
+        report_html = export_ci_comparison_html(comparison, include_summary=False)
     else:
         report_html = export_ci_comparison_html(comparison)
     report = report_html.encode()
