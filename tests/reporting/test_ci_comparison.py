@@ -7,7 +7,7 @@ import pytest
 
 from scopeproof_core.reporting.ci_comparison import export_ci_comparison_html
 from scopeproof_core.reviews.ci_comparison import CI_COMPARISON_BOUNDARY, compare_ci_status
-from tests.ci_comparison_fixture import ci_comparison_inputs
+from tests.ci_comparison_fixture import SUMMARY_REPORT_SHA256, ci_comparison_inputs
 from tests.test_offline_handoff_sample import ReportParser
 
 
@@ -181,6 +181,7 @@ def test_original_report_formats_regenerate_their_pinned_bytes():
     for options, digest in [
         ({"include_criteria_revision": False}, LEGACY_REPORT_SHA256),
         ({"include_summary": False}, CURRENT_REPORT_SHA256),
+        ({}, SUMMARY_REPORT_SHA256),
     ]:
         assert sha256(export_ci_comparison_html(value, **options).encode()).hexdigest() == digest
 

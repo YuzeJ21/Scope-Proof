@@ -1,6 +1,8 @@
 """Rehearse making and reopening an exact-commit comparison without editing JSON."""
 
+from io import BytesIO
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 from streamlit.testing.v1 import AppTest
@@ -226,3 +228,76 @@ def test_constructed_ticket_to_rerun_decision_and_report(tmp_path, monkeypatch):
     assert any(b.label == "Download CI comparison" for b in app.get("download_button"))
     assert "Recorded final acceptance (unchanged): <strong>No" in reports[-1]()
     print(f"Mocked ticket through JUnit, decision and HTML inspection {perf_counter()-start:.2f}s")
+
+def _zip_report(app, label, entries):
+    buffer = BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        for name, content in entries.items():
+            archive.writestr(name, content)
+    app = _by_label(app.file_uploader, label + " results").set_value(
+        ("artifact.zip", buffer.getvalue(), "application/zip"),
+    ).run()
+    assert not app.exception
+    return app
+
+
+def test_zip_requires_selection_and_reconfirmation_for_identical_member_bytes(guided, monkeypatch):
+    app, record = guided
+    original = record.read_bytes()
+    html = _capture_downloads(monkeypatch, "Download CI comparison")
+    package = _capture_downloads(monkeypatch, "Download CI comparison file")
+    initial = (_INPUTS / "B-ci.json").read_bytes()
+    rerun = (_INPUTS / "B-targeted-ci.json").read_bytes()
+    app = _zip_report(app, "Initial", {"attempt/initial.json": initial})
+    choose = _by_label(app.selectbox, "Initial report in ZIP")
+    assert choose.value is None and not html
+    assert not any(item.label.startswith("Tests for ") for item in app.multiselect)
+    choose.select("attempt/initial.json").run()
+    _by_label(app.checkbox, "Include a targeted").check().run()
+    app = _zip_report(app, "Rerun", {"a.json": rerun, "b.json": rerun})
+    _by_label(app.selectbox, "Rerun report in ZIP").select("a.json").run()
+    assert not html and not package
+    _by_label(app.checkbox, _CONFIRM).check().run()
+    assert not app.exception
+    first = html[-1], package[-1]
+    assert "New failures 1" in first[0]()
+    assert "Retained failures 1" in first[0]()
+    assert "artifact.zip" not in first[1]() and "a.json" not in first[1]()
+    _by_label(app.selectbox, "Rerun report in ZIP").select("b.json").run()
+    assert not _by_label(app.checkbox, _CONFIRM).value
+    for old in first:
+        with pytest.raises(DeferredExportUnavailable):
+            old()
+    _by_label(app.checkbox, _CONFIRM).check().run()
+    second = html[-1]
+    assert "New failures 1" in second()
+    app = _zip_report(app, "Rerun", {"b.json": rerun})
+    assert _by_label(app.selectbox, "Rerun report in ZIP").value is None
+    with pytest.raises(DeferredExportUnavailable):
+        second()
+    assert original == record.read_bytes()
+
+
+def test_zip_keeps_wrong_commit_rejected_and_supports_plain_file_recovery(guided):
+    app, _ = guided
+    app = _zip_report(app, "Initial", {"previous.json": (_INPUTS / "A-ci.json").read_bytes()})
+    _by_label(app.selectbox, "Initial report in ZIP").select("previous.json").run()
+    assert any("tested commit differs" in msg.value for msg in app.error)
+    app = _zip_report(app, "Initial", {"../bad.xml": b"<testsuite/>"})
+    assert any("relative paths" in msg.value for msg in app.error)
+    assert not any(item.label.startswith(_CONFIRM) for item in app.checkbox)
+    app = _upload(app, "Initial results", "B-ci.json")
+    assert not app.error and not _by_label(app.checkbox, _CONFIRM).value
+
+
+def test_junit_archive_does_not_supply_source_or_reuse_another_members_source(guided):
+    app, _ = guided
+    xml = b'<testsuite name="ci"><testcase name="csv"/></testsuite>'
+    app = _zip_report(app, "Initial", {"x.xml": xml, "y.xml": xml})
+    _by_label(app.selectbox, "Initial report in ZIP").select("x.xml").run()
+    assert not _by_label(app.text_input, "Initial tested commit").value
+    _by_label(app.text_input, "Initial run ID").set_value("77").run()
+    _by_label(app.selectbox, "Initial report in ZIP").select("y.xml").run()
+    assert not _by_label(app.text_input, "Initial run ID").value
+    assert not _by_label(app.text_input, "Initial tested commit").value
+    assert not app.exception

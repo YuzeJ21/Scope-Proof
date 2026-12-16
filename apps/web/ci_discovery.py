@@ -104,7 +104,7 @@ def _refresh(
         st.session_state["github_preview_error"] = suffix
 
 
-def render_ci_discovery(bundle: ReviewBundle, *, widget_suffix: str) -> None:
+def render_ci_discovery(bundle: ReviewBundle, *, widget_suffix: str) -> WorkflowRun | None:
     review = bundle.review
     if not can_discover(review):
         return
@@ -155,12 +155,21 @@ def render_ci_discovery(bundle: ReviewBundle, *, widget_suffix: str) -> None:
             binding == widget_suffix and isinstance(details, AttemptPreview)
             and (details.attempt.id, details.attempt.run_attempt) == (selected, attempt)
         ):
-            _render_attempt(review, details)
+            _render_attempt(details)
+            return details.attempt
+    return None
 
 
-def _render_attempt(review: Review, preview: AttemptPreview) -> None:
+def attempt_url(run: WorkflowRun) -> str:
+    return (
+        f"https://github.com/{run.repository.full_name}/actions/runs/{run.id}"
+        f"/attempts/{run.run_attempt}"
+    )
+
+
+def _render_attempt(preview: AttemptPreview) -> None:
     run = preview.attempt
-    url = f"https://github.com/{review.repository}/actions/runs/{run.id}/attempts/{run.run_attempt}"
+    url = attempt_url(run)
     st.link_button("Open attempt on GitHub", url)
     st.code(url, language=None, wrap_lines=True)
     st.text(f"Run {run.id} · attempt {run.run_attempt} · {run.conclusion or run.status}")

@@ -9,7 +9,7 @@ its linked release entry for the exact published source and assets.
 
 ## Unreleased
 
-Development source is `0.2.10.dev0`. These changes are local and unpublished.
+Development source is `0.2.10.dev0`. These changes are under review in [draft #317](https://github.com/YuzeJ21/Scope-Proof/pull/317).
 
 - Preview flat Markdown or Jira checklists with their source lines. Confirm the wording
   before running the review. Switching from the sample to a new PR clears the sample criteria.
@@ -24,7 +24,12 @@ Development source is `0.2.10.dev0`. These changes are local and unpublished.
 - Inspect related code and test definitions when a criterion has no automatic candidate.
   The reviewer controls selection. These suggestions cannot change acceptance.
 - Preview linked issue descriptions, workflow attempts and run-level artifact metadata
-  for supported public GitHub reviews on demand. Supply the actual tested SHA separately.
+  for supported public GitHub reviews on demand. Copy the inspected attempt reference
+  into JUnit intake and supply the actual tested SHA separately.
+- Choose one report from a local CI artifact ZIP without extracting it. Changing the
+  archive or selected path requires confirmation again.
+- Get specific pilot preflight guidance for an unavailable installer, an earlier kit,
+  an unrecognized installer or an unavailable local port.
 
 ## 0.2.9 — Evaluation release
 

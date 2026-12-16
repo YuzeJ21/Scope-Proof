@@ -13,14 +13,14 @@ Pages workflow.
 These engineering outcomes do not create customer validation. Stage 3 is dormant and gated.
 The owner is not pursuing personal testing or qualifying participant reviews.
 
-## Current priorities — 2026-12-15
+## Current priorities — 2026-12-16
 
 | Area | Available now | Next decision or check |
 | --- | --- | --- |
 | Published evaluation | v0.2.9 and the constructed two-build walkthrough | Website source reflects v0.2.9. Publication remains separate. |
 | Internal workbench | [Guided preparation](docs/evaluation-guide.md#prepare-a-comparison-from-separate-results-in-development), confirmed mappings, separate attempt citations, dashboard and decision history | Validate the development wheel in a supported browser. Rehearse the initial and targeted uploads, grouping by requirement, recovery and stale downloads. |
-| Public GitHub | Explicit issue and run previews with local artifact import | Verify real public metadata separately. Keep artifact selection and tested commit confirmation manual. |
-| Owner pilot | [Draft #316](https://github.com/YuzeJ21/Scope-Proof/pull/316) passed [CI](https://github.com/YuzeJ21/Scope-Proof/actions/runs/49066583645) at `2e362f9`. Local workbench changes are separate. | Persistent installation, owner-controlled TLS and encrypted off-machine restore remain open. |
+| Public GitHub | Linked issues, run previews, explicit attempt copying and local report-only ZIP import | Verify real public metadata separately. Keep artifact selection and tested commit confirmation manual. |
+| Owner pilot | [Draft #316](https://github.com/YuzeJ21/Scope-Proof/pull/316) passed [CI](https://github.com/YuzeJ21/Scope-Proof/actions/runs/49066583645) at `2e362f9`. Workbench changes are stacked in [draft #317](https://github.com/YuzeJ21/Scope-Proof/pull/317). | Persistent installation, owner-controlled TLS and encrypted off-machine restore remain open. |
 | Retrieval | Related-source inspection is advisory. R-003 criteria are confirmed. | Wait for approval of the line labels before running the frozen baseline. Keep historical thresholds unchanged. |
 
 The handoff priority is a single recipient report showing each confirmed requirement,

@@ -142,8 +142,21 @@ map every supplied test and confirm. Missing results remain unknown and conflict
 require investigation. An omitted or skipped check cannot erase an earlier observation
 on the same commit.
 
+**For a downloaded CI artifact**, choose the original report-only ZIP under
+**Initial results** or **Rerun results**, then select one report by its path. A ZIP
+may contain up to 32 entries including folders, 4 MiB compressed and expanded, and
+1 MiB per report. Use ordinary, unencrypted XML or JSON files with simple relative
+paths. For a mixed artifact, supply the individual report instead. ScopeProof reads
+the ZIP in memory, checks its structure and validates the selected report. Other
+files are excluded. Choosing another report, even one with identical contents,
+requires a new confirmation. Keep the ZIP for provenance. Only normalized results
+are included in the prepared manifest.
+
 On a live public PR, an explicit GitHub refresh can preview up to 20 matching runs and
-up to 20 artifacts for a run. The attempt view does not download archives, authenticate
+up to 20 artifacts for a run. With a JUnit report selected, inspect the matching
+attempt and use **Copy run** to fill in its run ID, attempt number and URL for the
+initial results or rerun. This clears the tested commit field. Verify the checkout
+used by that attempt before entering the SHA. The attempt view does not download archives, authenticate
 the supplied files, or infer the tested commit. If GitHub is unavailable, use local
 files with their original source references. A changed PR requires a new review.
 

@@ -11,8 +11,14 @@ import streamlit as st
 from pydantic import ValidationError
 
 from apps.web.ci_comparison import render_prepared_comparison
-from apps.web.ci_discovery import render_ci_discovery
+from apps.web.ci_discovery import attempt_url, render_ci_discovery
 from apps.web.deferred_exports import ExportRenderer, deferred_ci_export
+from scopeproof_core.github.discovery import WorkflowRun
+from scopeproof_core.importers.ci_artifact import (
+    MAX_CI_ARTIFACT_BYTES,
+    inspect_ci_artifact,
+    read_ci_artifact_member,
+)
 from scopeproof_core.importers.ci_attempt import ParsedCIAttempt, parse_ci_attempt
 from scopeproof_core.reporting.ci_snapshot import (
     build_ci_status_snapshot,
@@ -33,28 +39,59 @@ _EXPIRED = "Prepared results expired. Confirm the current files and mappings aga
 
 
 def _read_attempt(
-    label: str, key: str, uploads: list[tuple[BytesIO, bytes]],
-) -> tuple[SuppliedAttempt, ParsedCIAttempt] | None:
+    label: str, key: str, uploads: list[tuple[BytesIO, bytes]], inspected: WorkflowRun | None,
+) -> tuple[SuppliedAttempt, ParsedCIAttempt, str] | None:
     uploaded = st.file_uploader(
-        f"{label} results", type=["xml", "json"], key=key, max_upload_size=1,
-        help="JUnit XML, a single-run ScopeProof manifest or an original walkthrough run.",
+        f"{label} results", type=["xml", "json", "zip"], key=key,
+        max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20,
+        help="Choose a JUnit XML, one-run JSON, or a ZIP containing only XML or JSON reports.",
     )
     if uploaded is None:
         return None
     payload = uploaded.getvalue()
-    preview = parse_ci_attempt(payload)
     uploads.append((uploaded, payload))
+    identity = ""
+    if uploaded.name.lower().endswith(".zip"):
+        archive = inspect_ci_artifact(payload)
+        member = st.selectbox(
+            f"{label} report in ZIP", archive.members, index=None,
+            placeholder="Choose one report for this attempt",
+            key=f"{key}_member_{archive.archive_sha256}",
+        )
+        if member is None:
+            st.info("Select the file produced by this attempt. Other files stay out of the review.")
+            return None
+        payload = read_ci_artifact_member(payload, member)
+        # Bind the source fields and mapping confirmation even for byte-identical members.
+        identity = sha256(f"{archive.archive_sha256}:{member}".encode()).hexdigest()
+        with st.expander(f"{label} ZIP and report fingerprints"):
+            st.text(f"ZIP SHA-256 · {archive.archive_sha256}")
+            st.text(f"{member} · SHA-256 {sha256(payload).hexdigest()}")
+            st.caption("Keep the original ZIP. A matching file name alone cannot verify a run.")
+    preview = parse_ci_attempt(payload)
+    identity = identity or preview.artifact_sha256
     if preview.format == "constructed":
         st.caption("Constructed walkthrough data. The run link is illustrative.")
     if preview.format != "junit":
         st.text(f"{preview.run_id} · {preview.head_sha}\n{preview.source_url}")
-        return SuppliedAttempt(payload=payload), preview
+        return SuppliedAttempt(payload=payload), preview, identity
 
     st.caption(
         "JUnit does not prove where the tests ran. Copy the actual tested commit and the "
         "attempt URL from CI. A pull request workflow may have tested a merge commit."
     )
-    key = f"{key}_{preview.artifact_sha256}"
+    key = f"{key}_{identity}"
+    if inspected is not None and inspected.run_attempt <= 999999 and st.button(
+        f"Copy run {inspected.id} · attempt {inspected.run_attempt} to {label.lower()} results",
+        key=f"{key}_copy_{inspected.id}_{inspected.run_attempt}",
+        help="Replace the run ID, attempt number and URL. Re-enter the commit tested by CI.",
+    ):
+        st.session_state.update({
+            f"{key}_run": str(inspected.id),
+            f"{key}_num": inspected.run_attempt,
+            f"{key}_source": attempt_url(inspected),
+            f"{key}_head": "",
+        })
     run_id = st.text_input(f"{label} run ID", key=f"{key}_run", max_chars=140).strip()
     number = st.number_input(
         f"{label} attempt number", min_value=1, max_value=999999, value=None, key=f"{key}_num",
@@ -75,7 +112,7 @@ def _read_attempt(
         ) from None
     return SuppliedAttempt(
         payload=payload, reference=reference, attempt_number=number,
-    ), preview
+    ), preview, identity
 
 
 def _mapping_preview(
@@ -141,29 +178,32 @@ def render_ci_preparation(
     """Keep uploads in this session. Each rerun must revoke old download leases first."""
     # Keep attempt widgets mounted while a reviewer edits a note. Hiding them on a
     # transient draft destroys Streamlit upload state. Exports still require fresh authority.
-    if prepare_download is not None:
+    inspected = (
         render_ci_discovery(bundle, widget_suffix=widget_suffix)
+        if prepare_download is not None else None
+    )
     key = f"guide_{widget_suffix}_{bundle.criteria_revision_number}"
     st.markdown("**1 · Choose the original results and any targeted rerun**")
     st.caption(
-        "Use separate JUnit XML or single-run JSON files, up to 1 MiB each. "
+        "Use JUnit XML or single-run JSON up to 1 MiB per report. For a ZIP containing "
+        "only reports, select one file per attempt (32 entries and 4 MiB total at most). "
         "For the constructed Build B walkthrough use B-ci.json and B-targeted-ci.json. "
         "Keep the original files. Downloads contain normalized results, not the raw logs."
     )
     uploads: list[tuple[BytesIO, bytes]] = []
     try:
-        first = _read_attempt("Initial", key + "_first", uploads)
+        first = _read_attempt("Initial", key + "_first", uploads, inspected)
         if first is None:
             return None
         first[0].bind(bundle)
         second = None
         if st.checkbox("Include a targeted rerun", key=f"{key}_retry"):
-            second = _read_attempt("Rerun", key + "_second", uploads)
+            second = _read_attempt("Rerun", key + "_second", uploads, inspected)
             if second is None:
                 return None
             second[0].bind(bundle)
         attempts = [first[1]] + ([second[1]] if second else [])
-        mapping_key = key + "".join(a.artifact_sha256 for a in attempts)
+        mapping_key = key + first[2] + (second[2] if second else "")
         mapping, template = _mapping_preview(bundle, attempts, mapping_key, uploads)
         prepared = prepare_ci_inputs(
             bundle, first[0], second[0] if second else None,

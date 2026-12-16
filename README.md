@@ -14,7 +14,8 @@ The walkthrough snapshots retain their original `0.2.9.dev0` producer.
 Development source is **0.2.10.dev0**, unpublished.
 
 **Using the development checkout?** [Prepare a report from individual attempts](docs/evaluation-guide.md#prepare-a-comparison-from-separate-results-in-development).
-Select the test files, review the mappings and confirm the attempts. You can inspect a
+Select individual reports or choose a file from each report-only ZIP. Review the mappings
+and confirm the tested commit and attempts. You can inspect a
 targeted rerun without writing a CI manifest. The workbench keeps reported results
 separate from your acceptance decision.
 

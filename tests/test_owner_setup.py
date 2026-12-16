@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import runpy
@@ -376,6 +377,70 @@ def test_preflight_reports_independent_blockers_without_creating_owner_files(
     assert "Passed — Constructed packet" in output
     assert "Blocked — Local TLS method" in output
     assert "Blocked — Loopback port 127.0.0.1:8443. Operation not permitted" in output
+    assert "--root" in output and "--tls-method provided" in output
+    assert "Terminal that permits local connections" in output
+    assert "already in use" not in output
+    assert "No files were installed" in output
+
+
+def test_preflight_distinguishes_a_busy_port_from_denied_access(
+    tmp_path, inputs, monkeypatch, capsys,
+):
+    def busy():
+        raise OSError(errno.EADDRINUSE, "Address in use")
+
+    monkeypatch.setattr(setup, "_socket_preflight", busy)
+    owner = tmp_path / "new-owner"
+    assert setup.preflight(owner, **inputs) == 2
+    output = capsys.readouterr().out
+    assert "already in use" in output
+    assert "Terminal that permits local connections" not in output
+    assert not owner.exists()
+
+
+def test_preflight_distinguishes_missing_and_unverified_installers(
+    tmp_path, inputs, monkeypatch, capsys,
+):
+    owner = tmp_path / "new-owner"
+    wheel = tmp_path / "private-name.whl"
+    monkeypatch.setattr(setup, "_socket_preflight", lambda: None)
+    args = {**inputs, "wheel": wheel}
+    assert setup.preflight(owner, **args) == 2
+    missing = capsys.readouterr().out
+    assert "--wheel" in missing and "extracted kit" in missing
+    assert "differs" not in missing
+    wheel.write_bytes(b"CONSTRUCTED unverified installer")
+    assert setup.preflight(owner, **args) == 2
+    mismatched = capsys.readouterr().out
+    assert "differs" in mismatched and "missing" not in mismatched
+    for output in (missing, mismatched):
+        assert "Blocked — Verified wheel" in output
+        assert "Passed — Constructed packet" in output
+        assert wheel.name not in output
+        assert "Expected Build B comparison" not in output
+    assert not owner.exists()
+
+
+@pytest.mark.parametrize("pin", [
+    "CURRENT_WHEEL_SHA256", "PREVIOUS_WHEEL_SHA256", "REVISION_WHEEL_SHA256",
+    "LEGACY_WHEEL_SHA256",
+])
+def test_preflight_identifies_earlier_installers_even_for_identical_reports(
+    tmp_path, inputs, monkeypatch, capsys, pin,
+):
+    wheel = tmp_path / setup.DEFAULT_WHEEL.name
+    wheel.write_bytes(pin.encode())
+    monkeypatch.setattr(setup, pin, sha256(wheel.read_bytes()).hexdigest())
+    monkeypatch.setattr(setup, "_socket_preflight", lambda: None)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    owner = tmp_path / "new-owner"
+    assert setup.preflight(owner, **{**inputs, "wheel": wheel}) == 0
+    output = capsys.readouterr().out
+    earlier = pin != "CURRENT_WHEEL_SHA256"
+    assert ("Earlier pilot installer" in output) is earlier
+    assert ("matching recovery kit" in output) is earlier
+    assert "browser trust" in output and "No files were installed" in output
+    assert not owner.exists()
 
 
 def test_preflight_rejects_wrong_wheel_and_unapproved_local_trust(tmp_path, inputs, capsys):

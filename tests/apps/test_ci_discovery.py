@@ -118,3 +118,50 @@ def test_issue_lookup_stops_if_the_loaded_source_changed():
         assert app.session_state["snapshot"] is None
         assert not app.text_area
         assert any("The PR changed" in message.value for message in app.warning)
+
+def _actions_with_results():
+    from apps.web.ci_preparation import render_ci_preparation
+    from tests.github.test_actions_discovery import public_review
+    from tests.junit_audit_fixture import junit_audit_state
+
+    bundle = junit_audit_state().bundle.model_copy(update={"review": public_review()})
+    render_ci_preparation(
+        bundle, widget_suffix="test", prepare_download=lambda x: x, review_saved=True,
+    )
+
+
+def test_copy_inspected_attempt_only_on_request_and_always_recheck_tested_commit():
+    runs = discover_runs(public_review(), transport=public_api(
+        "/actions/runs", {"total_count": 1, "workflow_runs": [RUN]},
+    ))
+    inspected = inspect_attempt(public_review(), runs.runs[0], 2, transport=api(
+        ("/pulls/44", PR), ("/actions/runs/77/attempts/2", RUN),
+        ("/actions/runs/77/artifacts", httpx.Response(403)), ("/pulls/44", PR),
+    ))
+    with (
+        patch("apps.web.ci_discovery.discover_runs", return_value=runs),
+        patch("apps.web.ci_discovery.inspect_attempt", return_value=inspected),
+    ):
+        app = AppTest.from_function(_actions_with_results).run()
+        xml = b'<testsuite name="ci"><testcase name="export"/></testsuite>'
+        app.file_uploader[0].set_value(("results.xml", xml, "application/xml")).run()
+        assert len(app.button) == 1
+        app.button[0].click().run()
+        app.selectbox[0].select(77).run()
+        app.button[1].click().run()
+        assert not app.exception
+        assert not app.text_input[0].value and not app.text_input[1].value
+        assert app.number_input[1].value is None
+        app.text_input[1].set_value(public_review().head_sha).run()
+        copy = next(b for b in app.button if "Copy run 77" in b.label)
+        copy.click().run()
+        assert not app.exception
+        assert app.text_input[0].value == "77"
+        assert app.number_input[1].value == 2
+        assert app.text_input[1].value == ""
+        assert app.text_input[2].value == "https://github.com/sample/project/actions/runs/77/attempts/2"
+        assert not app.multiselect
+        app.number_input[0].set_value(1).run()
+        assert not any("Copy run" in b.label for b in app.button)
+        assert app.number_input[1].value == 2
+        assert not app.text_input[1].value
