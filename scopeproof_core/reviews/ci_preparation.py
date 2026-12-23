@@ -11,7 +11,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from scopeproof_core.importers.ci_attempt import ParsedCIAttempt, parse_ci_attempt
 from scopeproof_core.reviews.ci_comparison import CIStatusComparison
-from scopeproof_core.reviews.ci_history import attempt_history_gaps, numbered_attempt
+from scopeproof_core.reviews.ci_history import (
+    attempt_history_gaps,
+    numbered_attempt,
+    source_link_key,
+)
 from scopeproof_core.reviews.ci_status import (
     MAX_CI_STATUS_BYTES,
     CIStatusManifest,
@@ -248,16 +252,17 @@ def _check_attempt_history(runs: list[CIStatusRun] | tuple[CIStatusRun, ...]) ->
     """Use the same source and ordering checks for new and reopened histories."""
     if len({r.run_id for r in runs}) != len(runs):
         raise ValueError("Select distinct run attempts. This run ID is already in the history.")
-    sources: dict[str, int] = {}
+    sources: dict[tuple[str, int, str, str, str], int] = {}
     latest: dict[tuple[str, str], int] = {}
     gaps = []
     for position, run in enumerate(runs, 1):
-        if run.source_url in sources:
+        source = source_link_key(run.source_url)
+        if source in sources:
             raise ValueError(
-                f"Inputs {sources[run.source_url]} and {position} cite the same URL. "
+                f"Inputs {sources[source]} and {position} cite the same URL. "
                 "Supply a distinct source link for each attempt in the history."
             )
-        sources[run.source_url] = position
+        sources[source] = position
         identity = numbered_attempt(run)
         if identity is None:
             continue

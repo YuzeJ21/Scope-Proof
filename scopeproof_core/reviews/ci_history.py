@@ -18,6 +18,15 @@ SOURCE_GUIDANCE = "Supply a distinct source link for each attempt before relying
 _PREPARED_ID = re.compile(r"(.+)/attempts/([1-9][0-9]{0,5})")
 
 
+def source_link_key(url: str) -> tuple[str, int, str, str, str]:
+    """Compare validated HTTPS links without rewriting the reviewer's citation."""
+    parsed = urlsplit(url)
+    return (
+        parsed.hostname or "", parsed.port or 443, parsed.path or "/",
+        parsed.query, parsed.fragment,
+    )
+
+
 def numbered_attempt(run: CIStatusRun) -> tuple[tuple[str, str], int] | None:
     """Use an explicit Actions reference or the guided JUnit run ID within its host."""
     # A job URL can retain an explicit /attempts/N segment. The job ID alone is opaque.
@@ -76,14 +85,14 @@ def attempt_history_gaps(manifest: CIStatusManifest, reviewed_head: str) -> tupl
 def reused_sources_by_run_id(manifest: CIStatusManifest, reviewed_head: str) -> dict[str, str]:
     """Qualify numbered workflows whose attempts share a link on the reviewed commit."""
     runs = [run for run in manifest.runs if run.head_sha == reviewed_head]
-    counts = Counter(run.source_url for run in runs)
+    counts = Counter(source_link_key(run.source_url) for run in runs)
     workflows: dict[tuple[str, str], list[str]] = defaultdict(list)
     repeated: dict[tuple[str, str], set[int]] = defaultdict(set)
     for run in runs:
         if identity := numbered_attempt(run):
             key, number = identity
             workflows[key].append(run.run_id)
-            if counts[run.source_url] > 1:
+            if counts[source_link_key(run.source_url)] > 1:
                 repeated[key].add(number)
 
     notices = {}
@@ -196,12 +205,15 @@ def unconfirmed_previous_gaps(
     }
     # Retention plus continuous numbering establishes coverage without iterating
     # up to a supplied attempt number. A repeated link or empty report is insufficient.
-    sources = Counter(run.source_url for run in current.runs)
+    sources = Counter(source_link_key(run.source_url) for run in current.runs)
     remaining = gaps_by_run_id(current, reviewed_head)
     for run in current.runs:
         if run.head_sha != reviewed_head:
             continue
-        invalid = not run.outcomes or sources[run.source_url] > 1 or run.run_id in remaining
+        invalid = (
+            not run.outcomes or sources[source_link_key(run.source_url)] > 1
+            or run.run_id in remaining
+        )
         if invalid and (identity := numbered_attempt(run)):
             unresolved.add(identity[0])
     return {rid: affected[rid] for rid, key in originals.items() if key in unresolved}

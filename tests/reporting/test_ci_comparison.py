@@ -486,6 +486,7 @@ def test_only_requirements_citing_an_incomplete_run_need_history_review():
 
 @pytest.mark.parametrize("case", [
     "filled", "disputed", "truncated", "changed", "unrelated", "empty", "reused_source",
+    "aliased_source",
 ])
 def test_previous_gap_requires_retained_originals_and_a_distinct_result(case):
     from scopeproof_core.reviews.ci_continuation import export_ci_continuation, load_ci_continuation
@@ -516,6 +517,8 @@ def test_previous_gap_requires_retained_originals_and_a_distinct_result(case):
         two.outcomes = {}
     elif case == "reused_source":
         two.source_url = one.source_url
+    elif case == "aliased_source":
+        two.source_url = one.source_url.replace("ci.example.org", "CI.EXAMPLE.ORG:443")
     elif case == "disputed":
         two.outcomes["csv_header"] = "failed"
 
@@ -622,7 +625,8 @@ def test_empty_numbered_attempt_does_not_complete_a_passing_snapshot_or_handoff(
     assert not any(row.recheck for row in requirement_reviews(repaired))
 
 
-def test_repeated_attempt_link_qualifies_only_its_workflow_after_reopening():
+@pytest.mark.parametrize("host", ["ci.example.org", "CI.EXAMPLE.ORG:443"])
+def test_repeated_attempt_link_qualifies_only_its_workflow_after_reopening(host):
     from scopeproof_core.reporting.ci_comparison import requirement_reviews
     from scopeproof_core.reporting.ci_snapshot import export_ci_status_snapshot_html
     from scopeproof_core.reviews.ci_continuation import export_ci_continuation, load_ci_continuation
@@ -638,7 +642,9 @@ def test_repeated_attempt_link_qualifies_only_its_workflow_after_reopening():
     })
     source.runs = [active, one]
     before = source.model_dump_json().encode()
-    two = one.model_copy(update={"run_id": "77/attempts/2"})
+    two = one.model_copy(update={
+        "run_id": "77/attempts/2", "source_url": one.source_url.replace("ci.example.org", host),
+    })
     source.runs.extend([two, stale.model_copy(update={"source_url": one.source_url})])
     pair = compare_ci_status(state.bundle, before, source.model_dump_json().encode())
     saved = export_ci_continuation(pair).encode()

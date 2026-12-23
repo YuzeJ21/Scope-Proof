@@ -516,15 +516,29 @@ def test_append_requires_every_saved_link_for_a_redeclared_shared_test(review):
     assert independent.initial == baseline
 
 
-def test_guided_junit_rejects_reused_link_even_for_nonadjacent_attempts(review):
+@pytest.mark.parametrize("host", ["ci.example.com", "CI.EXAMPLE.COM", "ci.example.com:443"])
+def test_guided_junit_rejects_reused_link_even_for_nonadjacent_attempts(review, host):
     first = _junit_attempt(review, 1, '<testcase name="x"><failure/></testcase>')
     other = _junit_attempt(review, 1, '<testcase name="x"/>', run="88")
     retry = _junit_attempt(review, 2, '<testcase name="x"/>')
-    retry.reference.source_url = first.reference.source_url
+    retry.reference.source_url = first.reference.source_url.replace("ci.example.com", host)
     with pytest.raises(ValueError, match="distinct source"):
         prepare_ci_inputs(
             review, first, other, additional_reruns=(retry,), expected_tests=_all_mappings(first),
         )
+
+
+@pytest.mark.parametrize("other", [
+    "ci.example.com:8443/report", "ci.example.com/Report", "ci.example.com/report?attempt=2",
+])
+def test_distinct_report_sources_keep_their_original_citations(review, other):
+    first = _junit_attempt(review, 1, '<testcase name="x"/>')
+    retry = _junit_attempt(review, 2, '<testcase name="x"/>')
+    first.reference.source_url = "https://CI.EXAMPLE.COM:443/report"
+    retry.reference.source_url = f"https://{other}"
+    saved = prepare_ci_inputs(review, first, retry, expected_tests=_all_mappings(first)).combined
+    assert first.reference.source_url.encode() in saved
+    assert retry.reference.source_url.encode() in saved
 
 
 def test_fill_only_a_missing_number_preserves_interleaved_runs_and_conflicts(review):
