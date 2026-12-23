@@ -991,6 +991,18 @@ def _status_label(value: str) -> str:
     return value.replace("_", " ").title()
 
 
+def _file_decision_details(item: FileScopeDecision) -> str:
+    return (
+        f"Decision ID: {item.event_id}\n"
+        f"Linked criterion: {item.criterion_id or 'None'}\n"
+        f"Reviewer: {item.reviewer}\n"
+        f"Recorded: {item.timestamp.isoformat()}\n"
+        f"Head: {item.head_sha}\n"
+        f"Criteria revision: {item.criteria_revision_number}\n"
+        f"Explanation: {item.note}"
+    )
+
+
 def _request_overview_blocker(fingerprint: str, criterion_id: str) -> None:
     st.session_state["decision_overview_blocker_request"] = (fingerprint, criterion_id)
 
@@ -4117,13 +4129,7 @@ else:
                     f"Reviewer decision: {_status_label(prior.disposition)}"
                 )
                 if prior is not None:
-                    st.text(
-                        f"Reviewer: {prior.reviewer}\n"
-                        f"Recorded: {prior.timestamp.isoformat()}\n"
-                        f"Head: {prior.head_sha}\n"
-                        f"Criteria revision: {prior.criteria_revision_number}\n"
-                        f"Explanation: {prior.note}"
-                    )
+                    st.text(_file_decision_details(prior))
             prepare_scope_draft_context(review_state, st.session_state["snapshot"])
             scope_selection = scope_file_selection()
             selected_scope_path = scope_selection.path
@@ -4231,12 +4237,7 @@ else:
             with st.expander("File scope decision history"):
                 for item in bundle.file_scope_decisions:
                     st.text(
-                        f"{item.path}: {item.disposition}\n"
-                        f"Reviewer: {item.reviewer}\n"
-                        f"Recorded: {item.timestamp.isoformat()}\n"
-                        f"Head: {item.head_sha}\n"
-                        f"Criteria revision: {item.criteria_revision_number}\n"
-                        f"Explanation: {item.note}"
+                        f"{item.path}: {item.disposition}\n{_file_decision_details(item)}"
                     )
         scope_notice = st.session_state.pop("scope_save_notice", None)
         if scope_notice:

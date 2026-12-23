@@ -8,9 +8,10 @@ from pathlib import Path
 from scopeproof_core.demo import build_review_from_paths
 from scopeproof_core.gates.evaluator import evaluate_gate
 from scopeproof_core.reporting.exporters import export_csv, export_html, export_markdown
+from scopeproof_core.reviews.lifecycle import append_file_scope_decision
 from scopeproof_core.schemas.models import FileScopeDecision, GateVerdict
 from scopeproof_core.storage.json_store import JsonReviewStore
-from tests.reviews.test_file_scope_lifecycle import scope_state
+from tests.reviews.test_file_scope_lifecycle import scope_decision, scope_state
 
 
 def scope_bundle():
@@ -55,6 +56,31 @@ def test_ready_exports_show_file_decision_rationale_and_binding() -> None:
     decisions = json.loads(row["file_scope_decisions"])
     assert decisions[0]["note"].startswith("=ignored")
     assert decisions[0]["review_id"] == bundle.review.review_id
+
+
+def test_reopened_file_history_identifies_each_decision_and_its_own_criterion(tmp_path):
+    state = scope_state()
+    linked = scope_decision(state)
+    linked.event_id = "decision<first>"
+    linked.disposition = "within_confirmed_criteria"
+    linked.criterion_id = "AC-01"
+    linked.note = "Review the auth change against the CSV criterion."
+    state = append_file_scope_decision(state, linked)
+    outside = scope_decision(state)
+    state = append_file_scope_decision(state, outside)
+    store = JsonReviewStore(tmp_path / "reviews")
+    path = store.save(state)
+    original = path.read_bytes()
+    saved = store.load(state.review.review_id)
+
+    for report in (export_markdown(saved), export_html(saved)):
+        history = report.split("File decision history", 1)[1]
+        assert "decision<first>" not in history
+        first, last = history.split(f"Decision ID: <code>{outside.event_id}</code>")
+        assert "Decision ID: <code>decision&lt;first&gt;</code>" in first
+        assert "Linked criterion: <code>AC-01</code>" in first
+        assert "Linked criterion: <code>None</code>" in last
+    assert path.read_bytes() == original
 
 
 def test_unknown_historical_inventory_is_visible_in_exports() -> None:

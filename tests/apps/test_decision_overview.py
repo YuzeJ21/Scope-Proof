@@ -153,6 +153,11 @@ def test_signed_off_file_scope_is_read_only_until_final_acceptance_is_revoked() 
             reviewer="Fixture reviewer", comment="Reviewed the CSV candidate.",
         ),
     )
+    linked = scope_decision(state)
+    linked.disposition = "within_confirmed_criteria"
+    linked.criterion_id = "AC-01"
+    linked.note = "Review the auth change against the CSV criterion."
+    state = append_file_scope_decision(state, linked)
     original_decision = scope_decision(state)
     scoped = append_file_scope_decision(state, original_decision)
     signed_off = append_resolution(
@@ -164,6 +169,11 @@ def test_signed_off_file_scope_is_read_only_until_final_acceptance_is_revoked() 
     app = select_saved_review(new_app(), signed_off.review.review_id)
     app = app.button(key="reopen_review").click().run()
     guidance = "Revoke final acceptance before changing file scope."
+    history = next(panel for panel in app.expander if panel.label == "File scope decision history")
+    previous, current = [item.value for item in history.text]
+    assert f"Decision ID: {linked.event_id}" in previous and "Linked criterion: AC-01" in previous
+    assert f"Decision ID: {original_decision.event_id}" in current
+    assert "Linked criterion: None" in current and "AC-01" not in current
 
     picker = app.selectbox(key=scope_key(app, "scope_file_path"))
     assert not picker.disabled
@@ -190,7 +200,7 @@ def test_signed_off_file_scope_is_read_only_until_final_acceptance_is_revoked() 
     assert not revoked.review.final_acceptance
     assert revoked.resolution_events[:-1] == signed_off.resolution_events
     assert revoked.resolution_events[-1].final_acceptance is False
-    assert revoked.bundle.file_scope_decisions == [original_decision]
+    assert revoked.bundle.file_scope_decisions == [linked, original_decision]
     assert guidance not in [item.value for item in app.caption]
 
     app = app.selectbox(key=scope_key(app, "scope_file_path")).set_value(
@@ -210,8 +220,8 @@ def test_signed_off_file_scope_is_read_only_until_final_acceptance_is_revoked() 
     assert not app.exception
     saved = store.load(signed_off.review.review_id)
     assert saved.resolution_events == revoked.resolution_events
-    prior, appended = saved.bundle.file_scope_decisions
-    assert prior == original_decision
+    first, prior, appended = saved.bundle.file_scope_decisions
+    assert first == linked and prior == original_decision
     assert appended.path == original_decision.path
     assert appended.disposition == "outside_confirmed_criteria"
     assert appended.note == new_note

@@ -1534,7 +1534,10 @@ def export_markdown(bundle: ExportableReview) -> str:
             "- " + _render_markdown_code(item.path) + ": "
             + _render_markdown_code(item.disposition) + " by "
             + _render_markdown_code(item.reviewer) + " at "
-            + _render_markdown_code(item.timestamp.isoformat()) + "; review "
+            + _render_markdown_code(item.timestamp.isoformat())
+            + "; Decision ID: " + _render_markdown_code(item.event_id)
+            + "; Linked criterion: " + _render_markdown_code(item.criterion_id or "None")
+            + "; review "
             + _render_markdown_code(item.review_id) + "; head "
             + _render_markdown_code(item.head_sha) + "; criteria revision "
             + str(item.criteria_revision_number) + "; digest "
@@ -2285,7 +2288,9 @@ def export_html(value: ExportableReview) -> str:
                 "<li><code>" + html.escape(item.path) + "</code>: "
                 + html.escape(item.disposition) + " by " + html.escape(item.reviewer)
                 + " at " + html.escape(item.timestamp.isoformat())
-                + "; review <code>" + html.escape(item.review_id)
+                + "; Decision ID: <code>" + html.escape(item.event_id)
+                + "</code>; Linked criterion: <code>" + html.escape(item.criterion_id or "None")
+                + "</code>; review <code>" + html.escape(item.review_id)
                 + "</code>; head <code>" + html.escape(item.head_sha)
                 + "</code>; criteria revision " + str(item.criteria_revision_number)
                 + "; digest <code>" + html.escape(item.normalized_criteria_sha256)
