@@ -38,6 +38,14 @@ class SourceAuthorityGuard:
     """A reopened context cannot discard known contradictions by clearing a draft."""
 
     conflicts: dict[str, str | None] = field(default_factory=dict)
+    generations: dict[str, int] = field(default_factory=dict)
+
+    def bind(self, context: str) -> Callable[[], bool]:
+        """A restored review can issue fresh controls, but cannot revive old ones."""
+        generation = self.generations.get(context, 0)
+        return lambda: (
+            self.allows_context(context) and self.generations.get(context, 0) == generation
+        )
 
     def allows_context(self, context: str) -> bool:
         return context not in self.conflicts
@@ -65,7 +73,10 @@ class SourceAuthorityGuard:
             self.conflicts[context] = detail
 
     def restore(self, state: ReviewState) -> None:
-        self.conflicts.pop(review_source_context_fingerprint(state), None)
+        context = review_source_context_fingerprint(state)
+        if context in self.conflicts:
+            self.generations[context] = self.generations.get(context, 0) + 1
+            del self.conflicts[context]
 
 
 def source_authority_guard() -> SourceAuthorityGuard:
@@ -82,7 +93,7 @@ def source_authority_check(state: ReviewState | None) -> Callable[[], bool]:
         context = review_source_context_fingerprint(state)
     except ValueError:
         return lambda: False
-    return lambda: guard.allows_context(context)
+    return guard.bind(context)
 
 
 def clear_source_attachment() -> None:
@@ -117,17 +128,24 @@ def observe_repository_visibility(
 def _observed_conflict_detail(
     state: ReviewState, unavailable: SourceAttachmentUnavailable,
 ) -> str | None:
+    details = []
     if unavailable.observed_head_sha is not None:
-        return f"Observed different head: {unavailable.observed_head_sha}"
-    if unavailable.observed_check_state is None:
-        return None
-    saved = state.review.check_state.value.capitalize()
-    observed = unavailable.observed_check_state.value.capitalize()
-    statuses = (
-        f"Both observations report {saved}." if saved == observed
-        else f"Saved status {saved}, observed status {observed}."
-    )
-    return f"GitHub check details differ at the reviewed head. {statuses}"
+        details.append(f"Observed different head: {unavailable.observed_head_sha}")
+    if unavailable.observed_base_sha is not None:
+        details.append(
+            "PR base changed. Recheck the diff before relying on prior decisions.\n"
+            f"Saved base · {state.review.base_sha}\n"
+            f"Observed base · {unavailable.observed_base_sha}"
+        )
+    if unavailable.observed_check_state is not None:
+        saved = state.review.check_state.value.capitalize()
+        observed = unavailable.observed_check_state.value.capitalize()
+        statuses = (
+            f"Both observations report {saved}." if saved == observed
+            else f"Saved status {saved}, observed status {observed}."
+        )
+        details.append(f"GitHub check details differ at the reviewed head. {statuses}")
+    return "\n".join(details) or None
 
 
 def observe_current_head(state: ReviewState, snapshot: PullRequestSnapshot) -> None:
@@ -178,18 +196,21 @@ def render_source_attachment(
     store: JsonReviewStore,
     current_is_saved: bool,
     has_pending_inputs: bool,
+    source_conflict: bool,
     token: str | None,
     research_mode: bool = False,
 ) -> None:
-    if state is None or st.session_state.get("reopened_review_id") != state.review.review_id:
+    if state is None:
         return
-    notice = st.session_state.pop("reviewed_source_notice", None)
-    if notice:
-        st.success(notice)
     error = st.session_state.pop("reviewed_source_error", None)
     if error:
         st.error(error)
-    if not source_authority_guard().allows(state):
+    notice = st.session_state.pop("reviewed_source_notice", None)
+    if notice:
+        st.success(notice)
+    if not source_conflict and st.session_state.get("reopened_review_id") != state.review.review_id:
+        return
+    if source_conflict:
         st.warning(
             "Fresh source observations conflict with this saved analysis. Its gate is historical. "
             "Current status, final acceptance and exports require explicit re-review "
@@ -220,16 +241,15 @@ def render_source_attachment(
         st.code("\n".join(paths), language=None)
     if unavailable_message:
         st.caption(unavailable_message)
+    load_blocked = (
+        not current_is_saved
+        or has_pending_inputs
+        or research_mode
+        or unavailable_message is not None
+    )
     if not st.button(
-        "Load matching reviewed source",
-        key="load_reviewed_source",
-        disabled=(
-            not current_is_saved
-            or has_pending_inputs
-            or research_mode
-            or unavailable_message is not None
-        ),
-    ) or has_pending_inputs:
+        "Load matching reviewed source", key="load_reviewed_source", disabled=load_blocked,
+    ) or load_blocked:
         return
     fingerprint = JsonReviewStore.state_fingerprint(state)
     origin = state.review.input_origin

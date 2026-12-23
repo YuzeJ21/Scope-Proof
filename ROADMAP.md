@@ -43,9 +43,10 @@ reports alone cannot establish why a result changed.
 For conflicting results, the workbench and standalone snapshot label each
 cited run with its reported outcome. The result stays **Unknown**. Grouped
 comparisons flag accepted or manually verified requirements for recheck when
-their citations rely on missing results. If a replacement file ends earlier in
-the same numbered workflow, the comparison identifies omitted attempts and the
-requirements they covered, including explicit skips. A filled gap requires
+their citations rely on missing results. Explicit attempt numbers in GitHub job
+links count toward the history. If a replacement file loses a middle or final
+attempt, the comparison identifies the requirements it covered, including
+explicit skips, even when a separate test run passed. A filled gap requires
 distinct reports with outcomes and retention of the original attempts for that
 workflow. The dashboard points reviewers to Verification before suggesting
 acceptance or a report download.
@@ -75,11 +76,27 @@ Saved comparisons check candidate and JUnit commit identities on both sides
 and validate live GitHub links against the recorded source location. A change to
 the PR base prompts reviewers to revisit prior decisions even when the head
 stays the same. Older comparisons without a recorded base keep that fact unknown.
-At `17f2e92`, the installed CLI and Streamlit AppTest produced identical Markdown
-and JSON for a constructed base change and identical grouped HTML for an omitted
-CI attempt. Restoring the attempt expired both superseded downloads. The saved
-reviews stayed unchanged. The earlier CommonMark check at `929e452` preserved
-indentation changes and displayed embedded markup as text.
+The installed CLI and Streamlit AppTest matched on a constructed base change
+and an omitted CI attempt at `17f2e92`. At `d2fe263`, dropping one test from a
+retained attempt flagged the affected acceptance. Restoring the test in a second
+job cleared the warning and expired both old downloads. Grouped HTML and saved
+comparison files matched byte for byte across both tools, and the saved review
+stayed unchanged. The CommonMark check at `929e452` preserved indentation
+changes and displayed embedded markup as text.
+
+In the installed workbench at `d2fe263`, Streamlit AppTest refreshed a constructed
+PR with a new head. The issue link and revision stayed visible, and analysis
+required fresh confirmation. After a source change interrupted the issue lookup,
+switching PRs required explicit discard consent. Further edits invalidated that
+consent. A failed request without new source facts preserved the prior confirmation.
+
+The workbench checks the active review before fetching optional files. In
+AppTest, a changed head blocked acceptance and queued exports even when the
+file request failed. In the installed wheel at `7ccba2b`, a constructed PR base
+change showed both commit IDs. Loading matching source directly on the blocked
+review restored access without changing the saved record. Earlier downloads
+stayed expired, including those offered during the conflict. New JSON, HTML,
+Markdown and CSV reports matched the CLI byte for byte.
 
 AppTest verified that switching saved reviews clears evidence filters and
 selects the new review’s first unresolved blocker. New and edited requirements

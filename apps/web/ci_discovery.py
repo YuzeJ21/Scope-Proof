@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+from difflib import unified_diff
 from hashlib import sha256
 
 import streamlit as st
@@ -11,6 +13,7 @@ from scopeproof_core.github.client import GitHubIngestionError, PrivateOrInacces
 from scopeproof_core.github.discovery import (
     AttemptPreview,
     ChangedPullRequest,
+    LinkedIssue,
     RunPreview,
     WorkflowRun,
     can_discover,
@@ -24,7 +27,31 @@ from scopeproof_core.reviews.ci_status import MAX_CI_STATUS_BYTES
 from scopeproof_core.schemas.models import PullRequestSnapshot, Review, ReviewBundle
 
 
-def render_linked_requirements(snapshot: PullRequestSnapshot) -> None:
+def stage_issue_description(snapshot: PullRequestSnapshot, issue: LinkedIssue) -> None:
+    """Copy the selected public description and its revision without a confirmer."""
+    uri = f"https://github.com/{snapshot.repository}/issues/{issue.number}"
+    source = {
+        "criteria_source_reference": uri,
+        "criteria_source_revision": issue.updated_at,
+        "criteria_source_confirmer": "",
+    }
+    st.session_state.update(source)
+    st.session_state["criteria_source_draft"] = source
+    st.session_state["requirements_input"] = issue.body
+
+
+def _newer_issue(issue: LinkedIssue, revision: str) -> bool:
+    """Skip manual revision labels and older previews."""
+    try:
+        return datetime.strptime(issue.updated_at, "%Y-%m-%dT%H:%M:%SZ") > datetime.strptime(
+            revision, "%Y-%m-%dT%H:%M:%SZ",
+        )
+    except ValueError:
+        return False
+
+
+def render_linked_requirements(snapshot: PullRequestSnapshot) -> LinkedIssue | None:
+    """Return a newer revision only for the issue linked to this draft."""
     numbers = issue_references(snapshot)
     if not numbers:
         return
@@ -41,6 +68,11 @@ def render_linked_requirements(snapshot: PullRequestSnapshot) -> None:
                 if isinstance(error, ChangedPullRequest) or (
                     isinstance(error, PrivateOrInaccessibleRepository) and error.observed_non_public
                 ):
+                    # Keep only the PR identity for draft replacement checks. This cannot
+                    # authorize analysis or stand in for a fresh public snapshot.
+                    st.session_state["invalidated_requirements_pr"] = (
+                        snapshot.repository.casefold(), snapshot.pr_number,
+                    )
                     st.session_state["snapshot"] = None
                     st.session_state["candidate_files"] = []
                     st.warning("The PR changed or lost public visibility. Reload a public PR.")
@@ -54,10 +86,16 @@ def render_linked_requirements(snapshot: PullRequestSnapshot) -> None:
         uri = f"https://github.com/{snapshot.repository}/issues/{number}"
         st.link_button("Open issue on GitHub", uri)
         st.text(f"{issue.title} · updated {issue.updated_at}")
-        if not issue.body or not issue.body.strip():
+        if issue.body and issue.body.strip():
+            st.code(issue.body, language=None, wrap_lines=True)
+        else:
             st.caption("This issue has no description. Enter the requirements below.")
+        reference = st.session_state.get("criteria_source_reference", "").strip()
+        revision = st.session_state.get("criteria_source_revision", "").strip()
+        if reference.casefold() == uri.casefold() and _newer_issue(issue, revision):
+            return issue
+        if not issue.body or not issue.body.strip():
             return
-        st.code(issue.body, language=None, wrap_lines=True)
         if any(st.session_state.get(field) for field in (
             "criteria", "requirements_input", "criteria_source_reference",
             "criteria_source_revision", "criteria_source_confirmer",
@@ -67,14 +105,44 @@ def render_linked_requirements(snapshot: PullRequestSnapshot) -> None:
             "Use description as an unconfirmed draft",
             key=f"draft_issue_{identity}_{number}_{issue.updated_at}",
         ):
-            source = {
-                "criteria_source_reference": uri, "criteria_source_revision": issue.updated_at,
-                "criteria_source_confirmer": "",
-            }
-            st.session_state.update(source)
-            st.session_state["criteria_source_draft"] = source
-            st.session_state["requirements_input"] = issue.body
+            stage_issue_description(snapshot, issue)
             st.rerun()
+
+
+def review_issue_update(issue: LinkedIssue, draft: str, key: str) -> bool:
+    """Offer a revision change without inferring which wording the reviewer wants."""
+    st.warning(
+        f"Issue #{issue.number} has a newer update time. Your draft uses the earlier revision."
+    )
+    st.text(
+        f"Draft revision · {st.session_state['criteria_source_revision']}\n"
+        f"Issue updated · {issue.updated_at}"
+    )
+    if not issue.body or not issue.body.strip():
+        return False
+    changed = issue.body != draft
+    if changed:
+        # Keep line comparisons bounded for long or highly repetitive pasted requirements.
+        if len(draft) <= 65536 and max(draft.count("\n"), issue.body.count("\n")) < 500:
+            changes = list(unified_diff(
+                draft.split("\n"), issue.body.split("\n"),
+                fromfile="Draft", tofile=f"Issue #{issue.number}", lineterm="",
+            ))
+            st.code("\n".join(changes), language="diff", wrap_lines=True)
+        else:
+            st.caption("Compare the full description in the issue preview with your draft below.")
+        consent = st.checkbox(
+            "Replace my requirements with this description and discard criterion edits",
+            key=key,
+        )
+    else:
+        st.caption("The description matches your draft. Criterion edits will be kept.")
+        consent = True
+    return st.button(
+        "Stage updated issue description" if changed else "Update revision only",
+        key=f"adopt_issue_revision_{key}", disabled=not consent,
+        help="Clear the previous confirmation. Confirm the criteria again before analysis.",
+    ) and consent
 
 
 def _refresh(

@@ -20,7 +20,8 @@ _PREPARED_ID = re.compile(r"(.+)/attempts/([1-9][0-9]{0,5})")
 
 def numbered_attempt(run: CIStatusRun) -> tuple[tuple[str, str], int] | None:
     """Use an explicit Actions reference or the guided JUnit run ID within its host."""
-    source = github_actions_identity(run.source_url)
+    # A job URL can retain an explicit /attempts/N segment. The job ID alone is opaque.
+    source = github_actions_identity(run.source_url, include_subpaths=True, run_id=run.run_id)
     if source is not None and source[2] is not None:
         return ("github.com", source[1]), source[2]
     if match := _PREPARED_ID.fullmatch(run.run_id):
@@ -130,28 +131,51 @@ class AttemptHistory(BaseModel, frozen=True):
         return HISTORY_GUIDANCE if self.gaps else ""
 
 
-def omitted_later_attempts(
+class AttemptLoss(BaseModel, frozen=True):
+    notice: str
+    missing_tests: frozenset[str]
+    covered_by_current_gap: bool
+
+
+def missing_attempt_results(
     previous: CIStatusManifest, current: CIStatusManifest, reviewed_head: str,
-) -> dict[str, str]:
-    """Find known attempts past the end of a shared workflow, regardless of file order."""
+) -> tuple[AttemptLoss, ...]:
+    """Identify earlier results missing from shared workflows on the reviewed commit."""
     latest: dict[tuple[str, str], int] = {}
+    reported: dict[tuple[tuple[str, str], int], set[str]] = defaultdict(set)
     for run in current.runs:
         if run.head_sha == reviewed_head and (identity := numbered_attempt(run)):
             key, number = identity
             latest[key] = max(latest.get(key, 0), number)
+            # One attempt can distribute its tests across several cited jobs.
+            reported[identity].update(run.outcomes)
 
-    # Internal gaps are already visible in the standalone current input. Only
-    # the previous file can establish that this workflow also had later attempts.
-    omitted = {}
+    losses = []
     for run in previous.runs:
         if run.head_sha != reviewed_head or not (identity := numbered_attempt(run)):
             continue
         key, number = identity
-        if key in latest and number > latest[key]:
-            omitted[run.run_id] = (
-                f"Run {key[1]} attempt {number} ({run.run_id}) is absent from the current input."
-            )
-    return omitted
+        if key not in latest:
+            continue
+        label = f"Run {key[1]} attempt {number} ({run.run_id})"
+        results = reported.get(identity)
+        missing = run.outcomes.keys() - (results or set())
+        if results is None:
+            notice = f"{label} is absent from the current input."
+        elif not missing:
+            continue
+        elif not results:
+            notice = f"{label} has no reported results in the current input."
+        else:
+            names = ", ".join(sorted(missing)[:3])
+            if len(missing) > 3:
+                names += f" and {len(missing) - 3} more"
+            notice = f"{label} no longer reports {names}."
+        losses.append(AttemptLoss(
+            notice=notice, missing_tests=frozenset(missing),
+            covered_by_current_gap=not results and number <= latest[key],
+        ))
+    return tuple(losses)
 
 
 def unconfirmed_previous_gaps(
@@ -189,19 +213,22 @@ def comparison_history(
     before = attempt_history_gaps(previous, reviewed_head)
     history = AttemptHistory.for_manifest(current, reviewed_head)
     after = history.gaps
-    omitted = omitted_later_attempts(previous, current, reviewed_head)
+    # The current summary already lists internal gaps and empty attempts once.
+    losses = missing_attempt_results(previous, current, reviewed_head)
     if before == after:
         gaps = tuple("Both inputs · " + note for note in before)
     else:
         gaps = tuple("Previous · " + note for note in before) + tuple(
             "Current · " + note for note in after
         )
-    gaps += tuple("Previous · " + note for note in omitted.values())
+    gaps += tuple(
+        "Previous · " + loss.notice for loss in losses if not loss.covered_by_current_gap
+    )
     recovery = None
     if before and not after:
         if unconfirmed_previous_gaps(previous, current, reviewed_head):
             recovery = "unconfirmed"
-        elif not omitted:
+        elif not losses:
             recovery = "filled"
     return AttemptHistory(gaps=gaps, recovery=recovery, source_warnings=history.source_warnings)
 

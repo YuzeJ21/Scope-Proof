@@ -44,11 +44,13 @@ class SourceAttachmentUnavailable(ValueError):
 
     def __init__(
         self, message: str, *, observed_conflict: bool = False,
-        observed_head_sha: str | None = None, observed_check_state: CheckState | None = None,
+        observed_head_sha: str | None = None, observed_base_sha: str | None = None,
+        observed_check_state: CheckState | None = None,
     ) -> None:
         super().__init__(message)
         self.observed_conflict = observed_conflict
         self.observed_head_sha = observed_head_sha
+        self.observed_base_sha = observed_base_sha
         self.observed_check_state = observed_check_state
 
 
@@ -311,10 +313,14 @@ def validate_recorded_review_snapshot(
             )
         )
         head_changed = snapshot.head_sha != review.head_sha
+        base_changed = snapshot.base_sha != review.base_sha and all(
+            re.fullmatch(_FULL_SHA_PATTERN, sha) for sha in (review.base_sha, snapshot.base_sha)
+        )
         raise SourceAttachmentUnavailable(
             "Fresh source facts differ from the saved analysis. Use explicit re-review.",
             observed_conflict=True,
             observed_head_sha=snapshot.head_sha if exact_public_pr and head_changed else None,
+            observed_base_sha=snapshot.base_sha if exact_public_pr and base_changed else None,
             observed_check_state=(
                 snapshot.check_state if exact_public_pr and not head_changed and checks_differ
                 else None

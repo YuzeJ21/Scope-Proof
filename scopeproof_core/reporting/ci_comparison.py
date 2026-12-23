@@ -21,7 +21,7 @@ from scopeproof_core.reviews.ci_history import (
     AttemptHistory,
     comparison_history,
     gaps_by_run_id,
-    omitted_later_attempts,
+    missing_attempt_results,
     reused_sources_by_run_id,
     unconfirmed_previous_gaps,
 )
@@ -314,16 +314,14 @@ def requirement_reviews(comparison: CIStatusComparison) -> tuple[RequirementRevi
         comparison.previous_manifest, current.manifest, current.reviewed_head_sha,
     )
     earlier_by_criterion: dict[str, set[str]] = {}
-    omitted = omitted_later_attempts(
+    # Another run can still supply a pass. Only flag requirements whose own
+    # observations disappeared from the original numbered attempt.
+    for loss in missing_attempt_results(
         comparison.previous_manifest, current.manifest, current.reviewed_head_sha,
-    )
-    # A pass can supersede a skip in the effective status. Use the omitted
-    # report itself to identify just the requirements that lost observations.
-    for run in comparison.previous_manifest.runs:
-        if run.run_id in omitted:
-            for cid, tests in comparison.previous_manifest.expected_tests.items():
-                if not run.outcomes.keys().isdisjoint(tests):
-                    earlier_by_criterion.setdefault(cid, set()).add(omitted[run.run_id])
+    ):
+        for cid, tests in comparison.previous_manifest.expected_tests.items():
+            if not loss.missing_tests.isdisjoint(tests):
+                earlier_by_criterion.setdefault(cid, set()).add(loss.notice)
     for change in changes:
         if earlier and change.previous:
             notices = {earlier[run] for run in change.previous.run_ids if run in earlier}

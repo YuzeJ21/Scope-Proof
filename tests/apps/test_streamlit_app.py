@@ -4050,7 +4050,41 @@ def test_reopened_refresh_only_stages_the_matching_saved_revision(source: str) -
     }
 
 
-def test_retargeting_a_staged_rereview_keeps_requirements_bound_to_its_pr() -> None:
+@pytest.mark.parametrize("target", ["load_demo", "reopen_review"])
+def test_local_replacement_consent_only_discards_the_selected_draft(target: str) -> None:
+    saved, review_id = saved_demo_review(new_app())
+    app = select_saved_review(new_app(), review_id)
+    app = app.text_area(key="requirements_input").set_value("Draft public requirement").run()
+    assert app.button(key="load_demo").disabled
+    assert app.button(key="reopen_review").disabled
+    app = app.button(key="prepare_criteria").click().run()
+    assert app.session_state["criteria"][0].text == "Draft public requirement"
+    labels = {
+        "load_demo": "Discard my draft when loading the demo",
+        "reopen_review": "Discard my draft when opening this saved review",
+    }
+    other = next(key for key in labels if key != target)
+    consent = next(box for box in app.checkbox if box.label == labels[target])
+    app = consent.check().run()
+    assert not app.button(key=target).disabled and app.button(key=other).disabled
+
+    app = app.text_input(key="new_criterion_text").set_value("Unsaved extra condition").run()
+    assert app.button(key=target).disabled
+    assert app.text_area(key="requirements_input").value == "Draft public requirement"
+    consent = next(box for box in app.checkbox if box.label == labels[target])
+    app = consent.check().run()
+    app = app.button(key=target).click().run()
+    assert not app.exception
+    assert not app.text_input(key="new_criterion_text").value
+    assert app.session_state["criteria"] == saved.session_state["criteria"]
+    if target == "reopen_review":
+        assert app.session_state["review_state"] == saved.session_state["review_state"]
+    else:
+        assert app.session_state["review_state"] is None
+        assert not app.session_state["criteria_confirmed"]
+
+
+def _staged_rereview() -> AppTest:
     saved = analyzed_exact_head_standard_demo(new_app())
     previous = saved.session_state["review_state"]
     fresh = select_saved_review(new_app(), previous.review.review_id)
@@ -4062,7 +4096,64 @@ def test_retargeting_a_staged_rereview_keeps_requirements_bound_to_its_pr() -> N
         fresh = fresh.button(key="fetch_pr").click().run()
     assert fresh.session_state["criteria"] == previous.criteria_revision.criteria
     assert fresh.button(key="fetch_pr").label == "Fetch public PR"
+    return fresh
 
+
+@pytest.mark.parametrize("edit", ["criterion", "revision"])
+def test_retargeting_an_edited_rereview_requires_current_discard_consent(edit: str) -> None:
+    fresh = _staged_rereview()
+    snapshot = fresh.session_state["snapshot"]
+    if edit == "criterion":
+        fresh = fresh.text_input(key="new_criterion_text").set_value("Export totals").run()
+        fresh = fresh.button(key="add_criterion_ui").click().run()
+        assert fresh.session_state["criteria"][-1].text == "Export totals"
+    else:
+        fresh = fresh.text_input(key="criteria_source_revision").set_value("draft edit").run()
+    criteria = fresh.session_state["criteria"]
+    fresh = fresh.text_input(key="pr_url").set_value(
+        f"https://github.com/{snapshot.repository}/pull/999"
+    ).run()
+    assert not fresh.exception
+    assert fresh.button(key="fetch_pr").disabled
+    discard, = (c for c in fresh.checkbox if c.label.startswith("Discard the staged"))
+    fresh = discard.check().run()
+    assert not fresh.button(key="fetch_pr").disabled
+    fresh = fresh.text_input(key="new_criterion_text").set_value("Pending text").run()
+    assert fresh.button(key="fetch_pr").disabled
+    discard, = (c for c in fresh.checkbox if c.label.startswith("Discard the staged"))
+    fresh = discard.check().run()
+    assert not fresh.button(key="fetch_pr").disabled
+    fresh = fresh.text_input(key="criteria_source_revision").set_value("new revision").run()
+    assert fresh.button(key="fetch_pr").disabled
+    discard, = (c for c in fresh.checkbox if c.label.startswith("Discard the staged"))
+    fresh = discard.check().run()
+
+    unrelated = snapshot.model_copy(update={"pr_number": 999})
+    with (
+        patch(
+            "scopeproof_core.github.client.GitHubClient.fetch_pull_request",
+            side_effect=[GitHubNetworkError("Could not reach GitHub."), unrelated],
+        ) as fetch,
+        patch("scopeproof_core.github.client.GitHubClient.fetch_candidate_files", return_value=[]),
+    ):
+        fresh = fresh.button(key="fetch_pr").click().run()
+        fetch.assert_called_once()
+        assert not fresh.exception
+        assert fresh.session_state["snapshot"] == snapshot
+        assert fresh.session_state["criteria"] == criteria
+        assert fresh.text_input(key="criteria_source_revision").value == "new revision"
+        assert fresh.text_input(key="new_criterion_text").value == "Pending text"
+        fresh = fresh.button(key="fetch_pr").click().run()
+    assert not fresh.exception
+    assert fresh.session_state["snapshot"] == unrelated
+    assert not fresh.session_state["criteria"]
+    assert not any(fresh.session_state["criteria_source_draft"].values())
+    assert not fresh.session_state["criteria_confirmed"]
+
+
+def test_retargeting_a_staged_rereview_keeps_requirements_bound_to_its_pr() -> None:
+    fresh = _staged_rereview()
+    snapshot = fresh.session_state["snapshot"]
     unrelated = snapshot.model_copy(update={"pr_number": 999})
     fresh = fresh.text_input(key="pr_url").set_value(
         f"https://github.com/{unrelated.repository}/pull/{unrelated.pr_number}"

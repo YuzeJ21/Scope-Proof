@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
@@ -14,7 +15,11 @@ from uuid import uuid4
 import streamlit as st
 
 from apps.pilot.storage import workbench_store
-from apps.web.ci_discovery import render_linked_requirements
+from apps.web.ci_discovery import (
+    render_linked_requirements,
+    review_issue_update,
+    stage_issue_description,
+)
 from apps.web.ci_status import render_criterion_ci_status, retire_ci_snapshot_download
 from apps.web.dashboard import CI_REVIEW_LINK, render_dashboard, render_intake_guide
 from apps.web.decision_context_comparison import render_decision_context_comparison
@@ -465,6 +470,7 @@ def _reset_analysis() -> None:
 def _remember_criteria_source_draft() -> None:
     """Preserve raw source fields across reruns that occur before their widgets render."""
 
+    st.session_state["staged_requirements_pr"] = None
     if st.session_state.get("alpha_feedback_mode", False):
         source_reference = str(
             st.session_state.get("requirements_source_url", "")
@@ -502,6 +508,7 @@ def _apply_criteria_update(
             "Verify the edit and try again."
         )
     else:
+        st.session_state["staged_requirements_pr"] = None
         st.session_state["criteria"] = updated_criteria
         if consumed_input_keys:
             st.session_state["criteria_authoring_reset_keys"] = consumed_input_keys
@@ -867,9 +874,11 @@ def _hydrate_reopened_review(state: ReviewState) -> None:
     clear_historical_analysis_selection()
     _clear_runtime_evidence_draft()
     st.session_state["snapshot"] = None
+    st.session_state.pop("invalidated_requirements_pr", None)
     st.session_state["staged_requirements_pr"] = None
     st.session_state["criteria"] = state.criteria_revision.criteria
     _clear_criteria_draft(state.criteria_revision.criteria)
+    _clear_criteria_authoring_drafts(("new_criterion_text", "split_criterion_text"))
     st.session_state["criteria_confirmed"] = state.review.criteria_confirmed
     st.session_state["bundle"] = state.bundle
     st.session_state["source_text"] = state.criteria_revision.source_text
@@ -1104,6 +1113,27 @@ def _criteria_draft_pending(criteria: list[Criterion]) -> bool:
         != item.required_evidence_level
         for item in criteria
     )
+
+
+def _discard_staged_key(target: str, text: str, criteria: list[Criterion]) -> str:
+    """Bind discard consent to the target and the edits the reviewer can see."""
+    draft = (
+        target, text, canonical_criteria_sha256(criteria),
+        st.session_state["criteria_source_draft"],
+        st.session_state.get("new_criterion_text", ""),
+        st.session_state.get("split_criterion_text", ""),
+        [
+            (
+                st.session_state.get(f"criterion_text_{item.criterion_id}", item.text),
+                st.session_state.get(f"criterion_priority_{item.criterion_id}", item.priority),
+                st.session_state.get(
+                    f"criterion_level_{item.criterion_id}", item.required_evidence_level
+                ),
+            )
+            for item in criteria
+        ],
+    )
+    return "discard_staged_" + source_text_sha256(json.dumps(draft, sort_keys=True))
 
 
 def _clear_criteria_draft(criteria: list[Criterion]) -> None:
@@ -1611,9 +1641,23 @@ pr_url = public_entry.text_input(
     placeholder="https://github.com/owner/repository/pull/123",
     key="pr_url",
 )
-pr_url_is_valid = False
+target_pr = None
 switching_source = False
 discard_staged_required = False
+demo_source = st.session_state["criteria_source_mode"] == "demo"
+staged_text = st.session_state["requirements_input"]
+staged_criteria = st.session_state["criteria"]
+protect_draft = False
+if current_review_state is None:
+    protect_draft = has_pending_review_drafts or bool(
+        (staged_text or staged_criteria) and not st.session_state["staged_requirements_pr"]
+    )
+    if demo_source and not has_pending_review_drafts:
+        sample = load_demo_labels()
+        protect_draft = (
+            staged_text != sample["source_text"]
+            or staged_criteria != [Criterion.model_validate(c) for c in sample["criteria"]]
+        )
 if pr_url.strip():
     try:
         target_owner, target_repo, target_number = parse_pr_url(pr_url)
@@ -1623,34 +1667,22 @@ if pr_url.strip():
             "`https://github.com/OWNER/REPO/pull/NUMBER`."
         )
     else:
-        pr_url_is_valid = True
+        target_pr = (f"{target_owner}/{target_repo}".casefold(), target_number)
         previous_snapshot = st.session_state["snapshot"]
-        demo_source = st.session_state["criteria_source_mode"] == "demo"
-        switching_source = demo_source or (
-            previous_snapshot is not None and (
-                previous_snapshot.repository.casefold(), previous_snapshot.pr_number,
-            ) != (f"{target_owner}/{target_repo}".casefold(), target_number)
+        prior_source = previous_snapshot
+        if prior_source is None and current_review_state is not None:
+            prior_source = current_review_state.review
+        previous_pr = (
+            (prior_source.repository.casefold(), prior_source.pr_number)
+            if prior_source is not None
+            else st.session_state.get("invalidated_requirements_pr")
         )
+        switching_source = demo_source or (previous_pr is not None and previous_pr != target_pr)
         if switching_source and current_review_state is None:
-            staged_text = st.session_state["requirements_input"]
-            staged_criteria = st.session_state["criteria"]
-            has_unsaved_source = bool(
-                (staged_text or staged_criteria) and not st.session_state["staged_requirements_pr"]
-            )
-            if demo_source:
-                sample = load_demo_labels()
-                has_unsaved_source = (
-                    staged_text != sample["source_text"]
-                    or staged_criteria != [Criterion.model_validate(c) for c in sample["criteria"]]
-                )
-            if has_pending_review_drafts or has_unsaved_source:
+            if protect_draft:
                 discard_staged_required = not public_entry.checkbox(
                     "Discard the staged requirements when the new pull request loads",
-                    key=(
-                        f"discard_staged_{source_text_sha256(pr_url)}_"
-                        f"{source_text_sha256(staged_text)}_"
-                        f"{canonical_criteria_sha256(staged_criteria)}"
-                    ),
+                    key=_discard_staged_key(pr_url, staged_text, staged_criteria),
                 )
             else:
                 public_entry.caption("The new pull request starts with its own requirements.")
@@ -1663,15 +1695,23 @@ with sample_entry.container(border=True):
         "Practice with four CSV export criteria offline. Saved records remain "
         "constructed-demo-tagged and segregated from genuine review claims."
     )
+    demo_blocked = replacement_blocked or alpha_feedback_mode
+    if protect_draft and not demo_blocked:
+        demo_blocked = not st.checkbox(
+            "Discard my draft when loading the demo",
+            key=_discard_staged_key("demo", staged_text, staged_criteria),
+        )
+    demo_action_label = "Load deliberately constructed demo"
     if st.button(
-        "Load deliberately constructed demo",
+        demo_action_label,
         key="load_demo",
-        disabled=replacement_blocked or alpha_feedback_mode,
+        disabled=demo_blocked,
         use_container_width=True,
-    ) and not has_pending_scope_draft:
+    ) and not demo_blocked:
         labels = load_demo_labels()
         snapshot = load_demo_snapshot()
         _record_reopened_source_reload(snapshot)
+        st.session_state.pop("invalidated_requirements_pr", None)
         st.session_state["snapshot"] = snapshot
         st.session_state["staged_requirements_pr"] = None
         st.session_state["source_text"] = labels["source_text"]
@@ -1680,6 +1720,7 @@ with sample_entry.container(border=True):
             Criterion.model_validate(item) for item in labels["criteria"]
         ]
         _clear_criteria_draft(st.session_state["criteria"])
+        _clear_criteria_authoring_drafts(("new_criterion_text", "split_criterion_text"))
         st.session_state["candidate_files"] = []
         st.session_state["criteria_source_mode"] = "demo"
         st.session_state["criteria_source_reference"] = (
@@ -1761,7 +1802,7 @@ alpha_qualification: AlphaQualification | None = None
 if alpha_feedback_mode:
     alpha_qualification_ready = False
     if (
-        pr_url_is_valid
+        target_pr is not None
         and requirements_source_url.strip()
         and source_owner_confirmed
         and no_confidential_information
@@ -1798,34 +1839,33 @@ if alpha_feedback_mode:
 else:
     st.caption("Standard review mode does not create participant research records.")
 
-reopened_review: ReviewState | None = st.session_state["review_state"]
 checking_reopened_review = (
-    reopened_review is not None
-    and st.session_state["reopened_review_id"] == reopened_review.review.review_id
+    current_review_state is not None
+    and st.session_state["reopened_review_id"] == current_review_state.review.review_id
 )
+fetch_action_label = "Check current head" if checking_reopened_review else "Fetch public PR"
 if fetch_action_placeholder.button(
-    "Check current head" if checking_reopened_review else "Fetch public PR",
+    fetch_action_label,
     key="fetch_pr",
     disabled=(
-        not pr_url_is_valid
+        target_pr is None
         or not alpha_qualification_ready
         or discard_staged_required
         or replacement_blocked
     ),
     use_container_width=True,
-) and not (has_pending_scope_draft or discard_staged_required):
+) and target_pr is not None and not (replacement_blocked or discard_staged_required):
+    # A fresh contradiction applies to the active analysis even before its first reopen.
     head_check_state = None
     if (
-        checking_reopened_review
-        and reopened_review is not None
-        and reopened_review.review.input_origin is ReviewInputOrigin.LIVE_PUBLIC_GITHUB
+        current_review_state is not None
+        and current_review_state.review.input_origin is ReviewInputOrigin.LIVE_PUBLIC_GITHUB
+        and target_pr == (
+            current_review_state.review.repository.casefold(),
+            current_review_state.review.pr_number,
+        )
     ):
-        owner, repository, pr_number = parse_pr_url(pr_url)
-        if (
-            f"{owner}/{repository}".casefold() == reopened_review.review.repository.casefold()
-            and pr_number == reopened_review.review.pr_number
-        ):
-            head_check_state = reopened_review
+        head_check_state = current_review_state
     snapshot = None
     try:
         client = GitHubClient(token=github_token or None)
@@ -1843,7 +1883,8 @@ if fetch_action_placeholder.button(
                 allow_missing=True,
             )
         saved_requirements = _saved_requirements_for_refresh(
-            None if alpha_feedback_mode else head_check_state, snapshot, review_store,
+            head_check_state if checking_reopened_review and not alpha_feedback_mode else None,
+            snapshot, review_store,
         )
         if saved_requirements is not None:
             assert head_check_state is not None
@@ -1857,6 +1898,7 @@ if fetch_action_placeholder.button(
             else None
         )
         staged_pr = st.session_state["staged_requirements_pr"]
+        retained_source = {}
         if (
             checking_reopened_review or switching_source
             or (staged_pr is not None and staged_pr != loaded_pr)
@@ -1871,7 +1913,19 @@ if fetch_action_placeholder.button(
             st.session_state["requirements_input"] = source_text
             _clear_criteria_draft(criteria)
             _clear_criteria_authoring_drafts(("new_criterion_text", "split_criterion_text"))
+        elif (
+            loaded_pr is not None
+            and loaded_pr == previous_pr
+            and (
+                previous_snapshot is None
+                or previous_snapshot.repository_visibility is RepositoryVisibility.VERIFIED_PUBLIC
+            )
+            and (st.session_state["requirements_input"] or st.session_state["criteria"])
+        ):
+            # Refreshing the PR does not re-read the issue or confirm its revision.
+            retained_source = st.session_state["criteria_source_draft"] or {}
         _record_reopened_source_reload(snapshot)
+        st.session_state.pop("invalidated_requirements_pr", None)
         st.session_state["snapshot"] = snapshot
         st.session_state["candidate_files"] = candidate_files
         st.session_state["alpha_case_id"] = None
@@ -1881,21 +1935,30 @@ if fetch_action_placeholder.button(
         )
         source_draft = {
             "criteria_source_reference": (
-                previous_provenance.source_uri if previous_provenance is not None else ""
+                previous_provenance.source_uri if previous_provenance is not None
+                else retained_source.get("criteria_source_reference", "")
             ),
             "criteria_source_revision": (
-                previous_provenance.source_revision or "" if previous_provenance is not None else ""
+                previous_provenance.source_revision or "" if previous_provenance is not None
+                else retained_source.get("criteria_source_revision", "")
             ),
             "criteria_source_confirmer": "",
         }
         st.session_state.update(source_draft)
         st.session_state["criteria_source_draft"] = source_draft
         _reset_analysis()
-        source_load_notice = (
-            "Public PR loaded. Saved requirements and source details are staged for confirmation."
-            if saved_requirements is not None
-            else "Public PR loaded. Add and confirm criteria before analysis."
-        )
+        if saved_requirements is not None:
+            source_load_notice = (
+                "Public PR loaded. Saved requirements and source details are staged "
+                "for confirmation."
+            )
+        elif retained_source.get("criteria_source_reference"):
+            source_load_notice = (
+                "Public PR refreshed. Check the retained source and revision before confirming "
+                "criteria. The requirements source was not fetched again."
+            )
+        else:
+            source_load_notice = "Public PR loaded. Add and confirm criteria before analysis."
         if len(candidate_files) < len(requested_candidate_paths):
             source_load_notice += (
                 f" The optional source request returned {len(candidate_files)} of "
@@ -1911,8 +1974,8 @@ if fetch_action_placeholder.button(
                 observe_repository_visibility(head_check_state, error)
             if not source_authority_guard().allows(head_check_state):
                 st.session_state["reviewed_source_error"] = (
-                    f"{error} The saved review was preserved. "
-                    "Refresh the source before relying on this analysis."
+                    f"{error} The existing review was preserved. "
+                    "Reload the public PR and review the new source before using this analysis."
                 )
                 st.rerun()
         st.error(
@@ -1925,6 +1988,7 @@ render_source_attachment(
     current_is_saved=(review_store_available and st.session_state["review_state"] is not None
                       and _review_matches_local_save(st.session_state["review_state"])),
     has_pending_inputs=actual_pending_review_input or has_pending_scope_draft,
+    source_conflict=source_observation_conflict,
     token=github_token or None,
     research_mode=alpha_feedback_mode,
 )
@@ -1977,11 +2041,17 @@ with st.expander("Resume a saved review", expanded=False):
         if selected_saved_entry is not None and selected_saved_entry.metadata is not None else None
     )
     render_saved_review_summary(selected_saved_entry)
+    reopen_blocked = not reopen_id or replacement_blocked or not review_store_available
+    if protect_draft and not reopen_blocked:
+        reopen_blocked = not st.checkbox(
+            "Discard my draft when opening this saved review",
+            key=_discard_staged_key(
+                f"saved:{reopen_id}:{expected_saved_fingerprint}", staged_text, staged_criteria,
+            ),
+        )
     if st.button(
-        "Reopen local review",
-        key="reopen_review",
-        disabled=not reopen_id or replacement_blocked or not review_store_available,
-    ) and not has_pending_scope_draft:
+        "Reopen local review", key="reopen_review", disabled=reopen_blocked,
+    ) and not reopen_blocked:
         try:
             reopened_state = load_discovered_review(
                 review_store, reopen_id, expected_fingerprint=expected_saved_fingerprint,
@@ -2120,7 +2190,21 @@ if (
     and not requirements_submission_blocked
     and current_review_state is None
 ):
-    render_linked_requirements(loaded_snapshot)
+    revised_issue = render_linked_requirements(loaded_snapshot)
+    if revised_issue is not None:
+        revision_key = _discard_staged_key(
+            revised_issue.model_dump_json(), staged_text, staged_criteria,
+        )
+        if review_issue_update(revised_issue, staged_text, revision_key):
+            if revised_issue.body != staged_text:
+                _clear_criteria_draft(staged_criteria)
+                _clear_criteria_authoring_drafts(("new_criterion_text", "split_criterion_text"))
+                st.session_state["criteria"] = []
+                st.session_state["source_text"] = ""
+            st.session_state["staged_requirements_pr"] = None
+            stage_issue_description(loaded_snapshot, revised_issue)
+            _reset_analysis()
+            st.rerun()
 
 requirements_text = st.text_area(
     "Product requirements or acceptance criteria",
@@ -2137,6 +2221,12 @@ if has_pending_requirements_draft and st.button(
     "Discard unprepared requirements changes",
     key="discard_requirements_draft",
 ):
+    if not st.session_state["criteria"] and not st.session_state["source_text"]:
+        # The copied issue has no prepared requirements to restore its source to.
+        st.session_state["criteria_source_draft"] = None
+        for field in ("criteria_source_reference", "criteria_source_revision",
+                      "criteria_source_confirmer"):
+            st.session_state.pop(field, None)
     st.session_state["requirements_draft_reset_pending"] = True
     st.session_state["requirements_draft_discard_notice"] = (
         "Unprepared requirements changes discarded without changing the review."
@@ -4185,7 +4275,17 @@ else:
             "head."
         )
     if source_observation_conflict:
-        st.caption("Load matching reviewed source or check the current head before continuing.")
+        review_action = (
+            demo_action_label
+            if bundle.review.input_origin is ReviewInputOrigin.CONSTRUCTED_DEMO
+            else fetch_action_label
+        )
+        recovery_guidance = (
+            "Use **Load matching reviewed source** to check for an exact match. "
+            f"If the source has changed, use **{review_action}**, confirm the criteria "
+            "and run a new analysis."
+        )
+        st.caption(recovery_guidance)
         if has_pending_scope_draft or has_pending_review_drafts:
             st.caption("Clear pending review inputs before refreshing the review.")
     else:
@@ -4450,9 +4550,7 @@ else:
         if source_observation_conflict:
             st.warning(
                 "Fresh source facts conflict with this saved analysis. "
-                "The saved gate is historical; "
-                "load matching reviewed source or use Check current head and re-review before "
-                "relying on current status, final acceptance or exports."
+                "The saved gate is historical. " + recovery_guidance
             )
         elif review_truth_conflict:
             st.warning(

@@ -83,11 +83,18 @@ def github_actions_run(source_url: str) -> tuple[str, str] | None:
 
 
 def github_actions_identity(
-    source_url: str, *, include_subpaths: bool = False,
+    source_url: str, *, include_subpaths: bool = False, run_id: str | None = None,
 ) -> tuple[str, str, int | None] | None:
-    """Read explicit IDs. Job links may qualify a citation but never imply an attempt."""
+    """Use an explicit attempt from the URL or the same run's numbered manifest ID."""
     source = _actions_source(source_url)
-    return source[:3] if source and (include_subpaths or not source[3]) else None
+    if source is None or (source[3] and not include_subpaths):
+        return None
+    repo, number, attempt, subpath = source
+    if subpath and attempt is None and run_id:
+        claim = re.fullmatch(r"([1-9][0-9]*)/attempts/([1-9][0-9]{0,5})", run_id)
+        if claim and claim[1] == number:
+            attempt = int(claim[2])
+    return repo, number, attempt
 
 
 def _validate_actions_sources(repository: str, runs: Sequence[CIStatusRun]) -> None:

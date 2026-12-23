@@ -273,6 +273,35 @@ def test_explicit_verified_public_live_source_is_supported(tmp_path):
     assert api().validate_source_attachment(state, receipt, snapshot, []) is None
 
 
+@pytest.mark.parametrize("change", ["base", "base-and-head", "unrelated", "invalid-base"])
+def test_only_an_exact_public_source_can_identify_a_changed_base(change):
+    state, original = source_state()
+    snapshot = original.model_copy(update={
+        "base_sha": "a" * 40, "head_sha": "b" * 40,
+        "repository_visibility": RepositoryVisibility.VERIFIED_PUBLIC,
+    })
+    review = state.review.model_copy(update={
+        "input_origin": ReviewInputOrigin.LIVE_PUBLIC_GITHUB,
+        "repository_visibility": RepositoryVisibility.VERIFIED_PUBLIC,
+        "base_sha": "c" * 40, "head_sha": snapshot.head_sha,
+    })
+    if change == "unrelated":
+        snapshot.pr_number += 1
+    elif change == "invalid-base":
+        snapshot.base_sha = "untrusted-base-label"
+    elif change == "base-and-head":
+        snapshot.head_sha = "d" * 40
+    with pytest.raises(api().SourceAttachmentUnavailable) as caught:
+        api().validate_recorded_review_snapshot(
+            review, snapshot, source_origin=ReviewInputOrigin.LIVE_PUBLIC_GITHUB,
+        )
+    assert caught.value.observed_conflict
+    expected = snapshot.base_sha if change in {"base", "base-and-head"} else None
+    assert caught.value.observed_base_sha == expected
+    expected_head = snapshot.head_sha if change == "base-and-head" else None
+    assert caught.value.observed_head_sha == expected_head
+
+
 def test_selected_reference_only_unchanged_paths_are_required_and_restored(tmp_path):
     store, state, snapshot = saved_source(tmp_path)
     state, candidates = unchanged_reference_state(state, snapshot, ["src/z.py", "src/a.py"])

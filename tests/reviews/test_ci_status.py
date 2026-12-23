@@ -264,5 +264,11 @@ def test_distinct_actions_attempts_and_ordinary_links_remain_supported(bundle, m
     assert ci_status.github_actions_identity(attempt_job, include_subpaths=True) == (repo, "77", 2)
     job = ci_status.github_actions_identity(base + "/job/16", include_subpaths=True)
     assert job == (repo, "77", None)
+    for run_id, number in (
+        ("77/attempts/3", 3), ("78/attempts/3", None), ("opaque/attempts/1", None), ("77", None),
+    ):
+        assert ci_status.github_actions_identity(
+            base + "/job/16", include_subpaths=True, run_id=run_id,
+        ) == (repo, "77", number)
     for item in manifest_data["runs"][2:]:
         assert ci_status.github_actions_identity(item["source_url"]) is None

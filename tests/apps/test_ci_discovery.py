@@ -196,6 +196,9 @@ def test_zip_suggests_only_live_digest_matches_and_leaves_attempt_unconfirmed():
         pack.writestr("earlier.json", manifest.model_dump_json())
         manifest.runs[0].source_url = earlier + "/job/42"
         pack.writestr("earlier-job.json", manifest.model_dump_json())
+        manifest.runs[0].source_url = "https://github.com/sample/project/actions/runs/77/job/42"
+        manifest.runs[0].run_id = "77/attempts/1"
+        pack.writestr("numbered-job.json", manifest.model_dump_json())
         pack.writestr("results.xml", b'<testsuite name="ci"><testcase name="csv"/></testsuite>')
     payload = archive.getvalue()
     runs = discover_runs(public_review(), transport=public_api(
@@ -257,7 +260,7 @@ def test_zip_suggests_only_live_digest_matches_and_leaves_attempt_unconfirmed():
         app.text_input[3].set_value(earlier).run()
         different_attempt()
         assert app.text_input[2].value == review.head_sha
-        for member in ("earlier.json", "earlier-job.json"):
+        for member in ("earlier.json", "earlier-job.json", "numbered-job.json"):
             app.selectbox[1].select(member).run()
             different_attempt()
         app.selectbox[1].select("job.json").run()

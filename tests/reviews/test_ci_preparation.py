@@ -466,7 +466,8 @@ def test_mapping_differences_use_all_attempts_without_carrying_outcomes_forward(
     assert changes["row_entitlement"].assignments == (("AC-02",), ())
 
 
-def test_guided_manifest_attempts_follow_explicit_actions_numbers(review):
+@pytest.mark.parametrize("suffix", ["", "/job/42"])
+def test_guided_manifest_attempts_follow_explicit_actions_numbers(review, suffix):
     manifest = ci_comparison_inputs()[1]
     manifest.runs = manifest.runs[-1:]
 
@@ -475,6 +476,7 @@ def test_guided_manifest_attempts_follow_explicit_actions_numbers(review):
         run.run_id = f"opaque-{workflow}-{number}"
         run.source_url = (
             f"https://github.com/{manifest.repository}/actions/runs/{workflow}/attempts/{number}"
+            f"{suffix}"
         )
         return SuppliedAttempt(payload=manifest.model_dump_json().encode())
 

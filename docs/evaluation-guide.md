@@ -96,6 +96,19 @@ Reopen the review ID from the receipt. In **CI status by criterion**, upload
 These commands use the installed release and the constructed ZIP inputs. The original
 snapshot provenance is recorded in the [walkthrough guide](examples/ci-handoff/README.md).
 
+### Check a linked issue for changes in development
+
+Before analysis, open **Preview requirements from a linked issue** on a public PR.
+Choose the same issue and select **Read public issue** to check its update time.
+Refreshing the PR alone leaves the recorded issue revision in place.
+
+If the issue has a newer timestamp, compare its description with your draft. For
+long descriptions, use the full preview. To replace the draft, confirm the discard
+and choose **Stage updated issue description**. Prepare the new criteria and
+confirm them before analysis. When the text matches, **Update revision only**
+keeps the criterion edits and still requires fresh confirmation. Reading the issue
+alone leaves the draft and its confirmation unchanged.
+
 ### Prepare a comparison from separate results in development
 
 Use the unpublished development checkout for this route. For the published v0.2.9
@@ -190,8 +203,11 @@ including those identified by GitHub Actions attempt URLs. Check the original
 reports for missing attempts even if all supplied checks passed. The dashboard
 and offline report retain the warning when you reopen the comparison. In the
 grouped comparison, a requirement citing an incomplete run in the current
-input shows the missing attempt numbers. Recheck any acceptance or manual
-verification flagged there. The reported result and saved decision stay unchanged.
+input shows the missing attempt numbers. If a replacement report drops a test
+from a numbered attempt, check that attempt’s original report even when another
+run passed. Results split across jobs on the same attempt and reviewed commit
+are considered together. Recheck any acceptance or manual verification flagged
+there. The reported result and saved decision stay unchanged.
 
 Keep browser or project names on outer JUnit reports. The importer distinguishes
 otherwise identical tests by report name and package. Recheck old mapping templates

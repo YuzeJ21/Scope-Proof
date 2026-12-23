@@ -1168,7 +1168,10 @@ def test_replacing_history_does_not_clear_missing_attempt_guidance(workbench, do
     assert record.read_bytes() == before
 
 
-def test_omitted_last_attempt_stays_visible_after_reopening(workbench, monkeypatch, downloads):
+@pytest.mark.parametrize("partial", [False, True])
+def test_lost_attempt_results_stay_visible_after_reopening(
+    workbench, monkeypatch, downloads, partial,
+):
     app, storage, state, previous, _ = workbench
     record = storage / f"{state.review.review_id}.json"
     original = record.read_bytes()
@@ -1179,12 +1182,17 @@ def test_omitted_last_attempt_stays_visible_after_reopening(workbench, monkeypat
     one = dict(active, run_id="initial", source_url=root + "1",
                outcomes=dict.fromkeys(active["outcomes"], "passed"))
     two = dict(active, run_id="retry", source_url=root + "2", outcomes={"csv_header": "skipped"})
+    current = [one]
+    notice = "Run 77 attempt 2 (retry) is absent from the current input."
+    if partial:
+        two["outcomes"]["category_filter"] = "passed"
+        current.append(dict(two, outcomes={"category_filter": "passed"}))
+        notice = "Run 77 attempt 2 (retry) no longer reports csv_header."
     before = json.dumps(dict(source, runs=[one, two])).encode()
-    after = json.dumps(dict(source, runs=[one])).encode()
+    after = json.dumps(dict(source, runs=current)).encode()
     app = _upload(_enable(_upload(app, after)), before, previous=True)
 
     def check():
-        notice = "Run 77 attempt 2 (retry) is absent from the current input."
         assert any(notice in item.value for item in app.warning)
         assert any("missing results" in line for line in _final_acceptance_panel_text(app))
         assert not any("All mapped CI tests" in item.value for item in app.caption)

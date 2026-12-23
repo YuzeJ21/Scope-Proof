@@ -50,6 +50,7 @@ _EXPIRED = "Prepared results expired. Confirm the current files and mappings aga
 
 def _show_archive_matches(
     digest: str | None, preview: AttemptPreview | None, source_url: str | None = None,
+    *, run_id: str | None = None,
 ) -> None:
     if digest is None or preview is None or preview.files is None:
         return
@@ -60,7 +61,8 @@ def _show_archive_matches(
         run = preview.attempt
         try:
             citation = (
-                github_actions_identity(source_url, include_subpaths=True) if source_url else None
+                github_actions_identity(source_url, include_subpaths=True, run_id=run_id)
+                if source_url else None
             )
         except ValueError:
             # A partially entered URL is validated separately before confirmation.
@@ -142,7 +144,7 @@ def read_attempt(
     if preview.format == "constructed":
         st.caption("Constructed walkthrough data. The run link is illustrative.")
     if preview.format != "junit":
-        _show_archive_matches(digest, inspection, preview.source_url)
+        _show_archive_matches(digest, inspection, preview.source_url, run_id=preview.run_id)
         st.text(f"{preview.run_id} · {preview.head_sha}\n{preview.source_url}")
         return SuppliedAttempt(payload=payload), preview, identity
 
