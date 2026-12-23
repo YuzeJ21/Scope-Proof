@@ -810,3 +810,46 @@ def test_partial_attempt_loss_rechecks_only_the_missing_test_across_jobs():
     assert "All mapped current tests report a pass" in export_ci_comparison_html(complete)
     assert not any(row.recheck for row in requirement_reviews(complete))
     assert state.bundle.model_dump_json() == original
+
+
+@pytest.mark.parametrize(("link", "run_id", "recheck"), [
+    ("77/job/42", "job-42", True),
+    ("77", "77", True),
+    ("77/job/42", "77/attempts/1", False),
+    ("88/job/42", "job-42", False),
+])
+def test_unnumbered_actions_link_cannot_confirm_a_previously_numbered_result(
+    link, run_id, recheck,
+):
+    from scopeproof_core.reporting.ci_comparison import requirement_reviews
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation, load_ci_continuation
+
+    state, source, _, _, _ = ci_comparison_inputs()
+    _accept_header(state.bundle)
+    original = state.bundle.model_dump_json()
+    root = "https://github.com/constructed/export/actions/runs/"
+    independent = source.runs[-1]
+    independent.outcomes = {"category_filter": "passed", "row_entitlement": "passed"}
+
+    def payload(name, path):
+        job = independent.model_copy(update={
+            "run_id": name, "source_url": root + path, "outcomes": {"csv_header": "passed"},
+        })
+        return source.model_copy(update={"runs": [independent, job]}).model_dump_json().encode()
+
+    before = payload("job-41", "77/attempts/1/job/41")
+    pair = compare_ci_status(state.bundle, before, payload(run_id, link))
+    saved = export_ci_continuation(pair).encode()
+    reopened = load_ci_continuation(state.bundle, saved)
+    notice = "Run 77 attempt 1 (job-41) cannot be confirmed from unnumbered links"
+    rows = {row.criterion_id: row for row in requirement_reviews(reopened)}
+    assert rows["AC-03"].reported_ci == "Passed" and rows["AC-03"].decision == "Accepted"
+    assert rows["AC-03"].recheck is recheck
+    assert (notice in rows["AC-03"].next_action) is recheck
+    assert all(notice not in rows[cid].next_action for cid in ("AC-01", "AC-02"))
+    for grouped in (False, True):
+        report = export_ci_comparison_html(reopened, group_by_requirement=grouped)
+        assert (notice in report.split("<details>")[0]) is recheck
+        assert ("All mapped current tests report a pass" in report) is not recheck
+    assert export_ci_continuation(reopened).encode() == saved
+    assert state.bundle.model_dump_json() == original

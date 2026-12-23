@@ -1168,9 +1168,9 @@ def test_replacing_history_does_not_clear_missing_attempt_guidance(workbench, do
     assert record.read_bytes() == before
 
 
-@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("replacement", ["absent", "partial", "unnumbered"])
 def test_lost_attempt_results_stay_visible_after_reopening(
-    workbench, monkeypatch, downloads, partial,
+    workbench, monkeypatch, downloads, replacement,
 ):
     app, storage, state, previous, _ = workbench
     record = storage / f"{state.review.review_id}.json"
@@ -1184,7 +1184,10 @@ def test_lost_attempt_results_stay_visible_after_reopening(
     two = dict(active, run_id="retry", source_url=root + "2", outcomes={"csv_header": "skipped"})
     current = [one]
     notice = "Run 77 attempt 2 (retry) is absent from the current input."
-    if partial:
+    if replacement == "unnumbered":
+        current = [dict(one, run_id="job-42", source_url=root.removesuffix("attempts/") + "job/42")]
+        notice = "Run 77 attempt 2 (retry) cannot be confirmed from unnumbered links"
+    elif replacement == "partial":
         two["outcomes"]["category_filter"] = "passed"
         current.append(dict(two, outcomes={"category_filter": "passed"}))
         notice = "Run 77 attempt 2 (retry) no longer reports csv_header."

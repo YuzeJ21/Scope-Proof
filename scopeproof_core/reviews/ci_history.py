@@ -9,7 +9,12 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
-from scopeproof_core.reviews.ci_status import CIStatusManifest, CIStatusRun, github_actions_identity
+from scopeproof_core.reviews.ci_status import (
+    CIStatusManifest,
+    CIStatusRun,
+    github_actions_identity,
+    github_actions_run,
+)
 
 HISTORY_GUIDANCE = "Check the missing attempt reports before relying on a pass."
 
@@ -153,11 +158,16 @@ def missing_attempt_results(
     latest: dict[tuple[str, str], int] = {}
     reported: dict[tuple[tuple[str, str], int], set[str]] = defaultdict(set)
     for run in current.runs:
-        if run.head_sha == reviewed_head and (identity := numbered_attempt(run)):
+        if run.head_sha != reviewed_head:
+            continue
+        if identity := numbered_attempt(run):
             key, number = identity
             latest[key] = max(latest.get(key, 0), number)
             # One attempt can distribute its tests across several cited jobs.
             reported[identity].update(run.outcomes)
+        elif source := github_actions_run(run.source_url):
+            # The same workflow is present, but a job ID alone confirms no attempt number.
+            latest.setdefault(("github.com", source[1]), 0)
 
     losses = []
     for run in previous.runs:
@@ -169,7 +179,9 @@ def missing_attempt_results(
         label = f"Run {key[1]} attempt {number} ({run.run_id})"
         results = reported.get(identity)
         missing = run.outcomes.keys() - (results or set())
-        if results is None:
+        if not latest[key]:
+            notice = f"{label} cannot be confirmed from unnumbered links in the current input."
+        elif results is None:
             notice = f"{label} is absent from the current input."
         elif not missing:
             continue
