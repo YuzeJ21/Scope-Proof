@@ -37,6 +37,9 @@ def _guide(case):
         current, previous = saved_comparison_states(decision_context=True)
     elif case == "exception":
         current, previous = saved_comparison_states(final_acceptance_context=True)
+    elif case in ("base_only", "stale_base"):
+        previous = current.model_copy(deep=True)
+        previous.bundle.review.base_sha = "a" * 40
     elif case == "same":
         previous = current
     elif case == "junit":
@@ -46,7 +49,9 @@ def _guide(case):
         )
         current.bundle = bundle_with(head_sha="b" * 40)
     comparison = compare_reviews(previous.bundle, current.bundle)
-    if case == "missing":
+    if case == "stale_base":
+        current.bundle.review.base_sha = "e" * 40
+    elif case == "missing":
         comparison.decision_context_comparison = None
     elif case == "stale":
         current, _ = saved_comparison_states(decision_context=True)
@@ -101,6 +106,14 @@ def test_current_decision_has_separate_action_and_acceptance(case, flag, message
     assert "#review-ac-01" not in text
 
 
+def test_base_only_change_shows_both_bases_and_recheck_guidance():
+    app = AppTest.from_function(_guide, args=("base_only",)).run()
+    assert not app.exception
+    text = rendered(app)
+    assert "PR base changed" in text and "a" * 40 in text and "d" * 40 in text
+    assert "[Recheck AC-01 on this commit](#review-ac-01)" in text
+
+
 def test_baseline_artifact_does_not_count_as_current_evidence():
     app = AppTest.from_function(_guide, args=("junit",)).run()
     assert not app.exception
@@ -108,7 +121,7 @@ def test_baseline_artifact_does_not_count_as_current_evidence():
     assert "Current · Candidates 0 · Active JUnit imports 0" in rendered(app)
 
 
-@pytest.mark.parametrize("case", ["same", "missing", "stale"])
+@pytest.mark.parametrize("case", ["same", "missing", "stale", "stale_base"])
 def test_no_cross_commit_guidance_without_distinct_bound_records(case):
     app = AppTest.from_function(_guide, args=(case,)).run()
     assert not app.exception and not app.expander and not app.text and not app.markdown

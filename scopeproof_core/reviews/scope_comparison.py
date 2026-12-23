@@ -22,6 +22,8 @@ class FileScopeSnapshot(BaseModel):
 
     review_id: str
     head_sha: str
+    # Older comparisons retained only the head. A missing base is unknown.
+    base_sha: str | None = Field(default=None, pattern=r"\S")
     criteria_revision_number: Annotated[StrictInt, Field(gt=0)] | Literal["unknown"]
     normalized_criteria_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None
     criterion_ids: list[str]
@@ -112,7 +114,7 @@ class FileScopeSnapshot(BaseModel):
         if copied_inventory is not None:
             copied_inventory.files.sort(key=lambda item: item.path)
         return cls(
-            review_id=review.review_id, head_sha=review.head_sha,
+            review_id=review.review_id, head_sha=review.head_sha, base_sha=review.base_sha,
             criteria_revision_number=bundle.criteria_revision_number,
             normalized_criteria_sha256=(
                 provenance.normalized_criteria_sha256 if provenance else None
@@ -163,9 +165,16 @@ class FileScopeComparison(BaseModel):
     def _discard_derived_fields(cls, value: object) -> object:
         if isinstance(value, dict):
             return {key: item for key, item in value.items() if key not in {
-                "inventory_changes", "previously_decided_paths_now_unresolved",
+                "base_changed", "inventory_changes", "previously_decided_paths_now_unresolved",
             }}
         return value
+
+    @computed_field
+    @property
+    def base_changed(self) -> bool | None:
+        if self.previous.base_sha is None or self.current.base_sha is None:
+            return None
+        return self.previous.base_sha != self.current.base_sha
 
     @computed_field
     @property

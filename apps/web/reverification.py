@@ -81,13 +81,16 @@ def _next_check(
 
 def render_reverification_guide(comparison: ReviewComparison, bundle: ReviewBundle) -> None:
     """Summarize changed commits without inferring freshness, ancestry or gate outcomes."""
-    if comparison.previous_head_sha == comparison.current_head_sha:
+    scope = comparison.file_scope
+    same_head = comparison.previous_head_sha == comparison.current_head_sha
+    if same_head and not (scope and scope.base_changed):
         return
     context = comparison.decision_context_comparison
     acceptance = comparison.final_acceptance_comparison
     if (
         context is None or acceptance is None
         or comparison.current_head_sha != bundle.review.head_sha
+        or (scope and scope.current.base_sha not in (None, bundle.review.base_sha))
         or context.current != DecisionContextSnapshot.from_bundle(bundle)
         or acceptance.current.recorded_final_acceptance != bundle.review.final_acceptance
     ):
@@ -111,8 +114,13 @@ def render_reverification_guide(comparison: ReviewComparison, bundle: ReviewBund
     ))
 
     st.markdown("#### What to recheck on this commit")
+    if scope and scope.base_changed:
+        st.warning("PR base changed. Recheck the diff and prior decisions against the new base.")
+        st.text(
+            f"Previous base · {scope.previous.base_sha}\nCurrent base · {scope.current.base_sha}"
+        )
     st.caption(
-        "Baseline decisions and results stay with that commit. Snapshot order reflects "
+        "Baseline decisions and results stay with that review. Snapshot order reflects "
         "your comparison selection. Commit chronology is unverified."
     )
     before = "Yes" if acceptance.previous.recorded_final_acceptance else "No"

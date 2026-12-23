@@ -588,6 +588,10 @@ class ReviewComparison(BaseModel):
             ):
                 raise ValueError("decision context must match owning repository and provenance")
         old = {item.criterion_id: item.decision for item in context.previous.resolutions}
+        if self.file_scope.base_changed and not old.keys() <= set(
+            self.criteria_requiring_decision_review
+        ):
+            raise ValueError("a changed PR base requires review of all previous decisions")
         new = {item.criterion_id: item.decision for item in context.current.resolutions}
         expected = [
             ResolutionChange(
@@ -1153,6 +1157,7 @@ def compare_reviews(previous: ReviewBundle, current: ReviewBundle) -> ReviewComp
     changed_criterion_ids.update(_changed_junit_criteria(junit_import_changes))
     if (
         previous.review.head_sha != current.review.head_sha
+        or previous.review.base_sha != current.review.base_sha
         or previous.review.ruleset_version != current.review.ruleset_version
     ):
         changed_criterion_ids.update(previous_resolutions)

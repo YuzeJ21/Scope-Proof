@@ -188,6 +188,44 @@ def test_comparison_revalidates_reason_codes_before_deriving_changes(exporter) -
         exporter(comparison)
 
 
+def test_base_only_change_rechecks_prior_decisions_without_altering_recorded_outcomes():
+    from scopeproof_core.schemas.models import FindingStatus
+    from tests.reviews.test_comparison import bundle
+
+    previous = bundle(head_sha="same", status=FindingStatus.EVIDENCE_FOUND, with_evidence=True)
+    current = previous.model_copy(deep=True)
+    current.review.base_sha = "next-base"
+    before = previous.model_dump_json(), current.model_dump_json()
+
+    comparison = compare_reviews(previous, current)
+    assert comparison.criteria_requiring_decision_review == ["AC-01"]
+    assert comparison.evidence_change_counts.unchanged == 1
+    assert comparison.previous_gate == comparison.current_gate == GateVerdict.READY
+    data = json.loads(export_comparison_json(comparison))
+    assert data["file_scope"]["base_changed"] is True
+    assert data["file_scope"]["previous"]["base_sha"] == "base"
+    assert data["file_scope"]["current"]["base_sha"] == "next-base"
+    report = export_comparison_markdown(comparison)
+    assert "PR base changed" in report and "<code>base</code>" in report
+    assert "<code>next-base</code>" in report
+    assert (previous.model_dump_json(), current.model_dump_json()) == before
+
+    comparison.criteria_requiring_decision_review.clear()
+    with pytest.raises(ValueError, match="base"):
+        export_comparison_json(comparison)
+
+
+def test_missing_base_identity_in_legacy_scope_stays_unknown():
+    current, previous = saved_comparison_states()
+    raw = compare_reviews(previous.bundle, current.bundle).model_dump(exclude_computed_fields=True)
+    for side in ("previous", "current"):
+        raw["file_scope"][side].pop("base_sha", None)
+    raw["file_scope"]["base_changed"] = True
+    restored = ReviewComparison.model_validate(raw)
+    assert restored.file_scope.base_changed is None
+    assert "PR base changed" not in export_comparison_markdown(restored)
+
+
 def test_comparison_markdown_shows_two_sides_and_evidence_boundary() -> None:
     report = export_comparison_markdown(example_comparison())
 

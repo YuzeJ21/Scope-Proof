@@ -4322,6 +4322,26 @@ def test_rereview_comparison_shows_modified_candidate_excerpt(
     assert "review the current evidence" in rendered.lower()
 
 
+def test_reopened_review_reports_changed_base_before_reanalysis():
+    saved, review_id = saved_demo_review(new_app())
+    review = saved.session_state["review_state"].review
+    record = default_local_review_directory() / f"{review_id}.json"
+    original = record.read_bytes()
+    updated = load_demo_snapshot().model_copy(update={"base_sha": "new-base"})
+    fresh = select_saved_review(new_app(), review_id)
+    fresh = fresh.button(key="reopen_review").click().run()
+    with patch("scopeproof_core.demo.load_demo_snapshot", return_value=updated):
+        fresh = fresh.button(key="load_demo").click().run()
+    assert not fresh.exception
+    assert any("PR base changed" in item.value for item in fresh.warning)
+    details = " ".join(item.value for item in fresh.text)
+    assert review.base_sha in details and "new-base" in details
+    assert not any("same head SHA" in item.value for item in fresh.info)
+    assert fresh.session_state["criteria_confirmed"] is False
+    assert fresh.button(key="run_analysis").disabled
+    assert record.read_bytes() == original
+
+
 def test_reopened_review_reports_same_head_before_reanalysis(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

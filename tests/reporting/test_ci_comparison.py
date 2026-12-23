@@ -659,3 +659,52 @@ def test_repeated_attempt_link_qualifies_only_its_workflow_after_reopening():
     assert "All mapped CI tests" in export_ci_status_snapshot_html(fixed.current_snapshot)
     assert not any(row.recheck for row in requirement_reviews(fixed))
     assert state.bundle.model_dump_json() == unchanged
+
+
+@pytest.mark.parametrize("last_result", ["passed", "skipped"])
+def test_shortened_numbered_history_qualifies_only_the_omitted_tests(last_result):
+    from scopeproof_core.reporting.ci_comparison import requirement_reviews
+    from scopeproof_core.reporting.ci_snapshot import export_ci_status_snapshot_html
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation, load_ci_continuation
+
+    state, source, _, _, _ = ci_comparison_inputs()
+    _accept_header(state.bundle)
+    unchanged = state.bundle.model_dump_json()
+    stale, first = source.runs
+    first.run_id = "77/attempts/1"
+    first.source_url = "https://ci.example.org/77/1"
+    first.outcomes = dict.fromkeys(first.outcomes, "passed")
+    retry = first.model_copy(update={
+        "run_id": "77/attempts/2", "source_url": "https://ci.example.org/77/2",
+        "outcomes": {"csv_header": last_result},
+    })
+
+    def payload(*runs):
+        return source.model_copy(update={"runs": list(runs)}).model_dump_json().encode()
+
+    pair = compare_ci_status(state.bundle, payload(retry, first), payload(first))
+    saved = export_ci_continuation(pair).encode()
+    restored = load_ci_continuation(state.bundle, saved)
+    notice = "Run 77 attempt 2 (77/attempts/2) is absent from the current input."
+    for grouped in (False, True):
+        report = export_ci_comparison_html(restored, group_by_requirement=grouped)
+        assert notice in report.split("<details>")[0] and "All mapped" not in report
+    rows = {row.criterion_id: row for row in requirement_reviews(restored)}
+    assert rows["AC-03"].reported_ci == "Passed" and rows["AC-03"].decision == "Accepted"
+    assert rows["AC-03"].recheck and notice in rows["AC-03"].next_action
+    assert all(notice not in rows[cid].next_action for cid in ("AC-01", "AC-02"))
+    assert "All mapped CI tests" in export_ci_status_snapshot_html(restored.current_snapshot)
+    assert export_ci_continuation(restored).encode() == saved
+
+    for before, after in (
+        (payload(first), payload(first, retry)),
+        (payload(first, retry), payload(first, retry)),
+        (payload(first, retry.model_copy(update={"head_sha": stale.head_sha})), payload(first)),
+        (payload(first, retry), payload(first.model_copy(update={
+            "source_url": "https://other.example.org/77/1",
+        }))),
+    ):
+        control = compare_ci_status(state.bundle, before, after)
+        assert "All mapped current tests report a pass" in export_ci_comparison_html(control)
+        assert not any(row.recheck for row in requirement_reviews(control))
+    assert state.bundle.model_dump_json() == unchanged

@@ -93,6 +93,12 @@ class HeadChange:
     changed: bool
     saved_head_sha: str
     current_head_sha: str
+    saved_base_sha: str
+    current_base_sha: str
+
+    @property
+    def base_changed(self) -> bool:
+        return self.saved_base_sha != self.current_base_sha
 
 
 @dataclass(frozen=True)
@@ -765,4 +771,6 @@ class JsonReviewStore:
             changed=saved_head != snapshot.head_sha,
             saved_head_sha=saved_head,
             current_head_sha=snapshot.head_sha,
+            saved_base_sha=state.review.base_sha,
+            current_base_sha=snapshot.base_sha,
         )

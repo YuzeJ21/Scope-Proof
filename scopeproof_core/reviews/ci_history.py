@@ -130,6 +130,30 @@ class AttemptHistory(BaseModel, frozen=True):
         return HISTORY_GUIDANCE if self.gaps else ""
 
 
+def omitted_later_attempts(
+    previous: CIStatusManifest, current: CIStatusManifest, reviewed_head: str,
+) -> dict[str, str]:
+    """Find known attempts past the end of a shared workflow, regardless of file order."""
+    latest: dict[tuple[str, str], int] = {}
+    for run in current.runs:
+        if run.head_sha == reviewed_head and (identity := numbered_attempt(run)):
+            key, number = identity
+            latest[key] = max(latest.get(key, 0), number)
+
+    # Internal gaps are already visible in the standalone current input. Only
+    # the previous file can establish that this workflow also had later attempts.
+    omitted = {}
+    for run in previous.runs:
+        if run.head_sha != reviewed_head or not (identity := numbered_attempt(run)):
+            continue
+        key, number = identity
+        if key in latest and number > latest[key]:
+            omitted[run.run_id] = (
+                f"Run {key[1]} attempt {number} ({run.run_id}) is absent from the current input."
+            )
+    return omitted
+
+
 def unconfirmed_previous_gaps(
     previous: CIStatusManifest, current: CIStatusManifest, reviewed_head: str,
 ) -> dict[str, str]:
@@ -165,16 +189,20 @@ def comparison_history(
     before = attempt_history_gaps(previous, reviewed_head)
     history = AttemptHistory.for_manifest(current, reviewed_head)
     after = history.gaps
+    omitted = omitted_later_attempts(previous, current, reviewed_head)
     if before == after:
         gaps = tuple("Both inputs · " + note for note in before)
-        return history.model_copy(update={"gaps": gaps})
-    gaps = tuple("Previous · " + note for note in before) + tuple(
-        "Current · " + note for note in after
-    )
+    else:
+        gaps = tuple("Previous · " + note for note in before) + tuple(
+            "Current · " + note for note in after
+        )
+    gaps += tuple("Previous · " + note for note in omitted.values())
     recovery = None
-    if not after:
-        unresolved = unconfirmed_previous_gaps(previous, current, reviewed_head)
-        recovery = "unconfirmed" if unresolved else "filled"
+    if before and not after:
+        if unconfirmed_previous_gaps(previous, current, reviewed_head):
+            recovery = "unconfirmed"
+        elif not omitted:
+            recovery = "filled"
     return AttemptHistory(gaps=gaps, recovery=recovery, source_warnings=history.source_warnings)
 
 

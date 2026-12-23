@@ -1166,3 +1166,33 @@ def test_replacing_history_does_not_clear_missing_attempt_guidance(workbench, do
     assert not any(notice in line for line in _final_acceptance_panel_text(app))
     assert any("All mapped CI tests reported a pass" in c.value for c in app.caption)
     assert record.read_bytes() == before
+
+
+def test_omitted_last_attempt_stays_visible_after_reopening(workbench, monkeypatch, downloads):
+    app, storage, state, previous, _ = workbench
+    record = storage / f"{state.review.review_id}.json"
+    original = record.read_bytes()
+    packages = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    source = json.loads(previous)
+    active = source["runs"][-1]
+    root = "https://github.com/constructed/export/actions/runs/77/attempts/"
+    one = dict(active, run_id="initial", source_url=root + "1",
+               outcomes=dict.fromkeys(active["outcomes"], "passed"))
+    two = dict(active, run_id="retry", source_url=root + "2", outcomes={"csv_header": "skipped"})
+    before = json.dumps(dict(source, runs=[one, two])).encode()
+    after = json.dumps(dict(source, runs=[one])).encode()
+    app = _upload(_enable(_upload(app, after)), before, previous=True)
+
+    def check():
+        notice = "Run 77 attempt 2 (retry) is absent from the current input."
+        assert any(notice in item.value for item in app.warning)
+        assert any("missing results" in line for line in _final_acceptance_panel_text(app))
+        assert not any("All mapped CI tests" in item.value for item in app.caption)
+        assert notice in downloads[-1]()
+
+    check()
+    saved = packages[-1]().encode()
+    app = _upload_resume_file(_resume(app), saved)
+    check()
+    assert packages[-1]().encode() == saved
+    assert record.read_bytes() == original

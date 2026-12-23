@@ -43,10 +43,12 @@ reports alone cannot establish why a result changed.
 For conflicting results, the workbench and standalone snapshot label each
 cited run with its reported outcome. The result stays **Unknown**. Grouped
 comparisons flag accepted or manually verified requirements for recheck when
-their citations rely on missing results, including earlier attempts dropped by
-a replacement file. A filled gap requires distinct reports with outcomes and
-retention of the original attempts for that workflow. The dashboard points
-reviewers to Verification before suggesting acceptance or a report download.
+their citations rely on missing results. If a replacement file ends earlier in
+the same numbered workflow, the comparison identifies omitted attempts and the
+requirements they covered, including explicit skips. A filled gap requires
+distinct reports with outcomes and retention of the original attempts for that
+workflow. The dashboard points reviewers to Verification before suggesting
+acceptance or a report download.
 
 When partial reports disagree about a test's requirement links, reviewers
 choose the intended assignments. A later rerun can omit a test, but a report
@@ -70,10 +72,14 @@ observations and the explicit IDs linked to decisions. These comparisons leave
 human decisions and gate results unchanged.
 
 Saved comparisons check candidate and JUnit commit identities on both sides
-and validate live GitHub links against the recorded source location. In installed
-AppTest at `929e452`, the CLI and workbench produced identical Markdown and
-JSON. A CommonMark renderer preserved an indentation change beside identical
-candidate lines and displayed embedded markup as text.
+and validate live GitHub links against the recorded source location. A change to
+the PR base prompts reviewers to revisit prior decisions even when the head
+stays the same. Older comparisons without a recorded base keep that fact unknown.
+At `17f2e92`, the installed CLI and Streamlit AppTest produced identical Markdown
+and JSON for a constructed base change and identical grouped HTML for an omitted
+CI attempt. Restoring the attempt expired both superseded downloads. The saved
+reviews stayed unchanged. The earlier CommonMark check at `929e452` preserved
+indentation changes and displayed embedded markup as text.
 
 AppTest verified that switching saved reviews clears evidence filters and
 selects the new review’s first unresolved blocker. New and edited requirements

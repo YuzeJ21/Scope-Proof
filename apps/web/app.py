@@ -2089,7 +2089,16 @@ if source_reload_notice is not None and source_reload_notice.changed:
         f"{source_reload_notice.current_head_sha}. Prior saved evidence remains anchored "
         "to the old head. Reconfirm criteria and run a new review; do not reuse old evidence."
     )
-elif source_reload_notice is not None:
+if source_reload_notice is not None and source_reload_notice.base_changed:
+    st.warning(
+        "PR base changed. The diff may have changed. Reconfirm the criteria and review "
+        "the changed files before relying on earlier decisions."
+    )
+    st.text(
+        f"Saved base · {source_reload_notice.saved_base_sha}\n"
+        f"Current base · {source_reload_notice.current_base_sha}"
+    )
+elif source_reload_notice is not None and not source_reload_notice.changed:
     st.info(
         f"PR source reloaded at the same head SHA: {source_reload_notice.current_head_sha}. "
         "Reconfirm criteria and run a new review before relying on current results."

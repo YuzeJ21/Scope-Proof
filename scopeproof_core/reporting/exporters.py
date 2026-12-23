@@ -1000,9 +1000,19 @@ def export_comparison_markdown(comparison: ReviewComparison) -> str:
 
     comparison = _validated_comparison(comparison)
     counts = comparison.evidence_change_counts
+    scope = comparison.file_scope
+    base_notice = []
+    if scope and scope.base_changed:
+        base_notice = [
+            "**PR base changed.** Recheck the diff and prior decisions against the current base.",
+            f"**Previous base** {_render_markdown_code(scope.previous.base_sha)}",
+            f"**Current base** {_render_markdown_code(scope.current.base_sha)}",
+            "",
+        ]
     lines = [
         "# ScopeProof Re-review Comparison",
         "",
+        *base_notice,
         f"**Previous head:** {_render_markdown_code(comparison.previous_head_sha)}",
         f"**Current head:** {_render_markdown_code(comparison.current_head_sha)}",
         f"**Previous review status:** {_render_markdown_code(comparison.previous_gate.value)}",
