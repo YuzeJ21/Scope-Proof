@@ -19,6 +19,10 @@ from scopeproof_core.schemas.models import (
 )
 
 
+def _decision_label(decision: HumanDecision) -> str:
+    return decision.value.replace("_", " ").capitalize()
+
+
 def _snapshot_lines(
     comparison: ReviewComparison, side: Literal["previous", "current"],
     snapshot: DecisionContextSnapshot,
@@ -36,12 +40,18 @@ def _snapshot_lines(
     decisions = {item.criterion_id: item.decision for item in snapshot.resolutions}
     lines = {}
     for key in snapshot.criterion_ids:
-        label = decisions[key].value.replace("_", " ").capitalize() if key in decisions else "None"
+        label = _decision_label(decisions[key]) if key in decisions else "None"
         lines[key] = (
             f"Candidates {candidates[key]} · Active JUnit imports {imports[key]} · "
             f"Runtime records {observations[key]} · Decision {label}"
         )
     return lines
+
+
+def _needs_follow_up(record: HumanResolution, *, below_required: bool) -> bool:
+    if record.decision is HumanDecision.MANUALLY_VERIFIED:
+        return not record.runtime_evidence_id or below_required
+    return record.decision in (HumanDecision.CHANGE_REQUIRED, HumanDecision.REJECTED_FINDING)
 
 
 def _next_check(
@@ -57,8 +67,12 @@ def _next_check(
     if decision.decision is HumanDecision.REJECTED_FINDING:
         return "Revisit the rejected finding and look for alternative evidence."
     if decision.decision is HumanDecision.MANUALLY_VERIFIED:
-        if not decision.runtime_evidence_id or below_required:
-            return "Recheck the required verification level and link a current observation."
+        if _needs_follow_up(decision, below_required=below_required):
+            reason = (
+                "The linked observation is below the required level."
+                if below_required else "No observation is linked to this decision."
+            )
+            return f"{reason} Recheck the required level and link a current observation."
         return "Check the linked observation and its limitations."
     if decision.decision in (HumanDecision.ACCEPTED_EXCEPTION, HumanDecision.NOT_IN_SCOPE):
         return "Check whether the recorded exception still applies."
@@ -108,6 +122,23 @@ def render_reverification_guide(comparison: ReviewComparison, bundle: ReviewBund
         f"Current decisions · {len(resolutions)} of {len(criteria)} · "
         f"Decisions recorded only on the baseline · {len(pending)}"
     )
+    # A saved decision removes the queue anchor, even if it still needs action.
+    follow_up = [
+        item for item in criteria
+        if item.criterion_id in resolutions and _needs_follow_up(
+            resolutions[item.criterion_id], below_required=item.criterion_id in below_required,
+        )
+    ]
+    if follow_up:
+        item = follow_up[0]
+        key = item.criterion_id
+        decision = resolutions[key]
+        action = _next_check(item, decision, below_required=key in below_required)
+        st.warning(
+            f"Recorded decisions needing follow-up · {len(follow_up)}\n\n"
+            f"{key} · {_decision_label(decision.decision)}. {action} "
+            f"[Open Criterion Review](#4-criterion-review) and select {key}."
+        )
     first = next((x.criterion_id for x in criteria if x.criterion_id not in resolutions), None)
     if first:
         st.markdown(f"[Recheck {first} on this commit](#review-{first.lower()})")

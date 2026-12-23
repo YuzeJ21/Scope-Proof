@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from threading import Event
 
 import streamlit as st
@@ -12,21 +13,22 @@ from apps.web.deferred_exports import DeferredExportUnavailable, ExportRenderer,
 from scopeproof_core.presentation import review_status_label
 from scopeproof_core.reporting.ci_comparison import (
     CI_CHANGE_GUIDE,
+    CONFLICT_GUIDANCE,
     change_label,
     export_ci_comparison_html,
+    removed_mapping_guidance,
+    requirement_reviews,
     summarize_ci_results,
 )
 from scopeproof_core.reviews.ci_comparison import (
     CI_COMPARISON_BOUNDARY,
     CIStatusComparison,
     CITestComparison,
+    ConflictingObservation,
     compare_ci_status,
 )
-from scopeproof_core.reviews.ci_continuation import (
-    MAX_CI_CONTINUATION_BYTES,
-    export_ci_continuation,
-    load_ci_continuation,
-)
+from scopeproof_core.reviews.ci_continuation import export_ci_continuation
+from scopeproof_core.reviews.ci_history import AttemptHistory, comparison_history
 from scopeproof_core.reviews.ci_status import (
     CI_STATUS_LABELS,
     MAX_CI_STATUS_BYTES,
@@ -46,6 +48,59 @@ _CHANGES = {
 }
 
 
+@dataclass(frozen=True)
+class CIStatusView:
+    # Rebuilt on each render. Comparing files must never rewrite the current input.
+    statuses: list[CriterionCIStatus]
+    disagreements: tuple[ConflictingObservation, ...] = ()
+    missing_retests: tuple[CITestComparison, ...] = ()
+    mapping_warning: str = ""
+    pending_rerun: bool = False
+    history: AttemptHistory = field(default_factory=AttemptHistory)
+
+    @property
+    def review_advisory(self) -> str:
+        """Point to the most urgent supplied context without changing acceptance eligibility."""
+        def affected(ids: set[str]) -> str:
+            visible = ", ".join(sorted(ids)[:5])
+            return visible if len(ids) <= 5 else f"{visible} and {len(ids) - 5} more"
+
+        disputed = {cid for item in self.disagreements for cid in item.criterion_ids}
+        disputed.update(
+            row.criterion_id for row in self.statuses
+            if any(test.status == "unknown" and test.run_ids for test in row.tests)
+        )
+        if disputed:
+            return f"Disputed results affect {affected(disputed)}."
+        failed = {row.criterion_id for row in self.statuses if row.status == "failed"}
+        if failed:
+            return f"Reported failures affect {affected(failed)}."
+        if self.missing_retests:
+            earlier = {cid for row in self.missing_retests for cid in row.previous_criterion_ids}
+            return f"Earlier failures for {affected(earlier)} have no current pass or failure."
+        if self.pending_rerun:
+            return "The new attempt is still awaiting confirmation."
+        if self.mapping_warning:
+            return self.mapping_warning
+        if self.history.recovery == "unconfirmed":
+            return self.history.guidance
+        if self.history.needs_review:
+            return "Check the missing results in the current attempt history."
+        gaps = {row.criterion_id for row in self.statuses if row.status != "passed"}
+        if gaps:
+            return f"Check test mappings and incomplete results for {affected(gaps)}."
+        return ""
+
+    @property
+    def conflict_count(self) -> int:
+        tests = {item.test_id for item in self.disagreements}
+        tests.update(
+            test.test_id for row in self.statuses for test in row.tests
+            if test.status == "unknown" and test.run_ids
+        )
+        return len(tests)
+
+
 def retire_ci_comparison_download() -> None:
     """Revoke callbacks already handed to Streamlit before replacing their context."""
     lease = st.session_state.pop(_LEASE_KEY, None)
@@ -61,7 +116,7 @@ def render_ci_comparison(
     widget_suffix: str,
     prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None,
     review_saved: bool,
-) -> None:
+) -> CIStatusView | None:
     if not st.checkbox(
         "Compare with a previous CI manifest", key=f"ci_comparison_mode_{widget_suffix}",
         on_change=retire_ci_comparison_download,
@@ -97,55 +152,9 @@ def render_ci_comparison(
         if previous_upload.getvalue() != previous_payload:
             raise DeferredExportUnavailable(_EXPIRED)
 
-    render_prepared_comparison(
+    return render_prepared_comparison(
         comparison, require_current_inputs, prepare_download, review_saved=review_saved,
     )
-
-
-def render_ci_continuation(
-    bundle: ReviewBundle,
-    *,
-    widget_suffix: str,
-    prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None,
-    review_saved: bool,
-) -> list[CriterionCIStatus] | None:
-    """Attach an explicitly selected manifest pair to the current review for this session."""
-    if prepare_download is None:
-        st.caption(
-            "Use a current review with confirmed criteria and resolve any pending inputs "
-            "before attaching a saved CI comparison file."
-        )
-        return None
-    uploaded = st.file_uploader(
-        "Saved CI comparison file", type=["json"],
-        key=f"ci_continuation_upload_{widget_suffix}",
-        max_upload_size=(MAX_CI_CONTINUATION_BYTES + 2**20 - 1) // 2**20,
-        help="Upload a ScopeProof comparison file for this review and exact commit.",
-        on_change=retire_ci_comparison_download,
-    )
-    if uploaded is None:
-        return None
-    if uploaded.size > MAX_CI_CONTINUATION_BYTES:
-        st.error("The saved CI comparison file exceeds the size limit.")
-        return None
-    try:
-        payload = uploaded.getvalue()
-        comparison = load_ci_continuation(bundle, payload)
-    except (OSError, ValueError):
-        st.error(
-            "The saved CI comparison file is invalid or belongs to another review, "
-            "criteria revision, or reviewed commit."
-        )
-        return None
-
-    def require_current_inputs(authoritative: ReviewBundle) -> None:
-        if uploaded.getvalue() != payload or authoritative != comparison.bundle:
-            raise DeferredExportUnavailable(_EXPIRED)
-
-    render_prepared_comparison(
-        comparison, require_current_inputs, prepare_download, review_saved=review_saved,
-    )
-    return criterion_ci_statuses(bundle, comparison.current_manifest)
 
 
 def _result_label(test: CITestStatus | None) -> str:
@@ -159,11 +168,67 @@ def _result_label(test: CITestStatus | None) -> str:
     return label
 
 
-def render_ci_result_summary(comparison: CIStatusComparison) -> tuple[CITestComparison, ...]:
-    """Show the reviewer decision and follow-up without requiring an export."""
-    rows = comparison.test_changes()
+def _inspect_conflict(
+    comparison: CIStatusComparison, conflicts: tuple[ConflictingObservation, ...],
+) -> None:
+    """Inspect saved evidence in place without switching or editing an active decision form."""
+    bundle = comparison.bundle
+    tests = sorted({item.test_id for item in conflicts})
+    with st.expander("Review evidence for a disputed test"):
+        test = st.selectbox("Inspect disputed test", tests)
+        observed = [item for item in conflicts if item.test_id == test]
+        affected = {cid for item in observed for cid in item.criterion_ids}
+        selected = st.selectbox("Affected requirement", sorted(affected))
+        criterion = next(c for c in bundle.criteria if c.criterion_id == selected)
+        finding = next(f for f in bundle.findings if f.criterion_id == selected)
+        review = next(r for r in requirement_reviews(comparison) if r.criterion_id == selected)
+        st.text(f"{selected} · {criterion.text}")
+        for item in observed:
+            st.text(
+                f"{item.side.title()} · {item.run_id} · {CI_STATUS_LABELS[item.outcome]} · "
+                f"{', '.join(item.criterion_ids)}"
+            )
+        st.text(f"Recorded decision · {review.decision} · Gate · {review.gate_effect}")
+        st.text(review.evidence)
+        for gap in finding.missing_evidence:
+            st.text(f"Missing evidence · {gap}")
+        if finding.evidence_ids:
+            st.caption("Saved candidate references cannot settle a CI dispute.")
+            cited = set(finding.evidence_ids)
+            st.dataframe([
+                {
+                    "Candidate ID": item.evidence_id,
+                    "Type": item.evidence_type.value,
+                    "File": item.file_path,
+                    "Lines": f"L{item.line_start}-L{item.line_end}",
+                    "Commit": item.commit_sha,
+                }
+                for item in bundle.evidence if item.evidence_id in cited
+            ], hide_index=True)
+        st.text(review.next_action)
+        if review.awaiting:
+            st.markdown(f"[Review {selected} evidence and decision](#review-{selected.lower()})")
+        else:
+            st.markdown(f"[Open Criterion Review](#4-criterion-review) and select {selected}.")
+
+
+def render_ci_result_summary(
+    comparison: CIStatusComparison, rows: tuple[CITestComparison, ...], *,
+    pending_rerun: bool = False,
+) -> CIStatusView:
+    """Use the same inputs for the evidence summary and the dashboard."""
+    conflicts = comparison.conflicting_observations()
+    head = comparison.bundle.review.head_sha
+    view = CIStatusView(
+        statuses=criterion_ci_statuses(comparison.bundle, comparison.current_manifest),
+        disagreements=conflicts,
+        missing_retests=tuple(row for row in rows if row.missing_retest),
+        mapping_warning=removed_mapping_guidance(rows),
+        pending_rerun=pending_rerun,
+        history=comparison_history(comparison.previous_manifest, comparison.current_manifest, head),
+    )
     summary = summarize_ci_results(
-        rows, unmapped=tuple(
+        rows, disagreements=conflicts, unmapped=tuple(
             criterion.criterion_id for criterion in comparison.bundle.criteria
             if criterion.criterion_id not in comparison.current_manifest.expected_tests
         ),
@@ -175,11 +240,52 @@ def render_ci_result_summary(comparison: CIStatusComparison) -> tuple[CITestComp
     st.text(summary.outcomes)
     st.text(summary.transitions)
     st.text(summary.context)
+    for note in view.history.gaps:
+        if view.history.recovery == "filled":
+            st.info(f"Earlier gap filled · {note}")
+        else:
+            st.warning(f"Incomplete attempt history · {note}")
+    if view.missing_retests:
+        st.warning("Earlier failures without a current result")
+        st.dataframe([
+            {
+                "Earlier failing test": row.test_id,
+                "Previous requirements": ", ".join(row.previous_criterion_ids),
+                "Failing runs": ", ".join(row.previous.run_ids),
+                "Current requirements": ", ".join(row.current_criterion_ids) or "None",
+                "Current evidence": row.missing_retest,
+                "Current runs": ", ".join(row.current.run_ids) if row.current else "",
+            }
+            for row in view.missing_retests if row.previous
+        ], hide_index=True)
+    if conflicts:
+        st.warning("Conflicting results on the reviewed commit")
+        st.caption(CONFLICT_GUIDANCE)
+        st.dataframe([
+            {
+                "Conflicting test": item.test_id,
+                "Requirements": ", ".join(item.criterion_ids),
+                "Input": item.side.title(),
+                "Reported result": CI_STATUS_LABELS[item.outcome],
+                "Run": item.run_id,
+                "Source": item.source_url,
+            }
+            for item in conflicts
+        ], hide_index=True)
+        _inspect_conflict(comparison, conflicts)
     st.markdown("**What to check next**")
+    if view.history.guidance:
+        st.text(view.history.guidance)
     for step in summary.next_steps:
         st.text(step)
     st.caption(CI_COMPARISON_BOUNDARY)
-    return rows
+    with st.expander("How to read changes and verify inputs"):
+        if not conflicts:
+            st.caption(CI_CHANGE_GUIDE)
+        st.text(f"Reviewed commit · {comparison.bundle.review.head_sha}")
+        st.text(f"Previous input SHA-256 · {comparison.previous_sha256}")
+        st.text(f"Current input SHA-256 · {comparison.current_sha256}")
+    return view
 
 
 def render_prepared_comparison(
@@ -188,14 +294,10 @@ def render_prepared_comparison(
     prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None,
     *,
     review_saved: bool,
-) -> None:
+) -> CIStatusView:
     st.subheader("CI context comparison")
-    changes = render_ci_result_summary(comparison)
-    with st.expander("How to read changes and verify inputs"):
-        st.caption(CI_CHANGE_GUIDE)
-        st.text(f"Reviewed commit · {comparison.bundle.review.head_sha}")
-        st.text(f"Previous input SHA-256 · {comparison.previous_sha256}")
-        st.text(f"Current input SHA-256 · {comparison.current_sha256}")
+    changes = comparison.test_changes()
+    view = render_ci_result_summary(comparison, changes)
     # A criterion absent from both manifests has no test row to carry a warning.
     previous, current = (
         ", ".join(
@@ -255,7 +357,7 @@ def render_prepared_comparison(
     )
     if prepare_download is None:
         st.caption("Resolve pending review inputs before downloading the CI comparison.")
-        return
+        return view
 
     lease = Event()
     st.session_state[_LEASE_KEY] = lease
@@ -279,14 +381,33 @@ def render_prepared_comparison(
     )
     group_by_requirement = st.checkbox(
         "Group test results by requirement in the HTML comparison",
-        help="Bring each requirement together with previous and current results and run links. "
-             "Both formats include the confirmed wording.",
+        help="Show the decision, gate status, evidence gaps and cited runs per requirement. "
+             "Both formats include confirmed wording. Reviewer names and notes stay private.",
         key=(
             f"ci_wording_{review.review_id}_{comparison.bundle.criteria_revision_number}_"
             f"{comparison.previous_sha256}_{comparison.current_sha256}"
         ),
         on_change=retire_ci_comparison_download,
     )
+
+    if group_by_requirement:
+        rows = requirement_reviews(comparison)
+        st.caption(
+            f"{sum(row.awaiting for row in rows)} awaiting a decision · "
+            f"{sum(row.recheck for row in rows)} prior acceptances or verifications to recheck. "
+            "Reported CI cannot update the saved gate."
+        )
+        st.dataframe([
+            {
+                "Requirement": row.criterion_id,
+                "Reported CI": row.reported_ci,
+                "Recorded decision": row.decision,
+                "Gate effect": row.gate_effect,
+                "Saved evidence": row.evidence,
+                "Next action": row.next_action,
+            }
+            for row in rows
+        ], hide_index=True)
 
     def report(value: CIStatusComparison) -> str:
         if group_by_requirement:
@@ -301,7 +422,7 @@ def render_prepared_comparison(
     )
     if not review_saved:
         st.caption("Save this review locally to download a CI comparison file for a later session.")
-        return
+        return view
     st.download_button(
         "Download CI comparison file",
         data=guarded(lambda value: export_ci_continuation(value)),
@@ -309,3 +430,4 @@ def render_prepared_comparison(
         help="Keep this file with the saved review to reattach both manifests in a later session.",
         mime="application/octet-stream", key="download_ci_continuation", on_click="ignore",
     )
+    return view

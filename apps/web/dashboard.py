@@ -7,10 +7,13 @@ from collections.abc import Sequence
 
 import streamlit as st
 
+from apps.web.ci_comparison import CIStatusView
 from scopeproof_core.presentation import review_status_label
 from scopeproof_core.reviews.ci_status import CriterionCIStatus, summarize_ci_follow_up
 from scopeproof_core.reviews.comparison import ReviewComparison
 from scopeproof_core.schemas.models import ReviewBundle, ReviewInputOrigin
+
+CI_REVIEW_LINK = "[Review supplied CI](#verification)"
 
 _STAGES = (
     ("Requirements", "#1-start-review"),
@@ -72,8 +75,33 @@ def _reported_ci(statuses: Sequence[CriterionCIStatus] | None) -> str:
     )
 
 
+def _comparison_summary(comparison: ReviewComparison) -> str:
+    parts = [
+        "[Compared reviews](#re-review-comparison)",
+        f"{len(comparison.changed_finding_statuses)} changed findings",
+        f"{len(comparison.changed_human_resolutions)} changed decision labels",
+        f"{len(comparison.criteria_requiring_decision_review)} to revisit",
+    ]
+    context = comparison.decision_context_comparison
+    if context:
+        count = sum(bool(row.runtime_differences()) for row in context.record_changes)
+        if count:
+            unit = "requirement" if count == 1 else "requirements"
+            parts.append(
+                f"[{count} {unit} with changed runtime records or links]"
+                "(#recorded-decision-and-runtime-context)"
+            )
+    cases = sum(
+        len(row.case_ids) for artifact in comparison.junit_import_changes
+        for row in artifact.active_mapping_changes() or ()
+    )
+    if cases:
+        parts.append(f"{cases} JUnit {'case' if cases == 1 else 'cases'} with a mapping change")
+    return " · ".join(parts)
+
+
 def render_dashboard(
-    bundle: ReviewBundle, *, statuses: Sequence[CriterionCIStatus] | None,
+    bundle: ReviewBundle, *, ci_view: CIStatusView | None,
     comparison: ReviewComparison | None, pending: bool, conflict: bool,
     unresolved: list[str], blockers: list[str],
 ) -> None:
@@ -111,14 +139,35 @@ def render_dashboard(
             "A criterion with code or test candidates may still lack required evidence. "
             f"Recorded workflow checks · {bundle.review.ci_observation.state.value.capitalize()}"
         )
-        st.markdown(f"[Supplied CI tests](#verification) · {_reported_ci(statuses)}")
-        if comparison is not None:
-            st.markdown(
-                f"[Compared reviews](#re-review-comparison) · "
-                f"{len(comparison.changed_finding_statuses)} changed findings · "
-                f"{len(comparison.changed_human_resolutions)} changed decisions · "
-                f"{len(comparison.criteria_requiring_decision_review)} to revisit"
+        summary = _reported_ci(ci_view.statuses if ci_view else None)
+        if ci_view and (count := ci_view.conflict_count):
+            affected = "1 test has" if count == 1 else f"{count} tests have"
+            st.warning(
+                f"{affected} conflicting pass and failure reports on this commit. "
+                "Check the cited runs under Verification."
             )
+        if ci_view and ci_view.missing_retests:
+            count = len(ci_view.missing_retests)
+            affected = "1 earlier failure has" if count == 1 else f"{count} earlier failures have"
+            st.warning(f"{affected} no current pass or failure. Check the gaps under Verification.")
+        if ci_view and ci_view.mapping_warning:
+            st.warning(ci_view.mapping_warning + " Check the comparison under Verification.")
+        if ci_view and ci_view.history.recovery == "filled":
+            st.caption("Only the previous CI input has gaps in its numbered attempts.")
+        elif ci_view and ci_view.history.recovery == "unconfirmed":
+            st.warning(ci_view.history.guidance)
+        elif ci_view and ci_view.history.needs_review:
+            st.warning("CI attempt history is incomplete. See missing attempts under Verification.")
+        if ci_view and ci_view.pending_rerun:
+            summary = "Saved comparison · Rerun pending confirmation · " + summary
+        elif ci_view and (
+            ci_view.conflict_count or ci_view.missing_retests
+            or ci_view.mapping_warning or ci_view.history.gaps
+        ):
+            summary = "Current input · " + summary
+        st.markdown(f"[Supplied CI tests](#verification) · {summary}")
+        if comparison is not None:
+            st.markdown(_comparison_summary(comparison))
         if pending:
             st.caption("Pending changes are excluded. Submit or discard drafts before export.")
         elif blockers:
@@ -132,6 +181,8 @@ def render_dashboard(
                 f"**Next** · [Review {unresolved[0]}](#review-{unresolved[0].lower()}) "
                 "before recording final acceptance."
             )
+        elif ci_view and ci_view.review_advisory:
+            st.markdown(f"**Next** · {CI_REVIEW_LINK} before relying on this review.")
         elif not bundle.review.final_acceptance:
             st.markdown("**Next** · [Check the acceptance requirements](#final-review-acceptance).")
         else:

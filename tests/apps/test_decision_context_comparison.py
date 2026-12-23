@@ -7,10 +7,9 @@ from streamlit.testing.v1 import AppTest
 def _render_context():
     from apps.web.decision_context_comparison import render_decision_context_comparison
     from scopeproof_core.reviews.comparison import compare_reviews
-    from tests.reviews.test_decision_context_comparison import decision_bundle
+    from tests.reviews.test_decision_context_comparison import redirected_runtime_pair
 
-    previous = decision_bundle()
-    current = previous.model_copy(deep=True)
+    previous, current = redirected_runtime_pair()
     current.resolutions[0].comment = "Constructed new note, same decision label"
     current.runtime_evidence[0].limitations = ["Constructed newly observed limitation"]
     render_decision_context_comparison(
@@ -61,6 +60,8 @@ def test_both_sides_show_same_enum_notes_full_identity_and_observation_limitatio
     assert "Previous decision context" in [item.label for item in app.expander]
     assert "Current decision context" in [item.label for item in app.expander]
     text = _values(app.text)
+    assert 'AC-01 · Decision link · ID "constructed-runtime-1" → ID "constructed-runtime-2"' in text
+    assert 'AC-01 · Runtime ID "constructed-runtime-2" · Changed fields · limitations' in text
     for expected in (
         "saved-comparison-current", "acme/widget", "PR #7", "Criteria revision: 2",
         "Constructed new note, same decision label", "Constructed external observation",

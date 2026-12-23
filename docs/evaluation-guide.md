@@ -127,20 +127,93 @@ test results, use the separate Build B example below.
    only. The recorded status remains **Action required** and final acceptance stays **No**.
 4. Expect one new failure and one retained failure. The header still passes from B.
    Choose **Group test results by requirement in the HTML comparison** for a recipient
-   who wants the current and previous checks beside each requirement.
+   who wants the current and previous checks beside each requirement. The local
+   development version also shows the saved decision, gate effect and evidence
+   gap. A passing header check can still require review. Reviewer names and
+   decision notes are excluded from these added fields.
 5. Download the HTML to read offline. Retain the **CI comparison file** to reopen the
    pair with the same saved review. **Download prepared manifest** keeps the selected
    history and can supply mapping suggestions for a later review of the same PR and
    criteria. Reusing mappings never imports prior outcomes.
 
-**For another confirmed review**, upload one or two JUnit XML reports or one-run
-ScopeProof manifests of the same format. Each input is limited to 1 MiB. Each JUnit
+**When reports disagree**, inspect **Conflicting results on the reviewed commit**.
+Each row identifies the input, test, requirement, outcome and source. Follow the
+run references in the HTML report to check the original results. A later file
+that lists only a pass cannot establish that an earlier failure was fixed.
+A result on another commit and an explicit skip stay out of this comparison.
+
+Open **Review evidence for a disputed test**. Choose the test and the affected
+requirement to see the recorded decision, missing evidence and candidate file
+locations. This view leaves the active decision form unchanged. In a grouped
+HTML report, the requirement ID links to its review summary and the run ID links
+to its source record. The local list of candidate files stays in the workbench.
+
+**If an earlier failure disappears**, check **Earlier failures without a current
+result**. Locate the prior failing run and check whether the current input omitted
+the result, explicitly skipped the test, removed its mapping or only reported it
+on another commit. The dashboard counts this separately from pass/fail conflicts.
+Check the original source and obtain a result for the reviewed commit.
+
+**To fill a gap in a saved comparison**, reopen it and choose **Fill a missing
+attempt in this comparison**. For example, if the current input contains
+attempts 1 and 3, supply the original report for attempt 2 from the same run
+and tested commit. Check the preview and confirm. The new comparison keeps
+the original input as its baseline. A newly supplied failure that contradicts
+a pass leaves the result **Unknown**. Download the new file to keep this history.
+
+**To add a later rerun**, choose **Resume from a saved CI comparison file**,
+upload the comparison file and select **Append a rerun to this comparison**.
+Check the retained run IDs and sources, then supply just the new result. Review
+the saved assignments, map any new tests and confirm the preview. A new download
+compares the saved current results with the extended history. Keep the original
+file to reproduce the earlier comparison.
+
+Appending requires fewer than five saved attempts, all on the reviewed commit,
+with the earlier observations for that commit retained in the current input.
+A targeted rerun can omit a test. If it declares an existing test, keep all
+its saved requirement links, including links to multiple requirements.
+The workbench shows conflicting assignments side by side. When preparing a
+new comparison, select the intended links for each disputed test explicitly.
+You can assign new tests.
+If an earlier link changed or an attempt is duplicated, you can still inspect
+and download the original comparison. Prepare a separate comparison from
+the original reports with one tested commit and the intended assignments.
+
+**For another confirmed review**, upload up to five JUnit XML reports or up to
+five single-run ScopeProof manifests. Use one format and one tested commit throughout.
+Cite a distinct source URL for each attempt so the saved history can accept later reruns.
+After the first rerun, increase **Additional reruns** to include up to three more
+reports. Check the columns in the preview before confirming. The report compares
+the initial submission with the combined results. For each workflow run, supply
+numbered attempts in ascending order. The preview flags gaps before confirmation,
+including those identified by GitHub Actions attempt URLs. Check the original
+reports for missing attempts even if all supplied checks passed. The dashboard
+and offline report retain the warning when you reopen the comparison. In the
+grouped comparison, a requirement citing an incomplete run in the current
+input shows the missing attempt numbers. Recheck any acceptance or manual
+verification flagged there. The reported result and saved decision stay unchanged.
+
+Keep browser or project names on outer JUnit reports. The importer distinguishes
+otherwise identical tests by report name and package. Recheck old mapping templates
+when using named reports. Each input is limited to 1 MiB. Each JUnit
 file can contain up to 512 uniquely identified cases. For JUnit, enter the run ID,
 attempt number, tested commit and HTTPS attempt URL. Use the commit actually checked
 out by the tests. A merge build may differ from the PR head. Check partial history,
 map every supplied test and confirm. Missing results remain unknown and conflicts
 require investigation. An omitted or skipped check cannot erase an earlier observation
 on the same commit.
+
+**When reusing mappings**, check the changes table for exact test IDs absent
+from the uploads, skipped in every reported observation, new to the template or
+assigned differently by a supplied report. Select requirements for new and
+disputed IDs. No earlier outcome is carried forward. If the test identity
+changed, verify the original suite and test attributes before reassigning it.
+
+**To assign a group of JUnit tests**, open **Map unmapped JUnit tests together**.
+Filter by part of a test ID, inspect the list, choose a confirmed requirement and
+select **Assign**. A blank filter includes every remaining reported test. Existing
+assignments and tests absent from all supplied attempts stay out of the group.
+Check the individual assignments before confirming the preview.
 
 **For a downloaded CI artifact**, choose the original report-only ZIP under
 **Initial results** or **Rerun results**, then select one report by its path. A ZIP
@@ -152,8 +225,17 @@ files are excluded. Choosing another report, even one with identical contents,
 requires a new confirmation. Keep the ZIP for provenance. Only normalized results
 are included in the prepared manifest.
 
+To check a ZIP locally, open **ZIP and report fingerprints** and enter the expected
+SHA-256 from the original artifact record. A mismatch stops preparation. When
+inspected GitHub metadata contains a matching digest, the workbench identifies
+the run and matching unexpired artifacts. A match covers the archive bytes only.
+If a report cites another GitHub run, check the warning and compare both sources
+before confirming. Verify the individual attempt and tested commit independently. Replicating the file
+names or using a newly compressed ZIP does not reproduce the original archive.
+
 On a live public PR, an explicit GitHub refresh can preview up to 20 matching runs and
-up to 20 artifacts for a run. With a JUnit report selected, inspect the matching
+up to 20 artifacts for a run. This is also available when adding a rerun or
+filling a missing attempt in a saved comparison. With a JUnit report selected, inspect the matching
 attempt and use **Copy run** to fill in its run ID, attempt number and URL for the
 initial results or rerun. This clears the tested commit field. Verify the checkout
 used by that attempt before entering the SHA. The attempt view does not download archives, authenticate
@@ -302,6 +384,27 @@ failed. The category-filter failure and header pass retain their initial-B citat
 the targeted run's explicit skips do not erase those earlier exact-build results.
 An A-only manifest cannot serve as the previous input for a B review. Cross-head
 comparison remains outside this workflow.
+
+#### Move a comparison between the CLI and the workbench in development
+
+The local development CLI also writes the saved comparison file accepted by
+**Resume from a saved CI comparison file**. A comparison file contains both
+original manifests, including source URLs and supplied test results. Keep it with
+the matching saved review. Use new file paths for each output.
+
+```sh
+scopeproof ci-snapshot REVIEW_ID ./current-manifest.json \
+  --previous-manifest ./previous-manifest.json \
+  --format comparison-json --storage-dir ./reviews --output ./handoff/pair.json
+
+scopeproof ci-snapshot REVIEW_ID --saved-comparison ./handoff/pair.json \
+  --format grouped-html --storage-dir ./reviews --output ./handoff/by-requirement.html
+```
+
+The second command also accepts a comparison downloaded from the workbench.
+Omit the format flag for the standard HTML comparison. The same review ID,
+tested commit and confirmed criteria revision are required. Original manifest
+files are unnecessary when the comparison file is supplied.
 
 #### Compare from the workbench
 

@@ -187,3 +187,48 @@ def test_issue_body_requires_same_repo_reference_and_current_pr():
         fetch_linked_issue(
             source, 12, transport=api(("/pulls/44", dict(PR, body="No longer linked"))),
         )
+
+
+def _inspect_artifacts(*entries):
+    base = {"name": "report", "expired": False, "size_in_bytes": 123}
+    files = [{"id": index, **base, **entry} for index, entry in enumerate(entries, start=1)]
+    return inspect_attempt(public_review(), workflow(), 2, transport=api(
+        ("/pulls/44", PR), ("/actions/runs/77/attempts/2", RUN),
+        ("/actions/runs/77/artifacts", {"total_count": len(files), "artifacts": files}),
+        ("/pulls/44", PR),
+    ))
+
+
+def test_artifact_sha256_is_from_typed_digest_only_and_discarded_metadata_stays_private():
+    attempt = _inspect_artifacts(
+        {
+            "digest": "sha256:" + "De02" * 16,
+            "workflow_run": {"id": 77, "head_sha": HEAD, "url": "https://unexpected.invalid"},
+            "archive_download_url": "https://unexpected.invalid/archive",
+        },
+        {"workflow_run": None, "sha256": "a" * 64},
+        {"digest": "sha256:" + "b" * 64},
+    )
+    assert [a.sha256 for a in attempt.files.artifacts] == ["de02" * 16, None, "b" * 64]
+    assert "unexpected" not in attempt.model_dump_json()
+
+
+@pytest.mark.parametrize("digest", [
+    None, 42, {"sha256": "a" * 64}, "a" * 64, "sha1:" + "f" * 64, "sha256:" + "0" * 63,
+    "sha256:" + "Z" * 64, "sha256:" + "f" * 64 + "\n", "https://unexpected.invalid/",
+])
+def test_unusable_artifact_digest_preserves_metadata_without_an_identity(digest):
+    attempt = _inspect_artifacts({"digest": digest})
+    artifact, = attempt.files.artifacts
+    assert attempt.attempt.id == 77 and artifact.name == "report"
+    assert artifact.sha256 is None
+    assert "unexpected" not in attempt.model_dump_json()
+
+
+@pytest.mark.parametrize("extra", [
+    {"workflow_run": {"id": 78}}, {"workflow_run": {"head_sha": "e" * 40}}, {"id": 1},
+])
+def test_conflicting_artifact_metadata_drops_listing_only(extra):
+    attempt = _inspect_artifacts({"digest": "sha256:" + "d" * 64}, extra)
+    assert attempt.files is None
+    assert attempt.attempt.id == 77 and attempt.attempt.run_attempt == 2

@@ -15,9 +15,11 @@ from scopeproof_core.reviews.ci_status import MAX_CI_STATUS_BYTES
 from scopeproof_core.reviews.lifecycle import append_resolution
 from scopeproof_core.schemas.models import HumanDecision, ResolutionEvent
 from scopeproof_core.storage.json_store import JsonReviewStore
+from tests.apps.test_decision_overview import _final_acceptance_panel_text
 from tests.apps.test_simulated_ci_manifest_workbench import _panel, _reopen
 from tests.apps.test_streamlit_app import APP_PATH
 from tests.ci_comparison_fixture import ci_comparison_inputs
+from tests.saved_comparison_fixture import saved_comparison_states
 
 _MODE = "Compare with a previous CI manifest"
 _DOWNLOAD = "Download CI comparison"
@@ -278,6 +280,15 @@ def test_comparison_distinguishes_conflicts_from_missing_results_after_reopening
         return json.dumps(manifest).encode()
 
     def check_results(app):
+        panel, = (
+            t.value for t in _panel(app).get("dataframe") if "Conflicting test" in t.value.columns
+        )
+        assert panel["Conflicting test"].tolist() == ["category_filter"] * 2 + ["csv_header"] * 2
+        assert panel["Reported result"].tolist() == ["Failed", "Passed"] * 2
+        assert panel["Input"].tolist() == ["Previous", "Previous", "Current", "Current"]
+        assert panel["Source"].tolist() == [
+            "https://ci.example.invalid/runs/B", "https://ci.example.invalid/runs/B-retry",
+        ] * 2
         table, = (t for t in _panel(app).get("table") if "Previous result" in t.value.columns)
         rows = table.value.set_index("Expected test")
         conflict = ("Unknown · conflicting results", "`B`, `B-retry`")
@@ -292,6 +303,22 @@ def test_comparison_distinguishes_conflicts_from_missing_results_after_reopening
     app = _enable(_upload(app, conflicting_runs("csv_header")))
     app = _upload(app, conflicting_runs("category_filter"), previous=True)
     check_results(app)
+    selections = {w.label: w for w in _panel(app).get("selectbox")}
+    assert selections["Inspect disputed test"].value == "category_filter"
+    assert selections["Affected requirement"].options == ["AC-01"]
+    active = app.session_state["selected_criterion"]
+    app = selections["Inspect disputed test"].select("csv_header").run()
+    assert not app.exception
+    assert app.session_state["selected_criterion"] == active
+    affected, = [w for w in app.selectbox if w.label == "Affected requirement"]
+    assert affected.options == ["AC-03"]
+    assert any("Missing evidence · Evidence at required level E3" in t.value for t in app.text)
+    assert any("Recorded decision · Awaiting decision" in t.value for t in app.text)
+    link = "[Review AC-03 evidence and decision](#review-ac-03)"
+    assert any(link in m.value for m in app.markdown)
+    rows, = [d.value for d in _panel(app).get("dataframe") if "Candidate ID" in d.value]
+    assert set(rows["Candidate ID"]) == set(state.bundle.findings[2].evidence_ids)
+    assert set(rows["Commit"]) == {state.review.head_sha}
     html, pair = downloads[-1](), files[-1]()
     reopened = _upload_resume_file(_resume(app), pair.encode())
     check_results(reopened)
@@ -808,3 +835,304 @@ def test_link_only_comparison_keeps_outcomes_and_saved_decision_clear(workbench,
     )
     table, = (item for item in panel.get("table") if "Previous result" in item.value.columns)
     assert table.value["Context change"].tolist() == ["Source"] * 3
+
+
+def test_missing_attempt_is_visible_in_upload_and_reopened_history(workbench, monkeypatch):
+    downloads = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app, _, _, previous, current = workbench
+    payload = json.loads(current)
+    payload["runs"][-1]["run_id"] = "77/attempts/3"
+    notice = "Run 77 is missing attempts 1 through 2 for this commit."
+    app = _upload(app, json.dumps(payload).encode())
+    assert any(notice in w.value for w in _panel(app).get("warning"))
+    app = _upload(_enable(app), previous, previous=True)
+    saved = downloads[-1]().encode()
+    app = _upload_resume_file(_resume(app), saved)
+    assert any(f"Current · {notice}" in w.value for w in _panel(app).get("warning"))
+    group, = [box for box in app.checkbox if box.label.startswith("Group test results")]
+    app = group.check().run()
+    assert not app.exception
+    rows, = [frame.value for frame in app.dataframe if "Next action" in frame.value.columns]
+    affected = rows["Next action"].str.contains(notice, regex=False)
+    assert rows.loc[affected, "Requirement"].tolist() == ["AC-02"]
+    assert downloads[-1]().encode() == saved
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_ci_follow_up_precedes_acceptance_and_download_prompts(tmp_path, monkeypatch, accepted):
+    current, previous = saved_comparison_states(final_acceptance_context=True)
+    state = current if accepted else previous
+    storage = tmp_path / "reviews"
+    record = JsonReviewStore(storage).save(state)
+    before = record.read_bytes()
+    monkeypatch.setenv(WORKBENCH_STORAGE_ENV, str(storage))
+    monkeypatch.delenv(CI_MANIFEST_DIR_ENV, raising=False)
+    app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    app = _reopen(app, state.review.review_id)
+
+    def manifest(result):
+        return json.dumps({
+            "schema_version": "criterion-ci-status-v1",
+            "repository": state.review.repository,
+            "pr_number": state.review.pr_number,
+            "criteria_sha256": state.review.criteria_source_provenance.normalized_criteria_sha256,
+            "expected_tests": {"AC-01": ["export"]},
+            "runs": [{
+                "run_id": result, "head_sha": state.review.head_sha,
+                "source_url": f"https://ci.example.org/{result}",
+                "outcomes": {"export": result},
+            }],
+        }).encode()
+
+    def check(reason=None):
+        assert not app.exception
+        markdown = [m.value for m in app.markdown]
+        next_step, = [m for m in markdown if m.startswith("**Next**")]
+        link = "[Review supplied CI](#verification)"
+        if reason:
+            assert link in next_step
+            assert any(m.startswith(link) for m in markdown)
+            assert any(reason in m and link in m for m in _final_acceptance_panel_text(app))
+            assert not any("Record final acceptance only after" in t.value for t in app.text)
+        else:
+            assert link not in next_step
+            assert not any(link in m for m in _final_acceptance_panel_text(app))
+            assert ("Inspect or download" if accepted else "Check the acceptance") in next_step
+        assert any("[Record final acceptance after" in m for m in markdown) == (
+            not accepted and not reason
+        )
+        assert any("Save the validated review locally" in c.value for c in app.caption) == (
+            accepted and not reason
+        )
+        assert app.button(key="record_final_acceptance").disabled == accepted
+        assert not app.download_button(key="download_html").disabled
+        assert app.session_state["review_state"].bundle == state.bundle
+        assert record.read_bytes() == before
+
+    check()
+    app = _upload(app, manifest("failed"))
+    check("Reported failures affect AC-01")
+    app = _upload(app, manifest("passed"))
+    check()
+    packages = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app = _upload(_enable(app), manifest("failed"), previous=True)
+    check("Disputed results affect AC-01")
+    saved = packages[-1]().encode()
+    app = _upload(app, None, previous=True)
+    check()
+    app = _upload_resume_file(_resume(app), saved)
+    check("Disputed results affect AC-01")
+    callback = packages[-1]
+    app = app.button(key="add_final_acceptance_note").click().run()
+    assert not app.exception and not _panel(app).get("file_uploader")
+    assert not _has_download(app) and not _has_download(app, _RESUME_FILE_DOWNLOAD)
+    _expired(callback)
+    reminder = "CI shown when this note opened"
+    assert any(
+        reminder in item and "Disputed results affect AC-01" in item
+        for item in _final_acceptance_panel_text(app)
+    )
+    assert not any("[Record final acceptance after" in m.value for m in app.markdown)
+    assert not any("Record final acceptance only after" in t.value for t in app.text)
+    action = "revoke_final_acceptance" if accepted else "record_final_acceptance"
+    assert not app.button(key=action).disabled
+    if accepted:
+        app = app.text_input(key="decision_reviewer").set_value("Another reviewer").run()
+    else:
+        app = app.button(key="clear_final_acceptance_note").click().run()
+    assert not any(reminder in item for item in _final_acceptance_panel_text(app))
+    check()
+    _expired(callback)
+
+
+def test_dashboard_keeps_the_earlier_failure_visible_until_comparison_is_removed(
+    workbench, monkeypatch,
+):
+    app, storage, state, previous, _ = workbench
+    record = storage / f"{state.review.review_id}.json"
+    original = record.read_bytes()
+    packages = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    current = json.loads(previous)
+    current["runs"] = [{
+        "run_id": "B-replacement", "head_sha": state.review.head_sha,
+        "source_url": "https://ci.example.org/retry",
+        "outcomes": {"category_filter": "passed", "row_entitlement": "passed",
+                     "csv_header": "passed"},
+    }]
+    payload = json.dumps(current).encode()
+    app = _upload(app, payload)
+    all_pass = "All mapped CI tests reported a pass for this commit."
+    assert any(c.value == all_pass for c in app.caption)
+
+    def dashboard_warnings():
+        return [w.value for w in app.warning if "conflicting pass" in w.value]
+
+    assert not dashboard_warnings()
+    app = _upload(_enable(app), previous, previous=True)
+    assert len(dashboard_warnings()) == 1
+    assert dashboard_warnings()[0].startswith("1 test has")
+    label = "[Supplied CI tests](#verification) · Current input"
+    assert any(label in m.value for m in app.markdown)
+    assert not any(c.value == all_pass for c in app.caption)
+    assert any("Conflicting reports affect AC-01" in w.value for w in app.warning)
+    saved = packages[-1]().encode()
+    app = _upload_resume_file(_resume(app), saved)
+    assert len(dashboard_warnings()) == 1
+    assert dashboard_warnings()[0].startswith("1 test has")
+    upload, = [item for item in app.file_uploader if item.label == _RESUME_FILE_UPLOAD]
+    app = upload.set_value(None).run()
+    assert not app.exception and not dashboard_warnings()
+    assert record.read_bytes() == original
+
+
+def test_dashboard_and_reopened_comparison_expose_a_removed_failing_test(workbench, monkeypatch):
+    app, storage, state, previous, _ = workbench
+    record = storage / f"{state.review.review_id}.json"
+    original = record.read_bytes()
+    packages = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    current = json.loads(previous)
+    del current["expected_tests"]["AC-01"]
+    current["runs"] = [current["runs"][-1]]
+    current["runs"][0]["outcomes"] = {"csv_header": "passed", "row_entitlement": "passed"}
+    app = _upload(_enable(_upload(app, json.dumps(current).encode())), previous, previous=True)
+
+    def check():
+        warning = "1 earlier failure has no current pass or failure"
+        assert any(warning in w.value for w in app.warning)
+        assert any(
+            "Earlier failures for AC-01" in m for m in _final_acceptance_panel_text(app)
+        )
+        assert not any("All mapped CI tests reported a pass" in c.value for c in app.caption)
+        table, = [d.value for d in app.dataframe if "Earlier failing test" in d.value]
+        assert table.iloc[0]["Earlier failing test"] == "category_filter"
+        assert table.iloc[0]["Failing runs"] == "B"
+        assert table.iloc[0]["Current evidence"] == "Mapping removed"
+        assert table.iloc[0]["Previous requirements"] == "AC-01"
+
+    check()
+    saved = packages[-1]().encode()
+    app = _upload_resume_file(_resume(app), saved)
+    check()
+    assert record.read_bytes() == original
+
+
+def test_partial_mapping_loss_survives_reopening_without_changing_saved_review(
+    workbench, monkeypatch, downloads,
+):
+    app, storage, state, payload, _ = workbench
+    record = storage / f"{state.review.review_id}.json"
+    original = record.read_bytes()
+    packages = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    manifest = json.loads(payload)
+    active = manifest["runs"][-1]
+    active["outcomes"] = dict.fromkeys(active["outcomes"], "passed")
+    current = json.dumps(manifest).encode()
+    manifest["expected_tests"]["AC-03"].append("category_filter")
+    app = _upload(_enable(_upload(app, current)), json.dumps(manifest).encode(), previous=True)
+
+    def check():
+        assert any("Review removed test mappings for AC-03." in w.value for w in app.warning)
+        assert not any("All mapped CI tests reported a pass" in c.value for c in app.caption)
+        assert any("Review removed test mappings for AC-03." in t.value for t in app.text)
+        html = downloads[-1]()
+        assert "All mapped current tests report a pass" not in html
+        assert "Review removed test mappings for AC-03." in html
+
+    check()
+    saved = packages[-1]().encode()
+    app = _upload_resume_file(_resume(app), saved)
+    check()
+    assert record.read_bytes() == original
+
+
+def test_resume_keeps_removed_mapping_visible_and_refuses_lossy_append(
+    workbench, monkeypatch, downloads,
+):
+    from scopeproof_core.reviews.ci_comparison import compare_ci_status
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation
+
+    app, storage, state, previous, current = workbench
+    record = storage / f"{state.review.review_id}.json"
+    before = record.read_bytes()
+    packages = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    first, last = json.loads(previous), json.loads(current)
+    first["runs"].pop(0)
+    last["runs"].pop(0)
+    first["expected_tests"]["AC-03"].append("category_filter")
+    pair = compare_ci_status(state.bundle, json.dumps(first).encode(), json.dumps(last).encode())
+    saved = export_ci_continuation(pair).encode()
+    app = _upload_resume_file(_resume(app), saved)
+    assert not any(item.label.startswith("Append a rerun") for item in app.checkbox)
+    assert any("assignments changed" in c.value for c in app.caption)
+    assert "Review removed test mappings for AC-03." in downloads[-1]()
+    assert packages[-1]().encode() == saved
+    assert record.read_bytes() == before
+
+
+def test_dashboard_keeps_attempt_gap_through_reopening_and_clears_it_on_replacement(
+    workbench, monkeypatch,
+):
+    app, storage, state, previous, _ = workbench
+    record = storage / f"{state.review.review_id}.json"
+    original = record.read_bytes()
+    packages = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    data = json.loads(previous)
+    run = data["runs"][-1]
+    data["runs"] = [run]
+    run["outcomes"] = dict.fromkeys(run["outcomes"], "passed")
+    run["run_id"] = "71/attempts/1"
+    complete = json.dumps(data).encode()
+    empty = dict(run, run_id="71/attempts/2", outcomes={}, source_url="https://ci.example.invalid/2")
+    app = _upload(app, json.dumps(dict(data, runs=[run, empty])).encode())
+    assert any("no reported results for attempt 2" in w.value for w in app.warning)
+    assert not any("All mapped CI tests" in c.value for c in app.caption)
+    assert any("missing results" in m for m in _final_acceptance_panel_text(app))
+    run["run_id"] = "71/attempts/3"
+    warning = "CI attempt history is incomplete."
+
+    def check():
+        assert sum(w.value.startswith(warning) for w in app.warning) == 1
+        assert not any("All mapped CI tests reported a pass" in c.value for c in app.caption)
+        assert any("Run 71 is missing attempts 1 through 2" in w.value for w in app.warning)
+
+    app = _upload(app, json.dumps(data).encode())
+    check()
+    app = _upload(_enable(app), complete, previous=True)
+    check()
+    saved = packages[-1]().encode()
+    app = _upload_resume_file(_resume(app), saved)
+    check()
+    uploader, = [item for item in app.file_uploader if item.label == _RESUME_FILE_UPLOAD]
+    app = uploader.set_value(None).run()
+    assert not app.exception and not any(w.value.startswith(warning) for w in app.warning)
+    assert record.read_bytes() == original
+
+
+def test_replacing_history_does_not_clear_missing_attempt_guidance(workbench, downloads):
+    app, storage, state, previous, _ = workbench
+    record = storage / f"{state.review.review_id}.json"
+    before = record.read_bytes()
+    source = json.loads(previous)
+    run = source["runs"][-1]
+
+    def attempts(*numbers):
+        source["runs"] = [
+            dict(run, run_id=f"job-{n}", outcomes=dict.fromkeys(run["outcomes"], "passed"),
+                 source_url=f"https://github.com/constructed/export/actions/runs/9/attempts/{n}")
+            for n in numbers
+        ]
+        return json.dumps(source).encode()
+
+    app = _upload(_enable(_upload(app, attempts(1))), attempts(1, 3), previous=True)
+    notice = "The earlier gaps remain unconfirmed"
+    assert any(notice in line for line in _final_acceptance_panel_text(app))
+    assert notice in downloads[-1]()
+    assert not any("All mapped CI tests reported a pass" in c.value for c in app.caption)
+
+    app = _upload(app, attempts(1, 2, 3))
+    filled = "The current input fills the earlier gaps"
+    assert any(filled in item.value for item in app.text)
+    assert filled in downloads[-1]()
+    assert not any(notice in line for line in _final_acceptance_panel_text(app))
+    assert any("All mapped CI tests reported a pass" in c.value for c in app.caption)
+    assert record.read_bytes() == before

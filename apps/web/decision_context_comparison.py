@@ -99,6 +99,13 @@ def render_decision_context_comparison(context: DecisionContextComparison | None
         "Identical recorded context: "
         f"{sum(r.kind == 'identical_recorded_context' for r in changes)}"
     )
+    for change in changes:
+        for note in change.runtime_differences():
+            line = f"{change.criterion_id} · {note}"
+            if len(line) > 120:
+                st.code(line, language=None, wrap_lines=True)
+            else:
+                st.text(line)
     for side in ("previous", "current"):
         snapshot = getattr(context, side)
         with st.expander(f"{side.title()} decision context"):

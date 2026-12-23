@@ -73,6 +73,9 @@ def test_withdrawal_is_context_modified_and_never_removes_the_retained_artifact(
     assert change.current.withdrawal_event.criteria_revision_number == 1
     assert change.current.context_sha256 != _ACTIVE_CONTEXT_SHA256
     assert change.previous.mappings == change.current.mappings
+    assert [(row.previous, row.current) for row in change.active_mapping_changes()] == [
+        ("AC-01", "Withdrawn"), ("AC-02", "Withdrawn"),
+    ]
     assert comparison.previous_gate == comparison.current_gate == previous.bundle.gate.verdict
     assert comparison.evidence_changes == []
     assert comparison.changed_finding_statuses == []

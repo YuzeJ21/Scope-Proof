@@ -4134,6 +4134,9 @@ def test_comparison_view_shows_removed_external_junit_import_as_non_gating() -> 
         item.value for item in [*app.markdown, *app.caption, *app.text, *app.code]
     )
     assert "Imported external test result changes" in rendered
+    assert "Active JUnit mapping changes" in rendered
+    assert "1 JUnit case with a mapping change" in rendered
+    assert f"{criterion_id} → No import · suite-0001-case-0001" in rendered
     assert "Removed" in rendered
     assert imported.artifact_sha256 in rendered
     assert "externally supplied, non-gating context" in rendered.lower()

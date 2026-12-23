@@ -131,6 +131,29 @@ def test_changed_mapping_and_audit_are_both_projected_without_rewriting_original
     assert current.model_dump(mode="json") == before
 
 
+def test_active_links_show_moves_and_new_assignments_without_repeating_retained_tests():
+    original = correction_state()
+    current = moved(original)
+    before = original.model_dump_json(), current.model_dump_json()
+    pair = compare_reviews(original.bundle, current.bundle)
+    change, = pair.junit_import_changes
+    links = change.active_mapping_changes()
+    assert [(row.previous, row.current, row.case_ids) for row in links] == [
+        ("AC-01", "AC-03", (CASE1,)),
+        ("Unmapped", "AC-02", (CASE3,)),
+    ]
+    markdown = export_comparison_markdown(pair)
+    section = markdown.split("Active JUnit mapping changes")[1].split("Previous import")[0]
+    assert "<code>AC-01</code> → <code>AC-03</code>" in section
+    assert CASE1 in section and CASE3 in section and CASE2 not in section
+    assert "active_mapping_changes" not in export_comparison_json(pair)
+    restored = correct(current, original.bundle.junit_evidence_imports[0].criterion_mappings)
+    same = compare_reviews(original.bundle, restored.bundle)
+    assert same.junit_import_changes[0].active_mapping_changes() == ()
+    assert "Active JUnit mapping changes" not in export_comparison_markdown(same)
+    assert before == (original.model_dump_json(), current.model_dump_json())
+
+
 def test_cycle_back_to_original_is_context_modified_with_both_ordered_events():
     original = correction_state()
     first = moved(original)

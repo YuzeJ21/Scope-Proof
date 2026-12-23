@@ -11,6 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
 from scopeproof_core.gates.validation import validated_review_bundle
+from scopeproof_core.provenance import candidate_permalink_matches
 from scopeproof_core.reviews.decision_context_comparison import DecisionContextComparison
 from scopeproof_core.reviews.final_acceptance_comparison import FinalAcceptanceComparison
 from scopeproof_core.reviews.scope_comparison import FileScopeComparison, FileScopeSnapshot
@@ -34,6 +35,7 @@ from scopeproof_core.schemas.models import (
     ReviewInputOrigin,
     junit_mapping_sha256,
     replay_junit_mapping_events,
+    require_candidate_evidence_level,
 )
 
 _EXACT_GIT_HEAD = re.compile(r"^[0-9a-f]{40}$")
@@ -90,6 +92,11 @@ class EvidenceReference(BaseModel):
     matching_rule: str
     relevance_reason: str
 
+    @model_validator(mode="after")
+    def _static_candidate(self) -> EvidenceReference:
+        require_candidate_evidence_level(self.evidence_type, self.evidence_level)
+        return self
+
     @classmethod
     def from_item(cls, item: EvidenceItem) -> EvidenceReference:
         """Project a validated evidence item without adapter or credential state."""
@@ -124,6 +131,14 @@ class EvidenceChange(BaseModel):
     previous: EvidenceReference | None = None
     current: EvidenceReference | None = None
     reason: str = Field(min_length=1)
+
+    @property
+    def context_changed(self) -> bool:
+        """The matching line can stay the same while its recorded surroundings change."""
+        return (
+            self.previous is not None and self.current is not None
+            and self.previous.context_excerpt != self.current.context_excerpt
+        )
 
     @field_validator("criterion_id")
     @classmethod
@@ -322,6 +337,28 @@ class JUnitImportReference(BaseModel):
         )
 
 
+class JUnitMappingTransition(BaseModel, frozen=True):
+    """Active assignment labels for cases within one artifact digest."""
+
+    previous: str
+    current: str
+    case_ids: tuple[str, ...]
+
+
+def _active_case_links(reference: JUnitImportReference | None) -> tuple[dict[str, str], str]:
+    if reference is None:
+        return {}, "No import"
+    if reference.status == "withdrawn":
+        return {}, "Withdrawn"
+    links = {}
+    for mapping in reference.mappings:
+        for case in mapping.test_case_ids:
+            if case in links:
+                raise ValueError("ambiguous JUnit case assignment")
+            links[case] = mapping.criterion_id
+    return links, "Unmapped"
+
+
 class JUnitImportChange(BaseModel):
     """One artifact-digest relationship with explicit mapping projections."""
 
@@ -329,6 +366,22 @@ class JUnitImportChange(BaseModel):
     kind: JUnitImportChangeKind
     previous: JUnitImportReference | None = None
     current: JUnitImportReference | None = None
+
+    def active_mapping_changes(self) -> tuple[JUnitMappingTransition, ...] | None:
+        """Compare effective links only. Older reports can lack import status."""
+        if any(ref and ref.status is None for ref in (self.previous, self.current)):
+            return None
+        before, old_default = _active_case_links(self.previous)
+        after, new_default = _active_case_links(self.current)
+        groups: dict[tuple[str, str], list[str]] = {}
+        for case in sorted(before.keys() | after.keys()):
+            old, new = before.get(case, old_default), after.get(case, new_default)
+            if old != new:
+                groups.setdefault((old, new), []).append(case)
+        return tuple(
+            JUnitMappingTransition(previous=old, current=new, case_ids=tuple(cases))
+            for (old, new), cases in sorted(groups.items())
+        )
 
     @model_validator(mode="after")
     def _references_match_kind_and_digest(self) -> JUnitImportChange:
@@ -421,6 +474,8 @@ class ReviewComparison(BaseModel):
                 reference = getattr(change, side)
                 if reference is None:
                     continue
+                if reference.head_sha != getattr(self, f"{side}_head_sha"):
+                    raise ValueError(f"{side} JUnit import must match its comparison head")
                 correction_counts[side] += len(reference.mapping_correction_events)
                 if correction_counts[side] > MAX_JUNIT_MAPPING_CORRECTIONS_PER_REVIEW:
                     raise ValueError("JUnit comparison correction history exceeds its owning limit")
@@ -547,6 +602,34 @@ class ReviewComparison(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _evidence_matches_source(self) -> ReviewComparison:
+        # Older comparisons can contain evidence without a file inventory or finding links.
+        context = self.decision_context_comparison
+        for side in ("previous", "current"):
+            head = getattr(self, f"{side}_head_sha")
+            source = getattr(context, side) if context else None
+            for change in self.evidence_changes:
+                candidate = getattr(change, side)
+                if candidate is None:
+                    continue
+                if candidate.commit_sha != head:
+                    raise ValueError(f"{side} evidence must match its comparison head")
+                if (
+                    source is not None
+                    and source.input_origin is ReviewInputOrigin.LIVE_PUBLIC_GITHUB
+                    and not candidate_permalink_matches(
+                        candidate.permalink,
+                        repository=source.repository,
+                        commit_sha=head,
+                        file_path=candidate.file_path,
+                        line_start=candidate.line_start,
+                        line_end=candidate.line_end,
+                    )
+                ):
+                    raise ValueError(f"{side} evidence permalink must match its source location")
+        return self
+
+    @model_validator(mode="after")
     def _scope_heads_match_comparison(self) -> ReviewComparison:
         if self.selected_reference_comparison is not None:
             if self.file_scope is None:
@@ -610,8 +693,7 @@ class ReviewComparison(BaseModel):
                                 "scope finding links require matching evidence references"
                             )
                         if (
-                            reference.commit_sha == snapshot.head_sha
-                            and reference.source_scope is EvidenceSourceScope.CHANGED_FILE
+                            reference.source_scope is EvidenceSourceScope.CHANGED_FILE
                             and reference.file_path in inventory_paths
                         ):
                             cited_paths.add(reference.file_path)

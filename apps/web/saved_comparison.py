@@ -156,7 +156,7 @@ def _clear_scope_draft(expected: ScopeFileSelection) -> None:
 
 
 def _render_saved_requirements(
-    diff: RecordedCriteriaDiff, selection: SavedComparisonSelection,
+    diff: RecordedCriteriaDiff, selection: SavedComparisonSelection, *, decided: set[str],
 ) -> None:
     st.markdown("### Saved requirements comparison")
     st.warning(CRITERIA_COMPARISON_BOUNDARY)
@@ -181,6 +181,11 @@ def _render_saved_requirements(
             "Review the new or edited definitions against the current commit · "
             + ", ".join(revisit)
         )
+        for cid in revisit:
+            if cid in decided:
+                st.markdown(f"[Open Criterion Review](#4-criterion-review) and select {cid}.")
+            else:
+                st.markdown(f"[Review current {cid}](#review-{cid.lower()})")
     elif diff.source_text_changed or diff.source_provenance_changed or diff.criterion_order_changed:
         st.caption(
             "Check the source and criterion order before comparing evidence. "
@@ -375,7 +380,11 @@ def render_saved_comparison_selector(
         if requirements_selection is not None and eligible:
             try:
                 with locked_saved_requirements_comparison(store, requirements_selection) as diff:
-                    _render_saved_requirements(diff, requirements_selection)
+                    assert current.bundle is not None
+                    _render_saved_requirements(
+                        diff, requirements_selection,
+                        decided={item.criterion_id for item in current.bundle.resolutions},
+                    )
                     requirements_lease.selection = requirements_selection
                     st.download_button(
                         "Download requirements comparison",

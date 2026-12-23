@@ -62,6 +62,11 @@ from scopeproof_core.reporting.exporters import (
 )
 from scopeproof_core.retrieval.engine import retrieve_evidence_with_diagnostics
 from scopeproof_core.reviews.ci_comparison import compare_ci_status
+from scopeproof_core.reviews.ci_continuation import (
+    MAX_CI_CONTINUATION_BYTES,
+    export_ci_continuation,
+    load_ci_continuation,
+)
 from scopeproof_core.reviews.ci_status import (
     MAX_CI_STATUS_BYTES,
     CIStatusManifest,
@@ -347,25 +352,53 @@ def _read_ci_snapshot_manifest(path: Path) -> tuple[CIStatusManifest, bytes]:
 
 def _ci_snapshot(args: argparse.Namespace) -> int:
     output = Path(args.output)
-    if output.suffix.lower() != ".html":
-        raise ValueError("CI snapshot output must end in .html")
+    suffix = ".json" if args.format == "comparison-json" else ".html"
+    if output.suffix.lower() != suffix:
+        raise ValueError(f"CI snapshot output must end in {suffix}")
 
-    manifest, payload = _read_ci_snapshot_manifest(Path(args.manifest))
-    previous_payload = None
-    if args.previous_manifest is not None:
-        _, previous_payload = _read_ci_snapshot_manifest(Path(args.previous_manifest))
+    if args.saved_comparison is not None:
+        if args.manifest is not None or args.previous_manifest is not None:
+            raise ValueError("Choose a saved comparison or the original manifests separately.")
+        saved = _read_bounded_regular_file(
+            Path(args.saved_comparison), max_bytes=MAX_CI_CONTINUATION_BYTES,
+            label="Saved CI comparison",
+        )
+    else:
+        if args.manifest is None:
+            raise ValueError("Supply a CI manifest or --saved-comparison.")
+        if args.previous_manifest is None and args.format != "html":
+            raise ValueError("This format requires two manifests or a saved comparison.")
+        saved = None
+        manifest, payload = _read_ci_snapshot_manifest(Path(args.manifest))
+        if args.previous_manifest is not None:
+            _, previous_payload = _read_ci_snapshot_manifest(Path(args.previous_manifest))
+
     store = JsonReviewStore(Path(args.storage_dir))
     with store.locked_load(args.review_id) as state:
         if state.bundle is None:
             raise ValueError("CI snapshot requires an active analysis in the saved review")
-        if previous_payload is None:
+        if saved is not None:
+            try:
+                comparison = load_ci_continuation(state.bundle, saved)
+            except ValueError:
+                raise ValueError(
+                    "Check the saved comparison, review ID, commit and criteria revision."
+                ) from None
+        elif args.previous_manifest is not None:
+            comparison = compare_ci_status(state.bundle, previous_payload, payload)
+        else:
             snapshot = build_ci_status_snapshot(
                 state.bundle, manifest, manifest_payload=payload, source="local-file",
             )
-            report = export_ci_status_snapshot_html(snapshot)
+            atomic_create_text(output, export_ci_status_snapshot_html(snapshot))
+            return 0
+        if args.format == "comparison-json":
+            store.require_export_destination(output)
+            report = export_ci_continuation(comparison)
         else:
-            comparison = compare_ci_status(state.bundle, previous_payload, payload)
-            report = export_ci_comparison_html(comparison)
+            report = export_ci_comparison_html(
+                comparison, group_by_requirement=args.format == "grouped-html",
+            )
         atomic_create_text(output, report)
     return 0
 
@@ -888,12 +921,21 @@ def _parser() -> argparse.ArgumentParser:
         "ci-snapshot", help="Export externally supplied CI status for one saved review",
     )
     ci_snapshot.add_argument("review_id")
-    ci_snapshot.add_argument("manifest", help="Explicit local CI manifest JSON, up to 1 MiB")
+    ci_snapshot.add_argument("manifest", nargs="?", help="Local CI manifest JSON, up to 1 MiB")
+    ci_snapshot.add_argument(
+        "--saved-comparison", help="Reopen a saved comparison file for this exact review",
+    )
+    ci_snapshot.add_argument(
+        "--format", choices=("html", "grouped-html", "comparison-json"), default="html",
+        help="For comparisons, group HTML by requirement or save the pair to reopen later",
+    )
     ci_snapshot.add_argument(
         "--previous-manifest",
         help="Compare an earlier supplied local manifest for the same review and exact commit",
     )
-    ci_snapshot.add_argument("--output", required=True, help="New .html file")
+    ci_snapshot.add_argument(
+        "--output", required=True, help="New .html file, or .json for comparison-json",
+    )
     ci_snapshot.add_argument("--storage-dir", default=".scopeproof/reviews")
     ci_snapshot.set_defaults(handler=_ci_snapshot)
     list_reviews = commands.add_parser("list", help="List safe local saved review IDs")

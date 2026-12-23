@@ -864,6 +864,9 @@ def test_comparison_projects_unchanged_added_removed_and_mapping_modified_junit_
         "removed",
         "added",
     ]
+    removed, added = different.junit_import_changes
+    assert removed.active_mapping_changes()[0].current == "No import"
+    assert added.active_mapping_changes()[0].previous == "No import"
 
 
 @pytest.mark.parametrize("changed_field", ["parser_warnings", "limitations", "test_cases"])

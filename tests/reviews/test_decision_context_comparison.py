@@ -55,6 +55,47 @@ def decision_bundle(*, linked=True, decision=True):
     return bundle
 
 
+def redirected_runtime_pair():
+    previous = decision_bundle()
+    previous.runtime_evidence.append(previous.runtime_evidence[0].model_copy(
+        deep=True, update={"runtime_evidence_id": "constructed-runtime-2"},
+    ))
+    current = previous.model_copy(deep=True)
+    current.runtime_evidence.reverse()
+    current.resolutions[0].runtime_evidence_id = "constructed-runtime-2"
+    return previous, current
+
+
+def test_redirected_link_distinguishes_retained_observations_from_missing_ids():
+    previous, current = redirected_runtime_pair()
+    before = previous.model_dump_json(), current.model_dump_json()
+    pair = compare_reviews(previous, current)
+    row, = pair.decision_context_comparison.record_changes
+    assert row.runtime_differences() == (
+        'Decision link · ID "constructed-runtime-1" → ID "constructed-runtime-2"',
+    )
+    assert not pair.changed_human_resolutions
+    assert pair.previous_gate == pair.current_gate
+    assert before == (previous.model_dump_json(), current.model_dump_json())
+    current.runtime_evidence.pop()
+    row, = compare_reviews(previous, current).decision_context_comparison.record_changes
+    assert 'Runtime ID "constructed-runtime-1" · Previous only' in row.runtime_differences()
+    row, = compare_reviews(current, previous).decision_context_comparison.record_changes
+    assert 'Runtime ID "constructed-runtime-1" · Current only' in row.runtime_differences()
+
+
+def test_legacy_observations_cannot_be_paired_by_url_or_position():
+    previous = decision_bundle(linked=False)
+    current = previous.model_copy(deep=True)
+    current.runtime_evidence[0].result = "Different observation at the same URL"
+    row, = compare_reviews(previous, current).decision_context_comparison.record_changes
+    assert row.runtime_differences() == (
+        "Legacy observations differ. They have no IDs for matching.",
+    )
+    row, = compare_reviews(previous, previous).decision_context_comparison.record_changes
+    assert row.runtime_differences() == ()
+
+
 def test_complete_decision_and_runtime_context_is_detached_and_identity_bound():
     bundle = decision_bundle()
     before = bundle.model_dump_json()
@@ -111,6 +152,9 @@ def test_same_enum_linked_runtime_changes_remain_recorded_context(field, value):
     row, = result.decision_context_comparison.record_changes
     assert row.kind == "recorded_context_changed"
     assert getattr(row.current.runtime_evidence[0], field) == value
+    assert row.runtime_differences() == (
+        'Runtime ID "constructed-runtime-1" · Changed fields · ' + field.replace("_", " "),
+    )
     assert result.changed_human_resolutions == []
     assert result.previous_gate == result.current_gate
 

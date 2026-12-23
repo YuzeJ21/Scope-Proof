@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -10,6 +11,8 @@ from scopeproof_core.gates.validation import validated_review_bundle
 from scopeproof_core.reviews.lifecycle import FinalAcceptanceBlocker
 from scopeproof_core.schemas.models import (
     CriterionRetrievalDiagnostic,
+    EvidenceSourceScope,
+    EvidenceType,
     Finding,
     FindingStatus,
     GateVerdict,
@@ -17,6 +20,9 @@ from scopeproof_core.schemas.models import (
     HumanResolution,
     ReviewBundle,
 )
+
+if TYPE_CHECKING:
+    from scopeproof_core.reviews.comparison import EvidenceReference
 
 FINAL_ACCEPTANCE_BLOCKER_GUIDANCE = {
     FinalAcceptanceBlocker.ANALYSIS_REQUIRED: (
@@ -104,6 +110,18 @@ _REVIEW_STATUS = {
 
 def _label(value: str) -> str:
     return value.replace("_", " ").capitalize()
+
+
+def comparison_candidate_label(reference: EvidenceReference) -> str:
+    """Describe the recorded static source independently of any reported execution."""
+    scope = (
+        "Changed file" if reference.source_scope is EvidenceSourceScope.CHANGED_FILE
+        else "Unchanged file"
+    )
+    is_test = reference.evidence_type is EvidenceType.TEST
+    kind = "Test source" if is_test else _label(reference.evidence_type.value)
+    limit = "This citation does not show a test run" if is_test else "Static evidence only"
+    return f"{kind} · {reference.evidence_level.value} · {scope} · {limit}"
 
 
 def evidence_status_label(

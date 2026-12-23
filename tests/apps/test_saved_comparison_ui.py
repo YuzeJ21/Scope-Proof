@@ -170,11 +170,78 @@ def test_reopened_record_requires_explicit_baseline_then_renders_both_saved_iden
     assert CURRENT_REVIEW_ID in text and PREVIOUS_REVIEW_ID in text
     assert CURRENT_HEAD in text and PREVIOUS_HEAD in text
     assert "src/unrelated.py" in text
+    assert text.count("Implementation · E1 · Changed file · Static evidence only") == 2
     assert len(comparison_downloads(app)) == 2
     assert all(
         button.proto.ignore_rerun and button.proto.deferred_file_id
         for button in comparison_downloads(app)
     )
+    assert before == {p.name: p.read_bytes() for p in store.directory.glob("*.json")}
+
+
+def test_saved_comparison_shows_indentation_changes_beside_identical_excerpts():
+    current, previous = saved_comparison_states()
+    store = JsonReviewStore(default_local_review_directory())
+    excerpt = current.bundle.evidence[0].excerpt
+    assert excerpt == previous.bundle.evidence[0].excerpt
+    previous_context = f"if allowed:\n    {excerpt}"
+    current_context = f"if allowed:\n{excerpt}"
+    previous.bundle.evidence[0].context_excerpt = previous_context
+    current.bundle.evidence[0].context_excerpt = current_context
+    paths = (store.save(previous), store.save(current))
+    before = [path.read_bytes() for path in paths]
+    app = new_app()
+    app = app.selectbox(key="saved_reopen_review_id").set_value(CURRENT_REVIEW_ID).run()
+    app = apply_other_baseline(app.button(key="reopen_review").click().run())
+    assert not app.exception
+    assert rendered(app).count("Recorded source context") == 2
+    code = [item.value for item in app.code]
+    assert code.index(previous_context) < code.index(current_context)
+    assert before == [path.read_bytes() for path in paths]
+
+
+def test_saved_runtime_changes_and_download_expire_together_on_baseline_switch(monkeypatch):
+    callbacks = []
+    original_download = st.download_button
+
+    def capture(label, data, *args, **kwargs):
+        if kwargs.get("key") == "download_comparison_markdown":
+            callbacks.append(data)
+        return original_download(label, data, *args, **kwargs)
+
+    monkeypatch.setattr(st, "download_button", capture)
+    current, previous = saved_comparison_states(decision_context=True)
+    store = JsonReviewStore(default_local_review_directory())
+    store.save(current)
+    store.save(previous)
+    before = {p.name: p.read_bytes() for p in store.directory.glob("*.json")}
+    app = new_app()
+    app = app.selectbox(key="saved_reopen_review_id").set_value(CURRENT_REVIEW_ID).run()
+    app = apply_other_baseline(app.button(key="reopen_review").click().run())
+    assert not app.exception
+    previous_id = previous.bundle.runtime_evidence[0].runtime_evidence_id
+    current_id = current.bundle.runtime_evidence[0].runtime_evidence_id
+    assert len(previous_id) > 1000
+    summary = (
+        "[1 requirement with changed runtime records or links]"
+        "(#recorded-decision-and-runtime-context)"
+    )
+    assert "0 changed decision labels" in rendered(app) and summary in rendered(app)
+    link = f'AC-01 · Decision link · ID "{previous_id}" → ID "{current_id}"'
+    assert any(link == block.value and block.proto.wrap_lines for block in app.code)
+    download = callbacks[-1]
+    assert link.replace('"', "&quot;") in download()
+
+    app = app.selectbox(key="saved_comparison_baseline").set_value("history:0").run()
+    assert not app.exception and not comparison_downloads(app)
+    assert summary not in rendered(app) and all(previous_id not in b.value for b in app.code)
+    with pytest.raises(DeferredExportUnavailable):
+        download()
+    app = app.button(key="compare_saved_analysis").click().run()
+    assert not app.exception and summary in rendered(app)
+    historical_id = current.analysis_history[0].runtime_evidence[0].runtime_evidence_id
+    report = callbacks[-1]()
+    assert historical_id in report and previous_id not in report
     assert before == {p.name: p.read_bytes() for p in store.directory.glob("*.json")}
 
 

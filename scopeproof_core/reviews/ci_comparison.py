@@ -49,8 +49,34 @@ class CITestComparison(BaseModel):
         )
 
     @property
+    def missing_retest(self) -> str | None:
+        """A previously failed test no longer has any exact-commit pass or failure."""
+        if self.previous is None or self.previous.status != "failed":
+            return None
+        if self.current is None:
+            return "Mapping removed"
+        if self.current.status == "skipped":
+            return "Explicitly skipped"
+        if self.current.status == "stale":
+            return "Different commit only"
+        if self.current.status == "unknown" and not self.current.run_ids:
+            return "No result supplied"
+        return None
+
+    @property
     def mapping_changed(self) -> bool:
         return self.previous_criterion_ids != self.current_criterion_ids
+
+
+class ConflictingObservation(BaseModel, frozen=True):
+    """One side of a pass/fail disagreement, scoped to the review's tested commit."""
+
+    test_id: str
+    criterion_ids: tuple[str, ...]
+    side: Literal["previous", "current"]
+    outcome: Literal["passed", "failed"]
+    run_id: str
+    source_url: str
 
 
 class CIRunComparison(BaseModel):
@@ -157,6 +183,37 @@ class CIStatusComparison(BaseModel):
             self.bundle, current,
             manifest_payload=self.current_payload, source="local-file",
         )
+
+    def conflicting_observations(self) -> tuple[ConflictingObservation, ...]:
+        """Keep conflicting assertions visible even if a replacement input drops one side."""
+        previous, current = self._bound_manifests()
+        observed: dict[str, set[str]] = {}
+        for manifest in (previous, current):
+            for run in manifest.runs:
+                if run.head_sha == self.bundle.review.head_sha:
+                    for test, outcome in run.outcomes.items():
+                        if outcome != "skipped":
+                            observed.setdefault(test, set()).add(outcome)
+        conflicts = {test for test, outcomes in observed.items() if len(outcomes) > 1}
+        if not conflicts:
+            return ()
+        records = []
+        for side, manifest in (("previous", previous), ("current", current)):
+            criteria: dict[str, list[str]] = {}
+            for cid, tests in sorted(manifest.expected_tests.items()):
+                for test in tests:
+                    criteria.setdefault(test, []).append(cid)
+            for run in manifest.runs:
+                if run.head_sha != self.bundle.review.head_sha:
+                    continue
+                for test, outcome in run.outcomes.items():
+                    if test in conflicts and outcome != "skipped":
+                        records.append(ConflictingObservation(
+                            test_id=test, criterion_ids=tuple(criteria[test]), side=side,
+                            outcome=outcome, run_id=run.run_id, source_url=run.source_url,
+                        ))
+        # Stable ordering within each test preserves supplied file and run order.
+        return tuple(sorted(records, key=lambda item: item.test_id))
 
     def run_changes(self) -> tuple[CIRunComparison, ...]:
         previous_manifest, current_manifest = self._bound_manifests()

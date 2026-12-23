@@ -19,6 +19,8 @@ from scopeproof_core.github.discovery import (
     inspect_attempt,
     issue_references,
 )
+from scopeproof_core.importers.ci_artifact import MAX_CI_ARTIFACT_BYTES
+from scopeproof_core.reviews.ci_status import MAX_CI_STATUS_BYTES
 from scopeproof_core.schemas.models import PullRequestSnapshot, Review, ReviewBundle
 
 
@@ -104,7 +106,7 @@ def _refresh(
         st.session_state["github_preview_error"] = suffix
 
 
-def render_ci_discovery(bundle: ReviewBundle, *, widget_suffix: str) -> WorkflowRun | None:
+def render_ci_discovery(bundle: ReviewBundle, *, widget_suffix: str) -> AttemptPreview | None:
     review = bundle.review
     if not can_discover(review):
         return
@@ -156,7 +158,7 @@ def render_ci_discovery(bundle: ReviewBundle, *, widget_suffix: str) -> Workflow
             and (details.attempt.id, details.attempt.run_attempt) == (selected, attempt)
         ):
             _render_attempt(details)
-            return details.attempt
+            return details
     return None
 
 
@@ -187,6 +189,22 @@ def _render_attempt(preview: AttemptPreview) -> None:
         for artifact in preview.files.artifacts:
             state = "expired" if artifact.expired else f"{artifact.size_in_bytes} bytes"
             st.text(f"#{artifact.id} · {artifact.name} · {state}")
+            if artifact.sha256 and not artifact.expired:
+                st.code("sha256:" + artifact.sha256, language=None, wrap_lines=True)
+        available = [a for a in preview.files.artifacts if not a.expired]
+        oversized = [f"#{a.id}" for a in available if a.size_in_bytes > MAX_CI_ARTIFACT_BYTES]
+        if oversized:
+            st.warning(
+                f"GitHub reports sizes above the {MAX_CI_ARTIFACT_BYTES // 2**20} MiB ZIP limit "
+                f"for {', '.join(oversized)}. If available, upload the individual JUnit XML or "
+                f"single-run JSON report up to {MAX_CI_STATUS_BYTES // 2**20} MiB. "
+                "The ZIP digest applies only to the original archive."
+            )
+        if preview.files.artifacts and not available:
+            st.caption(
+                "All visible artifacts have expired. Use a retained report from this attempt "
+                "or supply a fresh run with its own source."
+            )
         if preview.files.total_count != len(preview.files.artifacts):
             st.caption("Only part of the run's artifact list is shown.")
         elif not preview.files.artifacts:

@@ -7,14 +7,24 @@ from html import escape
 
 from pydantic import BaseModel
 
-from scopeproof_core.presentation import review_status_label
-from scopeproof_core.reporting.ci_snapshot import CIStatusSnapshot
+from scopeproof_core.presentation import criterion_coverage_rows, review_status_label
+from scopeproof_core.reporting.ci_snapshot import CIStatusSnapshot, CIStatusSnapshotCriterion
 from scopeproof_core.reviews.ci_comparison import (
     CI_COMPARISON_BOUNDARY,
     CIStatusComparison,
     CITestComparison,
+    ConflictingObservation,
+)
+from scopeproof_core.reviews.ci_history import (
+    HISTORY_GUIDANCE,
+    AttemptHistory,
+    comparison_history,
+    gaps_by_run_id,
+    unconfirmed_previous_gaps,
 )
 from scopeproof_core.reviews.ci_status import CI_STATUS_LABELS, CIStatusRun, CITestStatus
+from scopeproof_core.reviews.lifecycle import below_required_manual_verification_ids
+from scopeproof_core.schemas.models import HumanDecision
 
 _TEST_CHANGES = {
     "added": "New test mapping",
@@ -44,8 +54,26 @@ def _short_list(names: tuple[str, ...]) -> str:
     return visible if len(names) <= 5 else f"{visible} and {len(names) - 5} more"
 
 
+def _removed_mappings(rows: tuple[CITestComparison, ...]) -> dict[str, list[str]]:
+    """Compare individual links even when a shared test remains mapped elsewhere."""
+    removed: dict[str, list[str]] = {}
+    for row in rows:
+        if row.mapping_changed:
+            current = set(row.current_criterion_ids)
+            for cid in row.previous_criterion_ids:
+                if cid not in current:
+                    removed.setdefault(cid, []).append(row.test_id)
+    return removed
+
+
+def removed_mapping_guidance(rows: tuple[CITestComparison, ...]) -> str:
+    affected = tuple(sorted(_removed_mappings(rows)))
+    return f"Review removed test mappings for {_short_list(affected)}." if affected else ""
+
+
 def summarize_ci_results(
     rows: tuple[CITestComparison, ...], *, unmapped: tuple[str, ...],
+    disagreements: tuple[ConflictingObservation, ...],
 ) -> CIResultSummary:
     current = Counter(row.current.status for row in rows if row.current)
     pairs = Counter(
@@ -60,7 +88,9 @@ def summarize_ci_results(
         1 for row in rows if row.current and row.current.status == "unknown" and row.current.run_ids
     )
     steps = []
-    if conflicts:
+    if any(row.missing_retest for row in rows):
+        steps.append(RETEST_GUIDANCE)
+    if disagreements:
         steps.append("Reconcile conflicting run reports before relying on these results.")
     if current["failed"]:
         steps.append(
@@ -71,18 +101,26 @@ def summarize_ci_results(
         steps.append("Obtain current results for stale, skipped or missing checks.")
     if unmapped:
         steps.append("Confirm test mappings for " + _short_list(unmapped) + ".")
-    if any(row.change == "removed" for row in rows):
-        steps.append("Check removed mappings before treating earlier issues as resolved.")
+    if guidance := removed_mapping_guidance(rows):
+        steps.append(guidance)
     if not steps:
         steps.append("Check outstanding review evidence and scope before recording acceptance.")
+    # Keep established report bytes for histories without disagreements. A comparison
+    # can be disputed even when neither input contains a conflict in isolation.
+    conflict_count = f"Conflicts {conflicts}"
+    recovery = f'Resolved failures {pairs["failed", "passed"]}'
+    if disagreements:
+        count = len({item.test_id for item in disagreements})
+        conflict_count = f"Current conflicts {conflicts} · Across both inputs {count}"
+        recovery = f'Failed to passed {pairs["failed", "passed"]} (unverified)'
     return CIResultSummary(
         outcomes=(
             f'Failed {current["failed"]} · Passed {current["passed"]} · '
             f'Skipped {current["skipped"]} · Stale {current["stale"]} · '
-            f'Unknown {current["unknown"]} (Conflicts {conflicts})'
+            f'Unknown {current["unknown"]} ({conflict_count})'
         ),
         transitions=(
-            f'New failures {new_failures} · Resolved failures {pairs["failed", "passed"]} · '
+            f'New failures {new_failures} · {recovery} · '
             f'Retained failures {pairs["failed", "failed"]} · '
             f'Unchanged passes {pairs["passed", "passed"]}'
         ),
@@ -104,7 +142,7 @@ def change_label(row: CITestComparison) -> str:
         if row.current.status == "failed":
             changes.append("New failure")
         elif row.previous.status == "failed" and row.current.status == "passed":
-            changes.append("Resolved failure")
+            changes.append("Pass after failure · Verify both reports")
         else:
             changes.append("Outcome")
     elif row.assertion_changed:
@@ -116,6 +154,39 @@ def change_label(row: CITestComparison) -> str:
     if row.metadata_changed:
         changes.append("Commit metadata")
     return " · ".join(changes)
+
+
+RETEST_GUIDANCE = (
+    "Obtain an exact-commit result for each earlier failure missing from the current checks. "
+    "A skip, an omission or a removed mapping cannot establish recovery."
+)
+
+
+CONFLICT_GUIDANCE = (
+    "The supplied files report both pass and failure for the same test and commit. "
+    "Check the cited attempts and original output before relying on a pass. "
+    "File order does not establish which result is correct."
+)
+
+
+def _conflict_section(
+    conflicts: tuple[ConflictingObservation, ...], numbers: dict[str, int], *, grouped: bool,
+) -> str:
+    parts = [
+        "<h3>Conflicting results on the reviewed commit</h3>",
+        f"<p>{CONFLICT_GUIDANCE}</p><ul>",
+    ]
+    for item in conflicts:
+        criteria = ", ".join(
+            f'<a href="#requirement-{escape(cid)}">{escape(cid)}</a>' if grouped else escape(cid)
+            for cid in item.criterion_ids
+        )
+        parts.append(
+            f"<li><code>{escape(item.test_id)}</code> · {criteria} · "
+            f"{item.side.title()} · <strong>{CI_STATUS_LABELS[item.outcome]}</strong> · "
+            f'<a href="#{item.side}-run-{numbers[item.run_id]}">{escape(item.run_id)}</a></li>'
+        )
+    return "".join(parts) + "</ul>"
 
 
 CI_CHANGE_GUIDE = (
@@ -180,18 +251,152 @@ def _run_record(run: CIStatusRun | None, side: str, number: int) -> str:
     )
 
 
+class RequirementReview(BaseModel, frozen=True):
+    """Share the recorded decision without copying reviewer names, notes or URLs."""
+
+    criterion_id: str
+    decision: str
+    gate_effect: str
+    reported_ci: str
+    evidence: str
+    next_action: str
+    awaiting: bool
+    recheck: bool
+
+
+def _review_action(
+    decision: HumanDecision | None, result: CIStatusSnapshotCriterion, gap: bool,
+    *, reconfirm: bool,
+) -> str:
+    if decision is HumanDecision.CHANGE_REQUIRED:
+        return "Verify the requested change on this commit before revisiting the decision."
+    if decision is HumanDecision.REJECTED_FINDING:
+        return "Find alternative evidence and review the rejected finding."
+    if decision is HumanDecision.NOT_IN_SCOPE:
+        return "Check the recorded scope against the supplied tests."
+    if decision is HumanDecision.ACCEPTED_EXCEPTION:
+        return "Review the exception against the current test results."
+    if reconfirm:
+        return "Link a current runtime observation and reconfirm manual verification."
+    if result.status == "failed":
+        if decision is not None:
+            return "Recheck the saved decision against the reported failure."
+        return "Inspect the failed checks and their cited attempts before deciding."
+    if not result.tests:
+        return "Map tests to this requirement or document the missing verification."
+    if result.status != "passed":
+        return "Obtain the missing, skipped or stale results for this exact commit."
+    if decision is None:
+        if gap:
+            return "Check the passing result against the missing evidence before deciding."
+        return "Inspect the evidence and record a decision."
+    return "Keep the recorded decision separate from the supplied results."
+
+
+def requirement_reviews(comparison: CIStatusComparison) -> tuple[RequirementReview, ...]:
+    """Read both sides from the same review-bound comparison."""
+    bundle = comparison.bundle
+    current = comparison.current_snapshot
+    disputed = {cid for item in comparison.conflicting_observations() for cid in item.criterion_ids}
+    changes = comparison.test_changes()
+    removed = _removed_mappings(changes)
+    unanswered = {
+        cid for item in changes if item.missing_retest
+        for cid in (*item.previous_criterion_ids, *item.current_criterion_ids)
+    }
+    needs_review = disputed | unanswered | removed.keys()
+    history = gaps_by_run_id(current.manifest, current.reviewed_head_sha)
+    earlier = unconfirmed_previous_gaps(
+        comparison.previous_manifest, current.manifest, current.reviewed_head_sha,
+    )
+    earlier_by_criterion: dict[str, set[str]] = {}
+    for change in changes:
+        if earlier and change.previous:
+            notices = {earlier[run] for run in change.previous.run_ids if run in earlier}
+            for prior_id in change.previous_criterion_ids:
+                earlier_by_criterion.setdefault(prior_id, set()).update(notices)
+    below_required = set(below_required_manual_verification_ids(bundle))
+    criteria = {c.criterion_id: c for c in bundle.criteria}
+    findings = {f.criterion_id: f for f in bundle.findings}
+    decisions = {d.criterion_id: d.decision for d in bundle.resolutions}
+    labels = {row.criterion_id: row.reviewer_decision for row in criterion_coverage_rows(bundle)}
+    rows = []
+    for result in current.criteria:
+        cid = result.criterion_id
+        decision = decisions.get(cid)
+        required = criteria[cid].required_evidence_level.value
+        finding = findings[cid]
+        gap = bool(finding.missing_evidence)
+        if cid in bundle.gate.blocking_criteria:
+            effect = "Blocking"
+        elif cid in bundle.gate.conditional_criteria:
+            effect = "Conditional"
+        elif cid in bundle.gate.unresolved_criteria:
+            effect = "Unresolved"
+        elif cid in bundle.gate.resolved_exceptions:
+            effect = "Scope exception"
+        else:
+            effect = "No recorded criterion blocker"
+        evidence = (
+            f"{'Evidence gap' if gap else 'Candidate evidence'} in saved analysis"
+            f" · {finding.evidence_level.value} found · {required} required"
+        )
+        reconfirm = decision is HumanDecision.MANUALLY_VERIFIED and (
+            cid in bundle.gate.unresolved_criteria or cid in below_required
+        )
+        # Qualify only results citing the incomplete workflow. A missing report
+        # cannot tell us which other tests, if any, that attempt ran.
+        missing = sorted({
+            history[run] for test in result.tests for run in test.run_ids if run in history
+        })
+        previous_only = earlier_by_criterion.get(cid, set()).difference(missing)
+        missing.extend(f"Previous · {note}" for note in sorted(previous_only))
+        recheck = reconfirm or (
+            decision in (HumanDecision.ACCEPTED, HumanDecision.MANUALLY_VERIFIED)
+            and (result.status != "passed" or cid in needs_review or bool(missing))
+        )
+        action = _review_action(decision, result, gap, reconfirm=reconfirm)
+        if missing:
+            action = " ".join([*missing, HISTORY_GUIDANCE, action])
+        if cid in disputed:
+            reconcile = "Reconcile conflicting results on this commit."
+            action = reconcile if not decision and result.status == "unknown" else (
+                f"{reconcile} {action}"
+            )
+        if cid in unanswered:
+            action = "Follow up the earlier failure without a current result. " + action
+        if cid in removed:
+            action = f"Review the removal of {_short_list(tuple(removed[cid]))}. {action}"
+        rows.append(RequirementReview(
+            criterion_id=cid, decision=labels[cid] if decision else "Awaiting decision",
+            gate_effect=effect, evidence=evidence, awaiting=decision is None, recheck=recheck,
+            reported_ci=CI_STATUS_LABELS[result.status],
+            next_action=action,
+        ))
+    return tuple(rows)
+
+
 def _requirement_handoff(
     previous: CIStatusSnapshot, current: CIStatusSnapshot, numbers: dict[str, int],
+    rows: tuple[RequirementReview, ...],
 ) -> str:
     """Give a recipient the confirmed wording without including a full review record."""
     parts = [
         "<section><h2>Confirmed requirements and supplied results</h2>",
-        "<p>Each line compares reported CI statuses. The saved human decision is separate.</p>",
+        f"<p>{len(rows)} requirements · {sum(r.awaiting for r in rows)} awaiting a decision · "
+        f"{sum(r.recheck for r in rows)} prior acceptances or verifications to recheck.</p>",
+        "<p>Evidence levels describe the saved analysis. Supplied results do not update "
+        "the recorded decision or gate.</p>",
     ]
-    for before, after in zip(previous.criteria, current.criteria, strict=True):
+    for before, after, row in zip(previous.criteria, current.criteria, rows, strict=True):
         parts.extend((
+            f'<div id="requirement-{escape(after.criterion_id)}">',
             f"<h3>{escape(after.criterion_id)}</h3>",
             f'<p style="white-space:pre-wrap">{escape(after.criterion_text)}</p>',
+            f"<p>Recorded decision · <strong>{escape(row.decision)}</strong> · "
+            f"Gate · {escape(row.gate_effect)}</p>",
+            f"<p>{escape(row.evidence)}</p>",
+            f"<p><strong>Next action</strong> · {escape(row.next_action)}</p>",
         ))
         for label, side, item in (
             ("Previous", "previous", before), ("Current", "current", after),
@@ -206,6 +411,7 @@ def _requirement_handoff(
                     f"{_test_sources(test, side, numbers)}</li>"
                 )
             parts.append("</ul>")
+        parts.append("</div>")
     return "".join(parts) + "</section>"
 
 
@@ -219,6 +425,7 @@ def export_ci_comparison_html(
     comparison = CIStatusComparison.model_validate(comparison.model_dump(mode="python"))
     previous, current = comparison.previous_snapshot, comparison.current_snapshot
     rows, runs = comparison.test_changes(), comparison.run_changes()
+    conflicts = comparison.conflicting_observations() if include_summary else ()
     run_numbers = {run.run_id: number for number, run in enumerate(runs, 1)}
     changed = sum(row.change != "unchanged" for row in rows)
     review = comparison.bundle.review
@@ -238,14 +445,36 @@ def export_ci_comparison_html(
     unresolved = tuple(
         row.test_id for row in rows if row.current and row.current.status != "passed"
     )
+    history = comparison_history(
+        previous.manifest, current.manifest, review.head_sha,
+    ) if include_summary else AttemptHistory()
     follow_up = ["<h3>What to check next</h3>"]
+    if history.guidance:
+        follow_up.append(f"<p>{escape(history.guidance)}</p>")
+    if conflicts:
+        follow_up.append(_conflict_section(conflicts, run_numbers, grouped=group_by_requirement))
+    missing_retests = [item for item in rows if item.missing_retest] if include_summary else []
+    if missing_retests:
+        follow_up.append("<h3>Earlier failures without a current result</h3><ul>")
+        for row in missing_retests:
+            follow_up.append(
+                f"<li><code>{escape(row.test_id)}</code> · "
+                f"{escape(', '.join(row.previous_criterion_ids))} · Previous failure · "
+                f"{_test_sources(row.previous, 'previous', run_numbers)} · "
+                f"Current · {row.missing_retest} · "
+                f"{_test_sources(row.current, 'current', run_numbers)}</li>"
+            )
+        follow_up.append("</ul>")
     if unresolved:
         follow_up.append(
             "<p>Inspect the current supplied results and cited runs for "
             + escape(_short_list(unresolved) if include_summary else ", ".join(unresolved))
             + (".</p>" if include_summary else ". Resolve missing mappings separately.</p>")
         )
-    else:
+    elif not (
+        history.needs_review or conflicts or missing_retests
+        or (include_summary and _removed_mappings(rows))
+    ):
         follow_up.append(
             "<p>All mapped current tests report a pass. Check any unmapped criteria and the "
             "saved review's evidence, scope and acceptance requirements separately.</p>"
@@ -261,7 +490,11 @@ def export_ci_comparison_html(
     opening = [f'<p class="boundary">{CI_COMPARISON_BOUNDARY}</p><dl>']
     if include_summary:
         summary = summarize_ci_results(
-            rows, unmapped=tuple(row.criterion_id for row in current.criteria if not row.tests),
+            rows, disagreements=conflicts,
+            unmapped=tuple(row.criterion_id for row in current.criteria if not row.tests),
+        )
+        history_label = (
+            "Earlier gap filled" if history.recovery == "filled" else "Incomplete attempt history"
         )
         opening = [
             f'<p>{escape(review.repository)} · PR #{review.pr_number} · '
@@ -270,6 +503,10 @@ def export_ci_comparison_html(
             f"<p><strong>{summary.outcomes}</strong></p>",
             f"<p>{summary.transitions}</p>",
             f"<p>{summary.context}</p>",
+            *(
+                f"<p><strong>{history_label}</strong> · {escape(note)}</p>"
+                for note in history.gaps
+            ),
             "<h3>Saved acceptance record</h3>",
             *decision[1:], *follow_up,
             *[f"<p>{escape(step)}</p>" for step in summary.next_steps],
@@ -294,9 +531,12 @@ def export_ci_comparison_html(
         *opening,
         *[f"<dt>{label}</dt><dd><code>{escape(value)}</code></dd>" for label, value in metadata],
         "</dl>" + ("</details>" if include_summary else "")
-        + (_requirement_handoff(previous, current, run_numbers) if group_by_requirement else "")
+        + (
+            _requirement_handoff(previous, current, run_numbers, requirement_reviews(comparison))
+            if group_by_requirement else ""
+        )
         + "<section><h2>What changed in the supplied context</h2>",
-        *([f"<p>{CI_CHANGE_GUIDE}</p>"] if include_summary else []),
+        *([f"<p>{CI_CHANGE_GUIDE}</p>"] if include_summary and not conflicts else []),
         "<p>Test rows with changed status, mapping or cited context: "
         f"<strong>{changed}</strong>.</p>",
     ]

@@ -125,3 +125,92 @@ def test_cli_comparison_does_not_overwrite_existing_report(snapshot_case, tmp_pa
     assert "already exists" in capsys.readouterr().err
     assert output.read_bytes() == b"prior handoff"
     assert {path: path.read_bytes() for path in before} == before
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_ci_pair_cannot_appear_as_a_saved_review(snapshot_case, tmp_path, capsys, reopen):
+    state, store, record, current, previous, output, command = _comparison_case(
+        snapshot_case, tmp_path,
+    )
+    before = {path: path.read_bytes() for path in (record, current, previous)}
+    saved = store.directory / "handoff" / "pair.json"
+    command[command.index(str(output))] = str(saved)
+    command.extend(["--format", "comparison-json"])
+    assert main(command) == 0
+    before[saved] = saved.read_bytes()
+    target = store.directory / "comparison.json"
+    if reopen:
+        command = [
+            "ci-snapshot", state.review.review_id, "--saved-comparison", str(saved),
+            "--format", "comparison-json", "--storage-dir", str(store.directory),
+            "--output", str(target),
+        ]
+    else:
+        command[command.index(str(saved))] = str(target)
+    with pytest.raises(SystemExit) as error:
+        main(command)
+    assert error.value.code == 2
+    assert "reserved for saved review records" in capsys.readouterr().err
+    assert not target.exists() and store.list_review_ids() == [state.review.review_id]
+    assert {path: path.read_bytes() for path in before} == before
+
+
+def test_cli_opens_workbench_file_and_preserves_exact_pair_offline(snapshot_case, tmp_path):
+    from scopeproof_core.reporting.ci_comparison import export_ci_comparison_html
+    from scopeproof_core.reviews.ci_comparison import compare_ci_status
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation
+
+    state, _, record, current, previous, output, command = _comparison_case(snapshot_case, tmp_path)
+    original = record.read_bytes()
+    pair = compare_ci_status(state.bundle, previous.read_bytes(), current.read_bytes())
+    saved = tmp_path / "resume.json"
+    command[command.index(str(output))] = str(saved)
+    assert main([*command, "--format", "comparison-json"]) == 0
+    expected = export_ci_continuation(pair).encode()
+    assert saved.read_bytes() == expected
+
+    # Only a review and its saved comparison are needed in a new session.
+    previous.unlink()
+    current.unlink()
+    reopen = [
+        "ci-snapshot", state.review.review_id, "--saved-comparison", str(saved),
+        "--storage-dir", str(record.parent), "--output", str(output), "--format", "grouped-html",
+    ]
+    assert main(reopen) == 0
+    grouped = export_ci_comparison_html(pair, group_by_requirement=True)
+    assert output.read_bytes() == grouped.encode()
+    with pytest.raises(SystemExit):
+        main(reopen)
+    assert record.read_bytes() == original and saved.read_bytes() == expected
+
+
+@pytest.mark.parametrize("problem", ["tampered", "revision", "oversized", "mixed"])
+def test_cli_rejects_stale_or_ambiguous_comparison_without_output(
+    snapshot_case, tmp_path, capsys, problem,
+):
+    from scopeproof_core.reviews.ci_continuation import MAX_CI_CONTINUATION_BYTES
+
+    state, _, record, current, _, output, command = _comparison_case(snapshot_case, tmp_path)
+    saved = tmp_path / "resume.json"
+    original = record.read_bytes()
+    command[command.index(str(output))] = str(saved)
+    assert main([*command, "--format", "comparison-json"]) == 0
+    data = json.loads(saved.read_bytes())
+    args = [
+        "ci-snapshot", state.review.review_id, "--storage-dir", str(record.parent),
+        "--saved-comparison", str(saved), "--output", str(output),
+    ]
+    if problem == "revision":
+        data["review"]["criteria_revision_number"] = 999
+        saved.write_text(json.dumps(data))
+    elif problem == "tampered":
+        data["current"]["payload_base64"] = "private-marker"
+        saved.write_text(json.dumps(data))
+    elif problem == "oversized":
+        saved.write_bytes(b" " * (MAX_CI_CONTINUATION_BYTES + 1))
+    else:
+        args.insert(2, str(current))
+    with pytest.raises(SystemExit) as error:
+        main(args)
+    assert error.value.code == 2 and "private-marker" not in capsys.readouterr().err
+    assert record.read_bytes() == original and not output.parent.exists()

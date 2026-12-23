@@ -98,12 +98,20 @@ def _junit_preview(payload: bytes) -> ParsedCIAttempt:
     # validated their structure. Its public projection intentionally omits files
     # and replaces missing suite names with position-dependent placeholders.
     root = ElementTree.fromstring(payload.decode("utf-8-sig"))
-    report_file = _source_digest(root.get("file")) if root.tag == "testsuites" else None
+    report_source = None
+    if root.tag == "testsuites":
+        # A matrix run can distinguish browsers or projects only on the outer report.
+        # Keep existing mapping IDs when the report supplies only a file or no scope.
+        report_source = _source_digest(root.get("file"))
+        if "name" in root.attrib or "package" in root.attrib:
+            report_source = _source_digest(report_source, root.get("name"), root.get("package"))
     for suite, raw_suite in zip(parsed.suites, root.iter("testsuite"), strict=True):
         name = raw_suite.get("name")
         if name and len(name) > MAX_JUNIT_NAME_LENGTH:
             raise ValueError("JUnit suite names exceed the supported length.")
-        suite_source = _source_digest(report_file, raw_suite.get("package"), raw_suite.get("file"))
+        suite_source = _source_digest(
+            report_source, raw_suite.get("package"), raw_suite.get("file")
+        )
         for case, raw_case in zip(suite.test_cases, raw_suite.iterfind("testcase"), strict=True):
             test_id = _junit_id(case, raw_case, name, suite_source)
             if test_id in outcomes:

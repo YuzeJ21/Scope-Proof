@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Sequence
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -19,6 +19,7 @@ from scopeproof_core.schemas.models import (
 
 MAX_CI_STATUS_BYTES = 1_048_576
 EXACT_HEAD_PATTERN = r"^[0-9a-f]{40}$"
+MAX_TESTS_PER_CRITERION = 512
 _MAX_TEST_MAPPINGS = 4096
 
 _Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}$")]
@@ -58,6 +59,57 @@ class CIStatusRun(CIStatusRunReference):
     outcomes: dict[_Identifier, _ReportedOutcome] = Field(max_length=512)
 
 
+def _actions_source(source_url: str) -> tuple[str, str, int | None, bool] | None:
+    url = urlsplit(source_url)
+    if (url.hostname or "").rstrip(".") not in {"github.com", "www.github.com"}:
+        return None
+    parts = unquote(url.path).strip("/").split("/")
+    if len(parts) < 5 or [part.lower() for part in parts[2:4]] != ["actions", "runs"]:
+        return None
+    repo, run_id = "/".join(parts[:2]), parts[4]
+    if not re.fullmatch("[1-9][0-9]*", run_id):
+        raise ValueError("Invalid GitHub Actions run number")
+    if len(parts) > 5 and parts[5].lower() == "attempts":
+        if len(parts) < 7 or not re.fullmatch("[1-9][0-9]*", parts[6]):
+            raise ValueError("Invalid GitHub Actions attempt number")
+        return repo, run_id, int(parts[6]), len(parts) > 7
+    return repo, run_id, None, len(parts) > 5
+
+
+def github_actions_run(source_url: str) -> tuple[str, str] | None:
+    """Read only the repository and run, including for a link to an individual job."""
+    source = _actions_source(source_url)
+    return source[:2] if source else None
+
+
+def github_actions_identity(source_url: str) -> tuple[str, str, int | None] | None:
+    """Recognize run and attempt URLs without inferring an attempt from a job link."""
+    source = _actions_source(source_url)
+    return source[:3] if source and not source[3] else None
+
+
+def _validate_actions_sources(repository: str, runs: Sequence[CIStatusRun]) -> None:
+    seen: set[tuple[str, int | None]] = set()
+    for run in runs:
+        source = _actions_source(run.source_url)
+        if source is None:
+            continue
+        repo, number, attempt, subpath = source
+        if repo.casefold() != repository.casefold():
+            raise ValueError("GitHub Actions source belongs to a different repository")
+        # Historical labels are opaque. Only check an explicit numeric identity.
+        claim = re.fullmatch(r"([0-9]+)(?:/attempts/([0-9]+))?", run.run_id)
+        if claim and (claim[1] != number or (
+            claim[2] and (attempt is not None or not subpath) and claim[2] != str(attempt)
+        )):
+            raise ValueError("GitHub Actions source disagrees with the run or attempt ID")
+        if subpath:
+            continue
+        if (number, attempt) in seen:
+            raise ValueError("duplicate GitHub Actions run or attempt reference")
+        seen.add((number, attempt))
+
+
 class CIStatusManifest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -66,7 +118,9 @@ class CIStatusManifest(BaseModel):
     pr_number: int = Field(gt=0)
     criteria_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     expected_tests: dict[
-        _CriterionId, Annotated[list[_Identifier], Field(min_length=1, max_length=512)]
+        _CriterionId, Annotated[
+            list[_Identifier], Field(min_length=1, max_length=MAX_TESTS_PER_CRITERION)
+        ]
     ] = Field(min_length=1, max_length=512)
     runs: list[CIStatusRun] = Field(max_length=100)
 
@@ -76,6 +130,7 @@ class CIStatusManifest(BaseModel):
             raise ValueError("CI status manifest exceeds 4,096 criterion-to-test mappings")
         if len({run.run_id for run in self.runs}) != len(self.runs):
             raise ValueError("duplicate CI run IDs")
+        _validate_actions_sources(self.repository, self.runs)
         expected: set[str] = set()
         for tests in self.expected_tests.values():
             if len(set(tests)) != len(tests):

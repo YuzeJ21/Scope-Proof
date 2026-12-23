@@ -165,3 +165,136 @@ def test_copy_inspected_attempt_only_on_request_and_always_recheck_tested_commit
         assert not any("Copy run" in b.label for b in app.button)
         assert app.number_input[1].value == 2
         assert not app.text_input[1].value
+
+
+def test_zip_suggests_only_live_digest_matches_and_leaves_attempt_unconfirmed():
+    from hashlib import sha256
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from scopeproof_core.schemas.models import normalized_criteria_sha256
+    from tests.ci_comparison_fixture import ci_comparison_inputs
+    from tests.junit_audit_fixture import junit_audit_state
+
+    manifest = ci_comparison_inputs()[1]
+    review = public_review()
+    manifest.repository = review.repository
+    manifest.pr_number = review.pr_number
+    manifest.criteria_sha256 = normalized_criteria_sha256(junit_audit_state().bundle.criteria)
+    manifest.expected_tests = {"AC-01": ["csv"]}
+    url = "https://github.com/sample/project/actions/runs/88/attempts/1"
+    manifest.runs = [manifest.runs[-1].model_copy(update={
+        "head_sha": review.head_sha, "source_url": url, "outcomes": {"csv": "passed"},
+    })]
+    archive = BytesIO()
+    with ZipFile(archive, "w") as pack:
+        pack.writestr("other.json", manifest.model_dump_json())
+        manifest.runs[0].source_url = "https://github.com/sample/project/actions/runs/88/job/42"
+        pack.writestr("job.json", manifest.model_dump_json())
+        pack.writestr("results.xml", b'<testsuite name="ci"><testcase name="csv"/></testsuite>')
+    payload = archive.getvalue()
+    runs = discover_runs(public_review(), transport=public_api(
+        "/actions/runs", {"total_count": 1, "workflow_runs": [RUN]},
+    ))
+    digest = "sha256:" + sha256(payload).hexdigest()
+    artifacts = [
+        {"id": 41, "name": "old", "expired": True, "size_in_bytes": len(payload), "digest": digest},
+        {"id": 42, "name": "live", "expired": False, "size_in_bytes": len(payload),
+         "digest": digest},
+    ]
+    inspected = inspect_attempt(public_review(), runs.runs[0], 2, transport=api(
+        ("/pulls/44", PR), ("/actions/runs/77/attempts/2", RUN),
+        ("/actions/runs/77/artifacts", {"total_count": 2, "artifacts": artifacts}),
+        ("/pulls/44", PR),
+    ))
+    with (
+        patch("apps.web.ci_discovery.discover_runs", return_value=runs),
+        patch("apps.web.ci_discovery.inspect_attempt", return_value=inspected),
+    ):
+        app = AppTest.from_function(_actions_with_results).run()
+        app.button[0].click().run()
+        app.selectbox[0].select(77).run()
+        app.button[1].click().run()
+        app.file_uploader[0].set_value(("raw.zip", payload, "application/zip")).run()
+        assert not app.exception
+        matches = [w.value for w in app.success if "run 77" in w.value]
+        assert len(matches) == 1 and "#42" in matches[0] and "#41" not in matches[0]
+        assert app.selectbox[1].value is None
+        app.selectbox[1].select("results.xml").run()
+        assert all(not w.value for w in app.text_input)
+
+        def mismatch():
+            assert not app.exception
+            assert not any("run 77" in w.value for w in app.success)
+            assert any("run 77" in w.value and "run 88" in w.value for w in app.warning)
+
+        app.text_input[1].set_value("88")
+        app.number_input[1].set_value(1)
+        app.text_input[2].set_value(review.head_sha)
+        app.text_input[3].set_value(url).run()
+        mismatch()
+        assert app.text_input[1].value == "88"
+        next(b for b in app.button if "Copy run 77" in b.label).click().run()
+        assert not app.text_input[2].value
+        assert not any("run 88" in w.value for w in app.warning)
+        app.text_input[2].set_value(review.head_sha).run()
+        assert any("run 77" in w.value for w in app.success)
+        app.selectbox[1].select("job.json").run()
+        mismatch()
+        app.selectbox[1].select("other.json").run()
+        mismatch()
+        assert any(url in t.value for t in app.text)
+        assert not any(c.value for c in app.checkbox if c.label.startswith("I confirm"))
+        app.number_input[0].set_value(1).run()
+        assert not any("run 77" in w.value for w in app.success)
+        assert not any("run 88" in w.value for w in app.warning)
+
+
+def test_artifact_preview_explains_size_limits_and_expired_report_recovery():
+    from scopeproof_core.importers.ci_artifact import MAX_CI_ARTIFACT_BYTES
+
+    runs = discover_runs(public_review(), transport=public_api(
+        "/actions/runs", {"total_count": 1, "workflow_runs": [RUN]},
+    ))
+    artifacts = [
+        {"id": 41, "name": "large", "expired": False,
+         "size_in_bytes": MAX_CI_ARTIFACT_BYTES + 1, "digest": "sha256:" + "1" * 64},
+        {"id": 42, "name": "boundary", "expired": False,
+         "size_in_bytes": MAX_CI_ARTIFACT_BYTES},
+        {"id": 43, "name": "old", "expired": True,
+         "size_in_bytes": MAX_CI_ARTIFACT_BYTES + 2, "digest": "sha256:" + "3" * 64},
+    ]
+
+    def inspect(rows):
+        return inspect_attempt(public_review(), runs.runs[0], 2, transport=api(
+            ("/pulls/44", PR), ("/actions/runs/77/attempts/2", RUN),
+            ("/actions/runs/77/artifacts", {"total_count": 4, "artifacts": rows}),
+            ("/pulls/44", PR),
+        ))
+
+    with (
+        patch("apps.web.ci_discovery.discover_runs", return_value=runs),
+        patch("apps.web.ci_discovery.inspect_attempt", side_effect=[
+            inspect(artifacts), inspect(artifacts[-1:]),
+        ]),
+    ):
+        app = AppTest.from_function(_actions_panel).run()
+        app.button[0].click().run()
+        app.selectbox[0].select(77).run()
+        app.button[1].click().run()
+        assert not app.exception
+        warnings = [w.value for w in app.warning if "4 MiB ZIP limit" in w.value]
+        assert len(warnings) == 1 and "#41" in warnings[0]
+        assert "#42" not in warnings[0] and "#43" not in warnings[0]
+        assert "individual" in warnings[0] and "1 MiB" in warnings[0]
+        assert any("1" * 64 in b.value for b in app.code)
+        assert not any("3" * 64 in b.value for b in app.code)
+        assert not any("visible artifacts have expired" in c.value for c in app.caption)
+
+        app.button[1].click().run()
+        assert not app.exception
+        assert not any("4 MiB ZIP limit" in w.value for w in app.warning)
+        assert any("visible artifacts have expired" in c.value and "retained" in c.value
+                   for c in app.caption)
+        assert any("Only part" in c.value for c in app.caption)
+        assert not any("sha256:" in b.value for b in app.code)

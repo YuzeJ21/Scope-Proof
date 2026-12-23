@@ -192,6 +192,16 @@ class CriterionDecisionContext(BaseModel):
         return "no_link"
 
 
+def _decision_link(row: CriterionDecisionContext | None) -> str:
+    if row is None or row.resolution is None:
+        return "No decision"
+    if row.runtime_link_status == "legacy_unlinked":
+        return "Legacy link unknown"
+    if row.resolution.runtime_evidence_id is None:
+        return "No explicit link"
+    return f"ID {json.dumps(row.resolution.runtime_evidence_id)}"
+
+
 class DecisionContextRecordChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -201,6 +211,47 @@ class DecisionContextRecordChange(BaseModel):
     ]
     previous: CriterionDecisionContext | None
     current: CriterionDecisionContext | None
+
+    def runtime_differences(self) -> tuple[str, ...]:
+        """Compare recorded fields by explicit ID within this criterion, never by URL."""
+        if self.kind == "identical_recorded_context":
+            return ()
+        notes = []
+        sides = self.previous, self.current
+        if any(row and row.runtime_link_status == "linked" for row in sides):
+            old, new = _decision_link(self.previous), _decision_link(self.current)
+            if old != new:
+                notes.append(f"Decision link · {old} → {new}")
+
+        def index(row: CriterionDecisionContext | None):
+            identified = {}
+            legacy = []
+            for item in row.runtime_evidence if row else ():
+                if item.runtime_evidence_id is None:
+                    legacy.append(_identity(item))
+                else:
+                    identified[item.runtime_evidence_id] = item.model_dump(mode="json")
+            return identified, legacy
+
+        previous, old_legacy = index(self.previous)
+        current, new_legacy = index(self.current)
+        for key in sorted(previous.keys() | current.keys()):
+            label = f"Runtime ID {json.dumps(key)}"
+            if key not in current:
+                notes.append(f"{label} · Previous only")
+            elif key not in previous:
+                notes.append(f"{label} · Current only")
+            else:
+                fields = [
+                    name.replace("_", " ") for name, value in previous[key].items()
+                    if value != current[key][name]
+                ]
+                if fields:
+                    notes.append(f"{label} · Changed fields · " + ", ".join(fields))
+
+        if old_legacy != new_legacy:
+            notes.append("Legacy observations differ. They have no IDs for matching.")
+        return tuple(notes)
 
     @model_validator(mode="after")
     def _record_presence(self) -> DecisionContextRecordChange:

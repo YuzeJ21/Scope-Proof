@@ -262,6 +262,18 @@ class EvidenceLevel(StringEnum):
         return int(self.value[1:])
 
 
+def require_candidate_evidence_level(kind: EvidenceType, level: EvidenceLevel) -> None:
+    """Static candidates cannot supply runtime or human verification."""
+    expected_level = {
+        EvidenceType.IMPLEMENTATION: EvidenceLevel.E1,
+        EvidenceType.DOCUMENTATION: EvidenceLevel.E1,
+        EvidenceType.CONTRACT: EvidenceLevel.E1,
+        EvidenceType.TEST: EvidenceLevel.E2,
+    }.get(kind)
+    if level is not expected_level:
+        raise ValueError("candidate evidence type and level must agree")
+
+
 class FindingStatus(StringEnum):
     EVIDENCE_FOUND = "evidence_found"
     PARTIAL = "partial"
@@ -2186,14 +2198,7 @@ class ReviewBundle(BaseModel):
                 and item.file_path not in inventory_paths
             ):
                 raise ValueError("changed-file evidence path must be in inventory")
-            expected_level = {
-                EvidenceType.IMPLEMENTATION: EvidenceLevel.E1,
-                EvidenceType.DOCUMENTATION: EvidenceLevel.E1,
-                EvidenceType.CONTRACT: EvidenceLevel.E1,
-                EvidenceType.TEST: EvidenceLevel.E2,
-            }.get(item.evidence_type)
-            if item.evidence_level is not expected_level:
-                raise ValueError("candidate evidence type and level must agree")
+            require_candidate_evidence_level(item.evidence_type, item.evidence_level)
             if item.commit_sha != self.review.head_sha:
                 raise ValueError("candidate head must match review head")
             if (

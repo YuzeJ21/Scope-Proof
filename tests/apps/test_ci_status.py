@@ -90,6 +90,30 @@ def test_ci_display_uses_current_manifest_and_shows_explicit_run_source(
                for node in app.markdown)
 
 
+def test_conflict_labels_follow_each_test_and_run_after_replacing_input(manifest_payload):
+    older, initial = manifest_payload["runs"]
+    older["outcomes"] = {"export_rows": "passed"}
+    initial["outcomes"]["row_access"] = "passed"
+    retry = {
+        **initial, "run_id": "retry", "source_url": "https://ci.example.invalid/runs/retry",
+        "outcomes": {"export_rows": "passed", "row_access": "failed"},
+    }
+    manifest_payload["runs"].append(retry)
+    app = AppTest.from_function(_panel).run()
+    for _ in range(2):
+        app = _upload(app, json.dumps(manifest_payload).encode())
+        assert [row["CI status"] for row in _statuses(app)] == ["Unknown", "Unknown"]
+        expected = {
+            test: f"current ({outcome.title()}), retry ({retry['outcomes'][test].title()})"
+            for test, outcome in initial["outcomes"].items()
+        }
+        assert app.table[1].value.set_index("Expected test")["CI runs"].to_dict() == expected
+        for cid, test in [("AC-01", "export_rows"), ("AC-02", "row_access")]:
+            app.selectbox[0].select(cid).run()
+            assert app.dataframe[0].value.iloc[0]["CI runs"] == expected[test]
+        initial["outcomes"], retry["outcomes"] = retry["outcomes"], initial["outcomes"]
+
+
 def test_follow_up_showing_a_shared_failure_retains_passed_criterion_detail(
     manifest_payload: dict,
 ) -> None:

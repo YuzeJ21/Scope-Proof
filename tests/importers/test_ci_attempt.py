@@ -232,3 +232,30 @@ def test_oversized_padded_suite_names_cannot_amplify_id_generation_cost():
     raw = b'<testsuite name="' + padded + b'"><testcase name="example"/></testsuite>'
     with pytest.raises(ValueError, match="suite names exceed"):
         parse_ci_attempt(raw)
+
+
+@pytest.mark.parametrize("attribute", ["name", "package"])
+def test_junit_report_scope_is_private_and_stable_across_partial_reruns(attribute):
+    def attempt(scope, cases):
+        return parse_ci_attempt((
+            f'<testsuites {attribute}="{scope}" file="same.xml">'
+            f'<testsuite name="checkout">{cases}</testsuite></testsuites>'
+        ).encode())
+
+    initial = attempt("private-chrome", '<testcase name="other"/><testcase name="view"/>')
+    rerun = attempt("private-chrome", '<testcase name="view"><failure/></testcase>')
+    unrelated = attempt("private-firefox", '<testcase name="view"><skipped/></testcase>')
+    test_id, = rerun.outcomes
+    assert initial.outcomes[test_id] == "passed"
+    assert rerun.outcomes[test_id] == "failed"
+    assert initial.outcomes.keys().isdisjoint(unrelated.outcomes)
+    for parsed in (initial, rerun, unrelated):
+        assert "private-" not in parsed.model_dump_json()
+
+
+def test_junit_report_with_file_only_keeps_existing_mapping_identity():
+    report = (
+        b'<testsuites file="a.xml"><testsuite name="s">'
+        b'<testcase name="x"/></testsuite></testsuites>'
+    )
+    assert parse_ci_attempt(report).outcomes == {"junit.s.x.2533e4496405357c734340b5": "passed"}

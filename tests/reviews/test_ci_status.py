@@ -215,3 +215,49 @@ def test_only_a_confirmed_exact_head_can_be_evaluated(bundle, unbound):
     incomplete = bundle.model_copy(update={"review": bundle.review.model_copy(update=unbound)})
     with pytest.raises(ValueError, match="confirmed criteria and an exact reviewed head"):
         criterion_ci_statuses(incomplete)
+
+
+@pytest.mark.parametrize(("run_id", "path"), [
+    ("historical", "another/repository/actions/runs/77/attempts/2"),
+    ("historical", "another/repository/actions/runs/77/job/6"),
+    ("78", "{repo}/actions/runs/77"),
+    ("78/attempts/2", "{repo}/actions/runs/77/attempts/2"),
+    ("77/attempts/3", "{repo}/actions/runs/77/attempts/2"),
+    ("77/attempts/2", "{repo}/actions/runs/77"),
+    ("historical", "{repo}/actions/runs/77/attempts/0"),
+])
+def test_manifest_rejects_contradictory_actions_reference(manifest_data, run_id, path):
+    url = "https://github.com/" + path.format(repo=manifest_data["repository"])
+    manifest_data["runs"] = [dict(run(run_id, HEAD, access="passed"), source_url=url)]
+    with pytest.raises(ValueError, match="GitHub Actions"):
+        load_ci_status_manifest(json.dumps(manifest_data).encode())
+
+
+@pytest.mark.parametrize("suffix", ["", "/attempts/2"])
+def test_distinct_labels_cannot_duplicate_an_actions_source(manifest_data, suffix):
+    repo = manifest_data["repository"]
+    path = f"{repo}/actions/runs/77{suffix}"
+    manifest_data["runs"] = [
+        dict(run("initial", HEAD, access="passed"), source_url=f"https://github.com/{path}"),
+        dict(run("retry", OTHER, filter="passed"),
+             source_url=f"https://www.github.com/{path.upper()}/?view=1#check"),
+    ]
+    with pytest.raises(ValueError, match="duplicate GitHub Actions"):
+        load_ci_status_manifest(json.dumps(manifest_data).encode())
+
+
+def test_distinct_actions_attempts_and_ordinary_links_remain_supported(bundle, manifest_data):
+    repo = manifest_data["repository"]
+    base = f"https://github.com/{repo}/actions/runs/77"
+    manifest_data["runs"] = [
+        dict(run("opaque", HEAD, access="passed"), source_url=base + "/attempts/1"),
+        dict(run("77/attempts/2", HEAD, access="failed"), source_url=base + "/attempts/2/"),
+        dict(run("job", HEAD), source_url=base + "/job/16"),
+        dict(run("notes", HEAD), source_url="https://github.com/other/repo/issues/7"),
+        dict(run("other", HEAD), source_url="https://ci.example.org/a/b/actions/runs/7"),
+    ]
+    assert statuses(bundle, manifest_data)[1].status == "unknown"
+    assert ci_status.github_actions_identity(base) == (repo, "77", None)
+    assert ci_status.github_actions_identity(base + "/attempts/2") == (repo, "77", 2)
+    for item in manifest_data["runs"][2:]:
+        assert ci_status.github_actions_identity(item["source_url"]) is None

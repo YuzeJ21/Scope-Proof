@@ -14,26 +14,30 @@ from threading import Event
 import streamlit as st
 
 from apps.web.ci_comparison import (
+    CIStatusView,
     render_ci_comparison,
-    render_ci_continuation,
     retire_ci_comparison_download,
 )
 from apps.web.ci_preparation import render_ci_preparation
+from apps.web.ci_resume import render_ci_continuation
 from apps.web.deferred_exports import ExportRenderer, deferred_ci_export
 from apps.web.launcher import CI_MANIFEST_DIR_ENV, is_ci_loopback_host
 from scopeproof_core.reporting.ci_snapshot import (
     build_ci_status_snapshot,
+    ci_run_label,
     export_ci_status_snapshot_html,
 )
 from scopeproof_core.reporting.references import render_artifact_reference_markdown
 from scopeproof_core.reviews.ci_handoff import load_exact_ci_manifest_with_payload
+from scopeproof_core.reviews.ci_history import AttemptHistory, attempt_history_gaps
 from scopeproof_core.reviews.ci_status import (
     CI_STATUS_LABELS,
     EXACT_HEAD_PATTERN,
     MAX_CI_STATUS_BYTES,
     CIFollowUpSummary,
     CIStatusManifest,
-    CriterionCIStatus,
+    CIStatusRun,
+    CITestStatus,
     criterion_ci_statuses,
     load_ci_status_manifest,
     summarize_ci_follow_up,
@@ -113,7 +117,13 @@ def _render_snapshot_download(
     )
 
 
-def _render_ci_follow_up(follow_up: CIFollowUpSummary) -> None:
+def _run_labels(test: CITestStatus, runs: dict[str, CIStatusRun]) -> str:
+    return ", ".join(ci_run_label(test, runs[run_id]) for run_id in test.run_ids)
+
+
+def _render_ci_follow_up(
+    follow_up: CIFollowUpSummary, view: CIStatusView, runs: dict[str, CIStatusRun],
+) -> None:
     st.subheader("CI follow-up")
     if follow_up.tests:
         st.table(
@@ -123,13 +133,17 @@ def _render_ci_follow_up(follow_up: CIFollowUpSummary) -> None:
                     "Mapped criteria": ", ".join(test.criterion_ids),
                     "CI status": CI_STATUS_LABELS[test.status],
                     "Why": test.reason,
-                    "CI runs": ", ".join(test.run_ids),
+                    "CI runs": _run_labels(test, runs),
                 }
                 for test in follow_up.tests
             ],
             hide_index=True,
         )
-    else:
+    elif view.disagreements or view.missing_retests:
+        st.warning("The current file reports passes. Check the earlier failures below.")
+    elif view.mapping_warning:
+        st.warning("The current file reports passes. Check the removed test mappings below.")
+    elif not view.history.needs_review:
         st.caption("All mapped CI tests reported a pass for this commit.")
     if follow_up.unmapped_criterion_ids:
         criteria = ", ".join(follow_up.unmapped_criterion_ids)
@@ -140,7 +154,7 @@ def render_criterion_ci_status(
     bundle: ReviewBundle, *, available: bool,
     prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None = None,
     review_saved: bool = False,
-) -> list[CriterionCIStatus] | None:
+) -> CIStatusView | None:
     """Display a session upload scoped to the confirmed criteria and reviewed commit."""
     review = bundle.review
     with st.expander(
@@ -248,7 +262,8 @@ def render_criterion_ci_status(
         if not statuses:
             return
         follow_up = summarize_ci_follow_up(statuses)
-        _render_ci_follow_up(follow_up)
+        follow_up_panel = st.container()
+        view = None
         if any(run.head_sha == review.head_sha for run in manifest.runs):
             assert manifest_payload is not None
             require_current_manifest = _current_manifest_guard(
@@ -261,7 +276,7 @@ def render_criterion_ci_status(
                     require_current_manifest=require_current_manifest,
                     prepare_download=prepare_download,
                 )
-            render_ci_comparison(
+            view = render_ci_comparison(
                 bundle, current_payload=manifest_payload,
                 require_current_manifest=require_current_manifest,
                 widget_suffix=widget_suffix, prepare_download=prepare_download,
@@ -273,11 +288,28 @@ def render_criterion_ci_status(
                 "Upload a manifest for the commit shown above to compare or download a CI snapshot."
             )
 
+        runs = {run.run_id: run for run in manifest.runs}
+        with follow_up_panel:
+            if view is None:
+                view = CIStatusView(
+                    statuses,
+                    history=AttemptHistory(gaps=attempt_history_gaps(manifest, review.head_sha)),
+                )
+                for note in view.history.gaps:
+                    st.warning(f"Incomplete attempt history · {note}")
+                if view.history.guidance:
+                    st.text(view.history.guidance)
+            _render_ci_follow_up(follow_up, view, runs)
         by_criterion = {item.criterion_id: item for item in statuses}
         criterion_id = st.selectbox(
             "Inspect CI criterion", list(by_criterion), key=f"criterion_ci_inspect_{widget_suffix}",
         )
         tests = by_criterion[criterion_id].tests
+        if any(criterion_id in item.criterion_ids for item in view.disagreements):
+            st.warning(
+                f"Conflicting reports affect {criterion_id}. The table shows the current input. "
+                "Check both sources in the comparison."
+            )
         if not tests:
             st.caption("The manifest does not identify expected tests for this criterion.")
         else:
@@ -287,7 +319,7 @@ def render_criterion_ci_status(
                         "Expected test": test.test_id,
                         "CI status": CI_STATUS_LABELS[test.status],
                         "Why": test.reason,
-                        "CI runs": ", ".join(test.run_ids),
+                        "CI runs": _run_labels(test, runs),
                     }
                     for test in tests
                 ],
@@ -298,4 +330,4 @@ def render_criterion_ci_status(
             if run.run_id in run_ids:
                 st.text(f"CI run {run.run_id} · {run.head_sha}")
                 st.markdown(render_artifact_reference_markdown(run.source_url))
-        return statuses
+        return view

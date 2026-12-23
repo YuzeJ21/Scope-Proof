@@ -17,6 +17,7 @@ from scopeproof_core.gates.validation import (
 from scopeproof_core.presentation import (
     FINAL_ACCEPTANCE_BLOCKER_GUIDANCE,
     candidate_selection_text,
+    comparison_candidate_label,
     criterion_coverage_rows,
     evidence_status_text,
     review_status_label,
@@ -732,19 +733,32 @@ def export_comparison_json(comparison: ReviewComparison) -> str:
     return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 
-def _comparison_reference_markdown(label: str, reference: EvidenceReference) -> list[str]:
+def _comparison_reference_markdown(
+    label: str, reference: EvidenceReference, *, show_context: bool,
+) -> list[str]:
     location = f"{_escape_markdown_text(reference.file_path)}:L{reference.line_start}"
     if is_linkable_artifact_reference(reference.permalink):
         destination = html.escape(reference.permalink, quote=True)
         rendered_location = f"[{location}](<{destination}>)"
     else:
         rendered_location = f"{location} — permalink: {_escape_markdown_text(reference.permalink)}"
-    return [
+    lines = [
         f"- **{label}:** {rendered_location}",
+        f"  - {comparison_candidate_label(reference)}",
         f"  - Evidence ID: {_render_markdown_code(reference.evidence_id)}",
         f"  - Commit: {_render_markdown_code(reference.commit_sha)}",
         f"  - Excerpt: {_render_markdown_code(reference.excerpt)}",
     ]
+    if show_context:
+        if reference.context_excerpt is None:
+            lines.append("  - No surrounding context was recorded.")
+        else:
+            # Inline code folds whitespace and can hide an indentation-only change.
+            context = html.escape(reference.context_excerpt)
+            lines.extend([
+                "  - Recorded source context", "", f"<pre><code>{context}</code></pre>", "",
+            ])
+    return lines
 
 
 def _comparison_file_scope_markdown(comparison: ReviewComparison) -> list[str]:
@@ -852,6 +866,11 @@ def _decision_context_comparison_markdown(
             f"{sum(row.kind == 'recorded_context_changed' for row in changes)}. "
             "These distinctions compare complete recorded facts, not behavior.", "",
         ])
+    for change in changes:
+        for note in change.runtime_differences():
+            lines.append("- " + _render_markdown_code(f"{change.criterion_id} · {note}"))
+    if lines[-1]:
+        lines.append("")
     for side in ("previous", "current"):
         snapshot = getattr(context, side)
         provenance = snapshot.criteria_source_provenance
@@ -1031,10 +1050,13 @@ def export_comparison_markdown(comparison: ReviewComparison) -> str:
                 f"**Reason:** {_escape_markdown_text(change.reason)}",
             ]
         )
-        if change.previous is not None:
-            lines.extend(_comparison_reference_markdown("Previous candidate", change.previous))
-        if change.current is not None:
-            lines.extend(_comparison_reference_markdown("Current candidate", change.current))
+        for label, candidate in (
+            ("Previous candidate", change.previous), ("Current candidate", change.current),
+        ):
+            if candidate is not None:
+                lines.extend(_comparison_reference_markdown(
+                    label, candidate, show_context=change.context_changed,
+                ))
         if change.kind.value != "unchanged":
             lines.append("- Review the current evidence before recording a new decision.")
         lines.append("")
@@ -1058,6 +1080,18 @@ def export_comparison_markdown(comparison: ReviewComparison) -> str:
                 "",
             ]
         )
+        transitions = change.active_mapping_changes()
+        if transitions is None:
+            lines.extend(["Cannot compare active mappings without import status.", ""])
+        elif transitions:
+            lines.extend(["**Active JUnit mapping changes · Previous → Current**", ""])
+            for transition in transitions:
+                lines.append(
+                    f"- {_render_markdown_code(transition.previous)} → "
+                    f"{_render_markdown_code(transition.current)} · "
+                    + ", ".join(_render_markdown_code(case) for case in transition.case_ids)
+                )
+            lines.append("")
         for label, reference in (
             ("Previous import", change.previous),
             ("Current import", change.current),

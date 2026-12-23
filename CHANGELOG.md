@@ -9,7 +9,36 @@ its linked release entry for the exact published source and assets.
 
 ## Unreleased
 
-Development source is `0.2.10.dev0`. These changes are under review in [draft #317](https://github.com/YuzeJ21/Scope-Proof/pull/317).
+Development source is `0.2.10.dev0`.
+
+### Local changes after draft #317
+
+- Compare an initial upload and up to four reruns. Reopened reports retain
+  warnings when numbered attempts are missing. Conflicting results stay unresolved.
+- See both sources when results on the same commit disagree, including when a
+  replacement file omits an earlier failure. A reported pass leaves that
+  disagreement open for review. The dashboard flags these disputes while
+  keeping the counts for the current input separate.
+- Keep earlier failures visible when a replacement file skips a test, omits it,
+  drops its mapping or only provides a result from another commit.
+- Inspect the evidence, gaps and decision for a disputed test without switching
+  the active decision form. Grouped HTML links disputes to the affected requirements.
+- Reopen a workbench comparison offline with `ci-snapshot --saved-comparison`.
+  Use `--format grouped-html` for a requirement report or `--format comparison-json`
+  to move a manifest pair into the workbench.
+- Append a rerun to a saved comparison for the same commit, keeping prior
+  assignments and results without uploading all original files again.
+- Keep equal test names from distinct JUnit report scopes separate. Recheck
+  mappings prepared with older versions for named reports. Filter and assign a
+  group of unmapped JUnit tests to one confirmed requirement in a single step.
+- Review new, missing, skipped and reassigned tests when reusing a mapping
+  template. A conflicting assignment now requires a fresh choice.
+- Check explicit GitHub Actions sources and compare local ZIP fingerprints with
+  artifact metadata. A different supplied checksum blocks preparation.
+- See the decision, gate effect and evidence gap for each requirement in the
+  grouped handoff. Revisit recorded decisions that still need work on a new commit.
+
+### [Draft #317](https://github.com/YuzeJ21/Scope-Proof/pull/317)
 
 - Preview flat Markdown or Jira checklists with their source lines. Confirm the wording
   before running the review. Switching from the sample to a new PR clears the sample criteria.

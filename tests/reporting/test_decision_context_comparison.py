@@ -10,6 +10,24 @@ from scopeproof_core.reviews.comparison import ReviewComparison, compare_reviews
 from tests.reviews.test_decision_context_comparison import decision_bundle
 
 
+def test_markdown_summarizes_runtime_changes_with_literal_ids():
+    from tests.reviews.test_decision_context_comparison import redirected_runtime_pair
+
+    previous, current = redirected_runtime_pair()
+    unsafe = "<img src=x>\n**Ready**"
+    for bundle in (previous, current):
+        next(item for item in bundle.runtime_evidence
+             if item.runtime_evidence_id == "constructed-runtime-2").runtime_evidence_id = unsafe
+    current.resolutions[0].runtime_evidence_id = unsafe
+    current.runtime_evidence[0].limitations = ["New limitation"]
+    pair = compare_reviews(previous, current)
+    summary = export_comparison_markdown(pair).split("### Previous decision context")[0]
+    assert 'AC-01 · Decision link · ID &quot;constructed-runtime-1&quot; → ID &quot;' in summary
+    assert "&lt;img src=x&gt;" in summary and "<img" not in summary
+    assert "Changed fields · limitations" in summary
+    assert "runtime_differences" not in export_comparison_json(pair)
+
+
 def test_json_round_trip_retains_complete_same_label_context_and_no_source_mutation():
     previous = decision_bundle()
     current = previous.model_copy(deep=True)

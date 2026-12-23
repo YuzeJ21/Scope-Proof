@@ -13,22 +13,76 @@ Pages workflow.
 These engineering outcomes do not create customer validation. Stage 3 is dormant and gated.
 The owner is not pursuing personal testing or qualifying participant reviews.
 
-## Current priorities — 2026-12-16
+## Current priorities — 2026-12-22
 
-| Area | Available now | Next decision or check |
+| Area | Verified scope | Next decision or check |
 | --- | --- | --- |
-| Published evaluation | v0.2.9 and the constructed two-build walkthrough | Website source reflects v0.2.9. Publication remains separate. |
-| Internal workbench | [Guided preparation](docs/evaluation-guide.md#prepare-a-comparison-from-separate-results-in-development), confirmed mappings, separate attempt citations, dashboard and decision history | Validate the development wheel in a supported browser. Rehearse the initial and targeted uploads, grouping by requirement, recovery and stale downloads. |
-| Public GitHub | Linked issues, run previews, explicit attempt copying and local report-only ZIP import | Verify real public metadata separately. Keep artifact selection and tested commit confirmation manual. |
-| Owner pilot | [Draft #316](https://github.com/YuzeJ21/Scope-Proof/pull/316) passed [CI](https://github.com/YuzeJ21/Scope-Proof/actions/runs/49066583645) at `2e362f9`. Workbench changes are stacked in [draft #317](https://github.com/YuzeJ21/Scope-Proof/pull/317). | Persistent installation, owner-controlled TLS and encrypted off-machine restore remain open. |
-| Retrieval | Related-source inspection is advisory. R-003 criteria are confirmed. | Wait for approval of the line labels before running the frozen baseline. Keep historical thresholds unchanged. |
+| Evaluation | v0.2.9 is the published evaluation release. Its two-build walkthrough remains available. | Keep the download and website distinct from the development checkout. |
+| GitHub candidate | [Draft #317](https://github.com/YuzeJ21/Scope-Proof/pull/317) at `de7b830` builds on [#316](https://github.com/YuzeJ21/Scope-Proof/pull/316). [CI](https://github.com/YuzeJ21/Scope-Proof/actions/runs/49728880018) passed all six jobs on merge candidate `0201f85`, including 41 packaged browser tests. | These results cover the two-input review. Keep later local changes separate until their own browser checks pass. |
+| Local workbench | The installed development wheel at `22972c0` passed a constructed [five-attempt review](docs/evaluation-guide.md#prepare-a-comparison-from-separate-results-in-development) in Streamlit AppTest. After correcting a duplicate URL and disputed mappings, three earlier downloads stayed expired. The CLI and workbench produced identical grouped HTML, including after reopening. Saved review and comparison bytes stayed unchanged. | Repeat the five-attempt review in a supported browser. Check edited mappings, revoked downloads and grouped decisions. |
+| Missing attempts | In Streamlit AppTest, the installed wheel at `4f82103` rejected attempt 4 for a gap between 1 and 3. After confirmation, attempt 2 from a constructed ZIP exposed a pass/fail conflict. The result stayed **Unknown** and final acceptance stayed **No**. The reopened workbench and CLI produced identical grouped HTML. | Verify the missing-attempt upload and expiry of the previous downloads in a supported browser. |
+| Acceptance and CI | In installed Streamlit AppTest at `8177c1e`, an empty numbered report qualified a pass. Reopening a shortened history flagged the affected accepted requirement for recheck. The CLI and workbench produced identical grouped HTML. Opening an acceptance note kept the earlier warning visible. Both downloads stayed expired after reattachment. The constructed review stayed unchanged with final acceptance **No**. | In a supported browser, check the warning beside the note, the Verification link and download expiry after reattaching the file. |
+| Source attribution | The local parser accepted GitHub artifact metadata for [run 49728880018](https://github.com/YuzeJ21/Scope-Proof/actions/runs/49728880018) at draft head `de7b830`. The reported size exceeded the 4 MiB ZIP limit. Fixture tests cover oversized and expired artifacts, mismatched ZIP and report run IDs, and on-demand lookup after reopening. | Verify direct public API access from the workbench and a report-only ZIP from an identified attempt. Confirm the tested commit separately. |
+| Owner pilot | The hosted pilot tests exercised restart and recovery using constructed data. | The Mac still needs persistent installation, an owner-controlled TLS choice and an encrypted off-machine recovery destination. |
+| Retrieval | R-003 criteria are confirmed. The proposed 2,116 labels are separate. | Await owner approval of those labels before scoring. Preserve the frozen thresholds. |
 
-The handoff priority is a single recipient report showing each confirmed requirement,
-which test attempts supply its results and which decisions still require review.
-An inconsistent source reference or missing prior attempt must stay visible. Use
-one PR at a time. Multi-PR summaries, aggregate trends and policy configuration
-remain deferred until a recurring need establishes how they should work. Stage 3
-remains dormant. The dated checkpoints below retain their original test evidence.
+### Product focus
+
+[Qase](https://docs.qase.io/en/articles/9123660-requirements-traceability-matrix) and
+[TestRail](https://support.testrail.com/hc/en-us/articles/9683956908436-Reports-FAQs)
+connect requirements to tests. [GitLab](https://docs.gitlab.com/ci/testing/unit_test_reports/)
+compares test failures across builds. ScopeProof's priority is a review handoff that
+shows which exact attempts support each result, which decisions remain open and
+where a passing result still leaves an evidence gap.
+
+[CircleCI](https://circleci.com/docs/api/v2/index.html) tracks tests with different
+outcomes on the same commit. The local workbench now cites both sides of these
+disagreements even when a replacement file drops an earlier failure. Supplied
+reports alone cannot establish why a result changed.
+
+For conflicting results, the workbench and standalone snapshot label each
+cited run with its reported outcome. The result stays **Unknown**. Grouped
+comparisons flag accepted or manually verified requirements for recheck when
+their citations rely on missing results, including earlier attempts dropped by
+a replacement file. A filled gap requires distinct reports with outcomes and
+retention of the original attempts for that workflow. The dashboard points
+reviewers to Verification before suggesting acceptance or a report download.
+
+When partial reports disagree about a test's requirement links, reviewers
+choose the intended assignments. A later rerun can omit a test, but a report
+that declares that test must retain every saved link to extend the comparison.
+
+Reviewers can trace disputed tests to affected requirements, candidate references,
+missing evidence and the saved decision. The active decision form stays unchanged.
+
+Earlier failures without a current result are distinguished from contradictory
+results. The dashboard and comparison reports identify skipped tests, missing
+results, removed mappings and results from other commits.
+
+The development CLI now opens workbench comparison files offline, creates
+reusable pairs and exports the same grouped report. Adding a rerun still
+requires explicit source and mapping confirmation in the workbench.
+
+CI comparisons flag a lost requirement link even if the test remains mapped to
+another requirement. Saved review comparisons show changes in active JUnit assignments
+within each artifact. A separate summary identifies changes to recorded runtime
+observations and the explicit IDs linked to decisions. These comparisons leave
+human decisions and gate results unchanged.
+
+Saved comparisons check candidate and JUnit commit identities on both sides
+and validate live GitHub links against the recorded source location. In installed
+AppTest at `929e452`, the CLI and workbench produced identical Markdown and
+JSON. A CommonMark renderer preserved an indentation change beside identical
+candidate lines and displayed embedded markup as text.
+
+AppTest verified that switching saved reviews clears evidence filters and
+selects the new review’s first unresolved blocker. New and edited requirements
+link to the current review’s decision controls. Check these links in a supported
+browser after switching reviews. Also verify that the saved conflict citations
+stay visible while a later rerun awaits confirmation.
+Keep multi-PR summaries, aggregate trends and configurable acceptance policies
+deferred until a recurring need establishes how they should work. Stage 3 remains
+dormant. The dated checkpoints below retain their original test evidence.
 
 ## Protected single-owner pilot — 2026-11-30
 

@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from scopeproof_core.github.client import GitHubClient, GitHubIngestionError, _FetchBudget
 from scopeproof_core.schemas.models import (
@@ -67,16 +67,42 @@ class _RunPage(_Preview):
     workflow_runs: list[WorkflowRun] = Field(max_length=_PAGE)
 
 
+class _ArtifactRun(_Preview):
+    id: _Id | None = None
+    head_sha: str | None = Field(default=None, pattern=_SHA)
+
+
 class _Artifact(_Preview):
     id: _Id
     name: _Name
     expired: bool
     size_in_bytes: int = Field(ge=0)
+    workflow_run: _ArtifactRun | None = None
+    digest: str | None = None
+
+    @field_validator("digest", mode="before")
+    @classmethod
+    def normalize_digest(cls, value: object) -> str | None:
+        if isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", value):
+            return value.lower()
+        return None
+
+    @property
+    def sha256(self) -> str | None:
+        return self.digest.removeprefix("sha256:") if self.digest is not None else None
 
 
 class ArtifactPage(_Preview):
     total_count: int = Field(ge=0)
     artifacts: list[_Artifact] = Field(max_length=_PAGE)
+
+    def matches_run(self, run: WorkflowRun) -> bool:
+        if len({item.id for item in self.artifacts}) != len(self.artifacts):
+            return False
+        return all(
+            source.id in (None, run.id) and source.head_sha in (None, run.head_sha)
+            for item in self.artifacts if (source := item.workflow_run) is not None
+        )
 
 
 class RunPreview(_Preview):
@@ -210,6 +236,8 @@ def inspect_attempt(
             files = ArtifactPage.model_validate(client.metadata(
                 f"{root}/artifacts", per_page=str(_PAGE),
             ))
+            if not files.matches_run(observed):
+                files = None
         except (GitHubIngestionError, ValueError):
             files = None
         client.check_source()

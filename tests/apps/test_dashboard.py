@@ -5,8 +5,10 @@ from time import perf_counter
 import pytest
 
 from apps.web import deferred_exports
+from apps.web.ci_comparison import CIStatusView
 from apps.web.dashboard import _reported_ci
 from scopeproof_core.reporting.exporters import export_html
+from scopeproof_core.reviews.ci_history import AttemptHistory
 from scopeproof_core.reviews.ci_status import CITestStatus, CriterionCIStatus
 from tests.apps.test_streamlit_app import analyzed_demo, new_app
 
@@ -99,3 +101,55 @@ def test_ci_summary_counts_shared_tests_once_and_never_treats_gaps_as_passed() -
         "1 failed · 0 skipped · 1 unknown · 0 stale · 1 unmapped criterion."
     )
     assert "No matching CI history supplied" in _reported_ci(None)
+
+
+def test_ci_advice_distinguishes_conflicting_runs_from_missing_results_and_past_gaps():
+    disputed = CITestStatus(
+        test_id="shared", status="unknown", run_ids=("first", "retry"), reason="Conflict",
+    )
+    rows = [
+        CriterionCIStatus(criterion_id=cid, status="unknown", tests=(disputed,))
+        for cid in ("AC-02", "AC-01")
+    ]
+    assert CIStatusView(rows).review_advisory == "Disputed results affect AC-01, AC-02."
+    missing = [CriterionCIStatus(criterion_id="AC-03", status="unknown")]
+    assert CIStatusView(missing).review_advisory == (
+        "Check test mappings and incomplete results for AC-03."
+    )
+    passing = [CriterionCIStatus(criterion_id="AC-01", status="passed")]
+    assert "awaiting confirmation" in CIStatusView(passing, pending_rerun=True).review_advisory
+    incomplete = AttemptHistory(gaps=("gap",))
+    assert "missing" in CIStatusView(passing, history=incomplete).review_advisory
+    filled = AttemptHistory(gaps=("gap",), recovery="filled")
+    assert not CIStatusView(passing, history=filled).review_advisory
+
+
+def test_switching_saved_reviews_resets_inspection_and_filters_only_on_switch():
+    from scopeproof_core.storage.json_store import JsonReviewStore, default_local_review_directory
+    from tests.apps.test_streamlit_app import saved_demo_review, select_saved_review
+
+    _, target = saved_demo_review(new_app())
+    app, initial = saved_demo_review(new_app())
+    assert initial != target
+    store = JsonReviewStore(default_local_review_directory())
+    before = {p.name: p.read_bytes() for p in store.directory.glob("*.json")}
+    app = app.selectbox(key="selected_criterion").select("AC-01").run()
+    app = app.text_input(key="matrix_search").set_value("unknown-name").run()
+    app = app.checkbox(key="blocking_only").check().run()
+    app = app.selectbox(key="matrix_order").select("Fewest candidates").run()
+    app = select_saved_review(app, target)
+    assert not app.exception
+    assert app.selectbox(key="selected_criterion").value == "AC-01"
+    assert app.text_input(key="matrix_search").value == "unknown-name"
+    assert not any(b.key and b.key.startswith("inspect_matrix_") for b in app.button)
+    app = app.button(key="reopen_review").click().run()
+    assert not app.exception
+    assert app.session_state["review_state"].review.review_id == target
+    assert app.selectbox(key="selected_criterion").value == "AC-02"
+    assert app.text_input(key="matrix_search").value == ""
+    assert not app.checkbox(key="blocking_only").value
+    assert app.selectbox(key="matrix_order").value == "Confirmed order"
+    assert [b.key for b in app.button if b.key and b.key.startswith("inspect_matrix_")] == [
+        f"inspect_matrix_AC-0{i}" for i in range(1, 5)
+    ]
+    assert before == {p.name: p.read_bytes() for p in store.directory.glob("*.json")}

@@ -233,3 +233,24 @@ def test_coverage_loss_and_added_mapping_have_no_comparable_outcome():
                if row.mapping_changed]
     assert [r.change for r in changed] == ["removed", "added"]
     assert not any(r.outcome_changed or r.source_changed for r in changed)
+
+
+def test_conflicting_assertions_keep_side_specific_citations_and_exclude_skips_and_old_commits():
+    state, previous, current = comparison_inputs()
+    original = _compare(state.bundle, previous, current)
+    assert original.conflicting_observations() == ()
+    current.runs[1].outcomes["category_filter"] = "passed"
+    current.runs[1].source_url = "https://ci.example.org/replacement"
+    current.expected_tests["AC-02"].extend(current.expected_tests.pop("AC-01"))
+    report = _compare(state.bundle, previous, current)
+    rows = report.conflicting_observations()
+    assert [(r.test_id, r.side, r.criterion_ids, r.run_id, r.outcome) for r in rows] == [
+        ("category_filter", "previous", ("AC-01",), "B", "failed"),
+        ("category_filter", "current", ("AC-02",), "B", "passed"),
+    ]
+    assert [r.source_url for r in rows] == [
+        previous.runs[1].source_url, "https://ci.example.org/replacement",
+    ]
+    report.current_manifest.runs[1].outcomes.clear()
+    with pytest.raises(ValueError):
+        report.conflicting_observations()

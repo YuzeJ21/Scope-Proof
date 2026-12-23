@@ -27,7 +27,9 @@ from scopeproof_core.schemas.models import (
     EvidenceType,
     GateVerdict,
     HumanDecision,
+    RepositoryVisibility,
     ResolutionEvent,
+    ReviewInputOrigin,
 )
 from tests.saved_comparison_fixture import (
     CURRENT_HEAD,
@@ -204,6 +206,34 @@ def test_comparison_markdown_shows_two_sides_and_evidence_boundary() -> None:
     assert "changed head" not in report
 
 
+@pytest.mark.parametrize("exporter", [export_comparison_json, export_comparison_markdown])
+@pytest.mark.parametrize(("kind", "level"), [
+    (EvidenceType.IMPLEMENTATION, EvidenceLevel.E2),
+    (EvidenceType.TEST, EvidenceLevel.E3),
+    (EvidenceType.RUNTIME, EvidenceLevel.E4),
+    (EvidenceType.CI, EvidenceLevel.E1),
+])
+def test_re_review_rejects_relabelled_static_candidates(exporter, kind, level):
+    comparison = example_comparison()
+    current = comparison.evidence_changes[1].current
+    current.evidence_type = kind
+    current.evidence_level = level
+    with pytest.raises(ValidationError, match="candidate evidence type and level"):
+        exporter(comparison)
+
+
+def test_comparison_marks_test_source_and_implementation_as_static():
+    comparison = example_comparison()
+    test = reference("EV-test", sha="new", path="tests/test_export.py")
+    test.evidence_type = EvidenceType.TEST
+    test.evidence_level = EvidenceLevel.E2
+    test.source_scope = EvidenceSourceScope.UNCHANGED_CANDIDATE
+    comparison.evidence_changes[1].current = test
+    report = export_comparison_markdown(comparison)
+    assert "Implementation · E1 · Changed file · Static evidence only" in report
+    assert "Test source · E2 · Unchanged file · This citation does not show a test run" in report
+
+
 def test_comparison_exports_do_not_carry_a_previous_decision_into_current() -> None:
     comparison = example_comparison()
     comparison.changed_human_resolutions = [
@@ -228,8 +258,11 @@ def test_comparison_exports_do_not_carry_a_previous_decision_into_current() -> N
     assert "does not carry forward a prior human decision" in report
 
 
-def test_comparison_exports_show_inert_non_gating_junit_context_and_mapping_changes() -> None:
+def _junit_comparison() -> ReviewComparison:
     comparison = example_comparison()
+    comparison.evidence_changes = []
+    comparison.previous_head_sha = "b" * 40
+    comparison.current_head_sha = "c" * 40
     artifact_digest = "a" * 64
     previous = JUnitImportReference(
         import_id="import-old",
@@ -269,6 +302,32 @@ def test_comparison_exports_show_inert_non_gating_junit_context_and_mapping_chan
         )
     ]
 
+    return comparison
+
+
+@pytest.mark.parametrize("exporter", [export_comparison_json, export_comparison_markdown])
+@pytest.mark.parametrize("side, other", [("current", "previous"), ("previous", "current")])
+def test_exports_reject_wrong_build_evidence_even_without_file_scope(exporter, side, other):
+    comparison = example_comparison()
+    change = comparison.evidence_changes[0]
+    setattr(change, side, getattr(change, other))
+    with pytest.raises(ValidationError, match=f"{side} evidence"):
+        exporter(comparison)
+
+
+@pytest.mark.parametrize("exporter", [export_comparison_json, export_comparison_markdown])
+@pytest.mark.parametrize("side, other", [("current", "previous"), ("previous", "current")])
+def test_exports_reject_wrong_build_imports_even_without_junit_audit(exporter, side, other):
+    comparison = _junit_comparison()
+    imported = getattr(comparison.junit_import_changes[0], side)
+    imported.head_sha = getattr(comparison, f"{other}_head_sha")
+    with pytest.raises(ValidationError, match=f"{side} JUnit"):
+        exporter(comparison)
+
+
+def test_comparison_exports_show_inert_non_gating_junit_context_and_mapping_changes() -> None:
+    comparison = _junit_comparison()
+    artifact_digest = comparison.junit_import_changes[0].artifact_sha256
     payload = json.loads(export_comparison_json(comparison))
     report = export_comparison_markdown(comparison)
 
@@ -282,6 +341,8 @@ def test_comparison_exports_show_inert_non_gating_junit_context_and_mapping_chan
     assert artifact_digest in report
     assert "Sanitized context digest" in report
     assert "Imported External Test Result Changes" in report
+    assert "Active JUnit mapping changes" not in report
+    assert "Cannot compare active mappings" in report
     assert "externally supplied, non-gating context" in report
     assert "artifact digest covers imported bytes only" in report
     assert "importer identity is asserted, not authenticated" in report
@@ -290,6 +351,61 @@ def test_comparison_exports_show_inert_non_gating_junit_context_and_mapping_chan
     assert "<unsafe>" not in report
     assert "&lt;owner-old&gt;" in report
     assert "&lt;unsafe&gt;" in report
+
+
+@pytest.mark.parametrize("exporter", [export_comparison_json, export_comparison_markdown])
+@pytest.mark.parametrize("side", ["previous", "current"])
+def test_live_comparison_links_must_match_each_source_location(exporter, side):
+    previous = _constructed_state(
+        "live-previous", PREVIOUS_HEAD, added_path=False, repository="Acme/Widget",
+    ).bundle
+    current = _constructed_state("live-current", CURRENT_HEAD, added_path=False).bundle
+    for bundle in (previous, current):
+        bundle.review = bundle.review.model_copy(
+            update={
+                "input_origin": ReviewInputOrigin.LIVE_PUBLIC_GITHUB,
+                "repository_visibility": RepositoryVisibility.VERIFIED_PUBLIC,
+            },
+        )
+    comparison = compare_reviews(previous, current)
+    source = getattr(comparison.decision_context_comparison, side)
+    assert source.input_origin is ReviewInputOrigin.LIVE_PUBLIC_GITHUB
+    change, = comparison.evidence_changes
+    candidate = getattr(change, side)
+    link = candidate.permalink.removesuffix("-L1")
+    candidate.permalink = link
+    assert link in exporter(comparison)
+
+    for wrong in (
+        link.replace(candidate.commit_sha, "d" * 40),
+        link.replace("src/export.py", "src/other.py"),
+        link.replace("#L1", "#L2"),
+        link.replace(source.repository, "different-owner/widget"),
+    ):
+        candidate.permalink = wrong
+        with pytest.raises(ValidationError, match=f"{side} evidence permalink"):
+            exporter(comparison)
+
+
+def test_comparison_shows_changed_source_context_with_whitespace_and_inert_markup():
+    comparison = example_comparison()
+    change = comparison.evidence_changes[0]
+    old, new = change.previous, change.current
+    new.excerpt = old.excerpt
+    old.context_excerpt = "if allowed:\n    export_csv()"
+    new.context_excerpt = "if allowed:\nexport_csv()\n</code></pre><img src=x>"
+    report = export_comparison_markdown(comparison)
+    assert "<pre><code>if allowed:\n    export_csv()</code></pre>" in report
+    assert "<pre><code>if allowed:\nexport_csv()\n&lt;/code&gt;&lt;/pre&gt;" in report
+    assert "<img" not in report and "&lt;img src=x&gt;" in report
+    assert report.count("Recorded source context") == 2
+
+    old.context_excerpt = None
+    report = export_comparison_markdown(comparison)
+    assert report.count("No surrounding context was recorded.") == 1
+    assert report.index("No surrounding context") < report.index("Current candidate")
+    old.context_excerpt = new.context_excerpt
+    assert "Recorded source context" not in export_comparison_markdown(comparison)
 
 
 def test_comparison_markdown_escapes_repository_controlled_text() -> None:

@@ -88,10 +88,13 @@ def test_snapshot_includes_all_criteria_and_distinguishes_stale_skipped_missing(
     assert export_html(state) == acceptance_html
 
 
-def test_snapshot_cites_both_conflicting_exact_head_runs(state, manifest_data):
+@pytest.mark.parametrize(("first", "second"), [("failed", "passed"), ("passed", "failed")])
+def test_snapshot_cites_both_conflicting_exact_head_runs(state, manifest_data, first, second):
+    manifest_data["runs"][1]["outcomes"]["filter"] = first
     manifest_data["runs"].extend([
-        _run("rerun", HEAD, filter="passed"),
-        _run("irrelevant", HEAD),
+        _run("rerun", HEAD, filter=second),
+        _run("irrelevant", HEAD, filter="skipped"),
+        _run("unrelated", OLD_HEAD, filter="failed"),
     ])
     snapshot = _build(state.bundle, manifest_data, source="configured-local")
     rendered = export_ci_status_snapshot_html(snapshot)
@@ -100,7 +103,12 @@ def test_snapshot_cites_both_conflicting_exact_head_runs(state, manifest_data):
     assert "Configured local folder" in rendered
     assert 'href="https://ci.example.invalid/runs/initial"' in rendered
     assert 'href="https://ci.example.invalid/runs/rerun"' in rendered
-    assert "irrelevant" not in rendered
+    assert "irrelevant" not in rendered and "unrelated" not in rendered
+    assert snapshot.criteria[0].tests[0].status == "unknown"
+    # Both the follow-up and the criterion must identify each side of the dispute.
+    assert rendered.count(f'href="#ci-run-1">[1] ({first.title()})</a>') == 2
+    assert rendered.count(f'href="#ci-run-3">[3] ({second.title()})</a>') == 2
+    assert '<a href="#ci-run-1">[1]</a>' in rendered  # independent skipped access test
 
 
 def test_offline_snapshot_has_a_deduplicated_ci_follow_up_with_cited_runs(state, manifest_data):

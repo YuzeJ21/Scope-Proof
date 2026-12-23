@@ -9,12 +9,14 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from scopeproof_core.gates.validation import validated_review_bundle
+from scopeproof_core.reviews.ci_history import HISTORY_GUIDANCE, attempt_history_gaps
 from scopeproof_core.reviews.ci_status import (
     CI_STATUS_LABELS,
     EXACT_HEAD_PATTERN,
     MAX_CI_STATUS_BYTES,
     CIFollowUpSummary,
     CIStatusManifest,
+    CIStatusRun,
     CIStatusRunReference,
     CITestStatus,
     CriterionCIStatus,
@@ -163,14 +165,29 @@ def build_ci_status_snapshot(
     )
 
 
-def _test_run_links(test: CITestStatus, run_numbers: dict[str, int]) -> str:
-    return ", ".join(
-        f'<a href="#ci-run-{run_numbers[run_id]}">[{run_numbers[run_id]}]</a>'
-        for run_id in test.run_ids
-    ) or "None"
+def ci_run_label(test: CITestStatus, run: CIStatusRun, *, number: int | None = None) -> str:
+    """Identify which side of a conflict a cited run reported for this test."""
+    label = run.run_id if number is None else f"[{number}]"
+    if test.status == "unknown" and test.run_ids:
+        return f"{label} ({CI_STATUS_LABELS[run.outcomes[test.test_id]]})"
+    return label
 
 
-def _follow_up_html(follow_up: CIFollowUpSummary, run_numbers: dict[str, int]) -> list[str]:
+_NumberedRuns = dict[str, tuple[int, CIStatusRun]]
+
+
+def _test_run_links(test: CITestStatus, runs: _NumberedRuns) -> str:
+    links = []
+    for run_id in test.run_ids:
+        number, run = runs[run_id]
+        label = ci_run_label(test, run, number=number)
+        links.append(f'<a href="#ci-run-{number}">{escape(label)}</a>')
+    return ", ".join(links) or "None"
+
+
+def _follow_up_html(
+    follow_up: CIFollowUpSummary, runs: _NumberedRuns, *, incomplete: bool,
+) -> list[str]:
     lines = ['<section aria-labelledby="ci-follow-up"><h2 id="ci-follow-up">CI follow-up</h2>']
     if follow_up.tests:
         lines.extend([
@@ -185,11 +202,13 @@ def _follow_up_html(follow_up: CIFollowUpSummary, run_numbers: dict[str, int]) -
             lines.append(
                 f"<tr><td><code>{escape(test.test_id)}</code></td><td>{criteria}</td>"
                 f'<td class="ci-status">{CI_STATUS_LABELS[test.status]}</td>'
-                f"<td>{escape(test.reason)}</td><td>{_test_run_links(test, run_numbers)}</td></tr>"
+                f"<td>{escape(test.reason)}</td><td>{_test_run_links(test, runs)}</td></tr>"
             )
         lines.append("</tbody></table></div>")
-    else:
+    elif not incomplete:
         lines.append("<p>All mapped CI tests reported a pass for this commit.</p>")
+    if incomplete:
+        lines.append(f"<p>{HISTORY_GUIDANCE}</p>")
     if follow_up.unmapped_criterion_ids:
         criteria = escape(", ".join(follow_up.unmapped_criterion_ids))
         lines.append(f"<p>No CI tests are mapped to {criteria}.</p>")
@@ -198,7 +217,7 @@ def _follow_up_html(follow_up: CIFollowUpSummary, run_numbers: dict[str, int]) -
 
 
 def _criterion_html(
-    criterion: CIStatusSnapshotCriterion, number: int, run_numbers: dict[str, int],
+    criterion: CIStatusSnapshotCriterion, number: int, runs: _NumberedRuns,
 ) -> list[str]:
     heading = f"criterion-{number}"
     lines = [
@@ -224,7 +243,7 @@ def _criterion_html(
         lines.append(
             f"<tr><td><code>{escape(test.test_id)}</code></td>"
             f'<td class="ci-status">{CI_STATUS_LABELS[test.status]}</td>'
-            f"<td>{escape(test.reason)}</td><td>{_test_run_links(test, run_numbers)}</td></tr>"
+            f"<td>{escape(test.reason)}</td><td>{_test_run_links(test, runs)}</td></tr>"
         )
     lines.extend(["</tbody></table></div>", "</section>"])
     return lines
@@ -233,6 +252,7 @@ def _criterion_html(
 def export_ci_status_snapshot_html(snapshot: CIStatusSnapshot) -> str:
     """Render a validated offline snapshot with no automatically loaded resources."""
     snapshot = CIStatusSnapshot.model_validate(snapshot.model_dump())
+    gaps = attempt_history_gaps(snapshot.manifest, snapshot.reviewed_head_sha)
     metadata = (
         ("Review ID", snapshot.review_id),
         ("Repository", snapshot.repository),
@@ -260,14 +280,23 @@ def export_ci_status_snapshot_html(snapshot: CIStatusSnapshot) -> str:
         "</style>",
         "</head><body><main>",
         f"<h1>{_TITLE}</h1><p>{_EVIDENCE_BOUNDARY}</p>",
+        *(
+            f"<p><strong>Incomplete attempt history</strong> · {escape(note)}</p>"
+            for note in gaps
+        ),
         "<dl>",
         *(f"<dt>{label}</dt><dd>{escape(value)}</dd>" for label, value in metadata),
         "</dl>",
     ]
-    run_numbers = {run.run_id: index for index, run in enumerate(snapshot.cited_runs, 1)}
-    lines.extend(_follow_up_html(summarize_ci_follow_up(snapshot.criteria), run_numbers))
+    by_id = {run.run_id: run for run in snapshot.manifest.runs}
+    runs = {
+        ref.run_id: (index, by_id[ref.run_id]) for index, ref in enumerate(snapshot.cited_runs, 1)
+    }
+    lines.extend(_follow_up_html(
+        summarize_ci_follow_up(snapshot.criteria), runs, incomplete=bool(gaps),
+    ))
     for index, criterion in enumerate(snapshot.criteria, 1):
-        lines.extend(_criterion_html(criterion, index, run_numbers))
+        lines.extend(_criterion_html(criterion, index, runs))
     lines.append('<section aria-labelledby="cited-runs"><h2 id="cited-runs">Cited CI runs</h2>')
     if snapshot.cited_runs:
         lines.append("<ol>")

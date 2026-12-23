@@ -16,7 +16,7 @@ import streamlit as st
 from apps.pilot.storage import workbench_store
 from apps.web.ci_discovery import render_linked_requirements
 from apps.web.ci_status import render_criterion_ci_status, retire_ci_snapshot_download
-from apps.web.dashboard import render_dashboard, render_intake_guide
+from apps.web.dashboard import CI_REVIEW_LINK, render_dashboard, render_intake_guide
 from apps.web.decision_context_comparison import render_decision_context_comparison
 from apps.web.deferred_exports import deferred_review_export, deferred_saved_comparison_export
 from apps.web.final_acceptance_comparison import render_final_acceptance_comparison
@@ -132,6 +132,7 @@ from scopeproof_core.presentation import (
     FINAL_ACCEPTANCE_BLOCKER_GUIDANCE,
     EvidenceStatus,
     candidate_selection_text,
+    comparison_candidate_label,
     criterion_coverage_rows,
     evidence_status_text,
     review_status_label,
@@ -516,6 +517,7 @@ def _review_state_fingerprint(state: ReviewState) -> str:
 def _clear_final_acceptance_note() -> None:
     st.session_state["final_acceptance_note"] = ""
     st.session_state.pop("final_acceptance_note_context", None)
+    st.session_state.pop("ci_advisory_before_note", None)
     st.session_state.pop("final_acceptance_export_expired", None)
 
 
@@ -1059,13 +1061,14 @@ def _render_decision_overview(
 
 
 def _render_comparison_reference(
-    label: str, reference: EvidenceReference | None
+    label: str, reference: EvidenceReference | None, *, show_context: bool = False,
 ) -> None:
     """Render one validated comparison reference without trusting its text as Markdown."""
 
     if reference is None:
         return
     st.markdown(f"**{label}**")
+    st.caption(comparison_candidate_label(reference))
     st.caption("Immutable location")
     st.code(
         f"{reference.file_path}:L{reference.line_start}-L{reference.line_end}"
@@ -1074,6 +1077,12 @@ def _render_comparison_reference(
     )
     st.caption("Candidate excerpt")
     st.code(reference.excerpt, language=None)
+    if show_context:
+        if reference.context_excerpt is None:
+            st.caption("No surrounding context was recorded.")
+        else:
+            st.caption("Recorded source context")
+            st.code(reference.context_excerpt, language=None)
     st.markdown(render_artifact_reference_markdown(reference.permalink))
 
 
@@ -1427,6 +1436,10 @@ acceptance_note_expired = has_pending_acceptance_note and (
 if acceptance_note_expired:
     _clear_final_acceptance_note()
     has_pending_acceptance_note = False
+if not has_pending_acceptance_note:
+    # The note callback runs before this render. Only its matching draft can keep
+    # the prior advisory when attachments become unavailable.
+    st.session_state.pop("ci_advisory_before_note", None)
 prepare_junit_withdrawal_context(current_review_state, st.session_state.get("selected_criterion"))
 prepare_junit_correction_context(current_review_state, st.session_state.get("selected_criterion"))
 has_pending_criteria_draft = _criteria_draft_pending(st.session_state["criteria"])
@@ -2817,9 +2830,13 @@ else:
                 )
                 st.caption(evidence_change.reason)
                 _render_comparison_reference(
-                    "Previous candidate", evidence_change.previous
+                    "Previous candidate", evidence_change.previous,
+                    show_context=evidence_change.context_changed,
                 )
-                _render_comparison_reference("Current candidate", evidence_change.current)
+                _render_comparison_reference(
+                    "Current candidate", evidence_change.current,
+                    show_context=evidence_change.context_changed,
+                )
         if unchanged_evidence:
             with st.expander(
                 f"Unchanged candidates ({len(unchanged_evidence)})",
@@ -2850,6 +2867,16 @@ else:
                         f"{_status_label(junit_change.kind.value)}"
                     )
                     st.code(junit_change.artifact_sha256)
+                    transitions = junit_change.active_mapping_changes()
+                    if transitions is None:
+                        st.caption("Cannot compare active mappings without import status.")
+                    elif transitions:
+                        st.caption("Active JUnit mapping changes · Previous → Current")
+                        for transition in transitions:
+                            st.text(
+                                f"{transition.previous} → {transition.current} · "
+                                + ", ".join(transition.case_ids)
+                            )
                     for label, reference in (
                         ("Previous import", junit_change.previous),
                         ("Current import", junit_change.current),
@@ -2957,6 +2984,16 @@ else:
         unresolved_ids=unresolved_ids,
         blocking_ids=blocking_criteria,
     )
+    # Criterion IDs repeat across reviews. Reset the view before rendering
+    # its widgets so a previous selection or filter cannot hide the next blocker.
+    previous_criterion_detail_target = st.session_state.get("criterion_detail_form_target")
+    if (
+        previous_criterion_detail_target is not None
+        and previous_criterion_detail_target[0] != bundle.review.review_id
+    ):
+        _clear_matrix_view()
+        st.session_state.pop("selected_criterion", None)
+        overview_selection_to_restore = None
     recorded_decisions = len(bundle.criteria) - len(unresolved_ids)
     st.markdown("### Decision progress")
     st.caption(
@@ -3034,9 +3071,6 @@ else:
         review_state.review.head_sha,
         review_state.criteria_revision.number,
         selected_id,
-    )
-    previous_criterion_detail_target = st.session_state.get(
-        "criterion_detail_form_target"
     )
     criterion_detail_target_changed_with_draft = (
         previous_criterion_detail_target is not None
@@ -4112,6 +4146,7 @@ else:
     )
 
     st.markdown("### Final review acceptance")
+    acceptance_ci_notice = st.empty()
     st.caption(
         "This records a review-level acceptance event. It does not resolve individual criteria "
         "or override the deterministic gate. Review every criterion and its evidence before "
@@ -4351,7 +4386,7 @@ else:
                     "E4 requires explicit human acceptance for the reviewed commit."
                 )
         st.markdown("### Verification")
-        ci_statuses = render_criterion_ci_status(
+        ci_view = render_criterion_ci_status(
             bundle,
             available=not review_truth_conflict,
             prepare_download=(
@@ -4361,9 +4396,30 @@ else:
             ),
             review_saved=expected_export_fingerprint is not None,
         )
+        ci_advisory = ci_view.review_advisory if ci_view else ""
+        prior_context, prior_notice = st.session_state.get("ci_advisory_before_note", (None, ""))
+        paused_notice = (
+            prior_notice if has_pending_acceptance_note and prior_context == acceptance_note_context
+            and ci_view is None and not review_truth_conflict else ""
+        )
+        if ci_advisory:
+            if not has_pending_current_review and not record_blocked:
+                st.session_state["ci_advisory_before_note"] = (
+                    (review_fingerprint, decision_reviewer.strip()), ci_advisory,
+                )
+            acceptance_ci_notice.warning(
+                f"{ci_advisory} {CI_REVIEW_LINK} and check the cited runs. "
+                "Supplied results leave the gate and recorded decisions unchanged."
+            )
+        elif paused_notice:
+            acceptance_ci_notice.warning(
+                f"CI shown when this note opened · {paused_notice} "
+                "The earlier results are unavailable while you edit this note. "
+                "To inspect them again, copy your draft, clear the note and reattach the CI input."
+            )
         with review_header:
             render_dashboard(
-                bundle, statuses=ci_statuses, comparison=comparison,
+                bundle, ci_view=ci_view, comparison=comparison,
                 pending=has_pending_current_review, conflict=review_truth_conflict,
                 unresolved=unresolved_ids, blockers=overview_blocker_ids,
             )
@@ -4394,7 +4450,9 @@ else:
         if bundle.gate.reason_codes:
             labels = [_status_label(code) for code in bundle.gate.reason_codes]
             st.write("Gate reasons: " + " · ".join(labels))
-        guidance = gate_guidance(bundle.gate)
+        guidance = gate_guidance(
+            bundle.gate, include_final_acceptance=not (ci_advisory or paused_notice),
+        )
         if guidance:
             st.markdown("### What to do next")
             for message in guidance:
@@ -4404,6 +4462,12 @@ else:
                 "[Review next unresolved criterion]"
                 f"(#review-{unresolved_ids[0].lower()})"
             )
+        elif paused_notice:
+            st.markdown(
+                "[Review the earlier CI warning beside your note](#final-review-acceptance)."
+            )
+        elif ci_advisory:
+            st.markdown(f"{CI_REVIEW_LINK} · {ci_advisory}")
         elif final_acceptance_eligible and not record_blocked and not review_truth_conflict:
             st.markdown(
                 "[Record final acceptance after reviewing every criterion]"

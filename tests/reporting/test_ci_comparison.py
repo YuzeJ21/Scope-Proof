@@ -155,14 +155,21 @@ def test_follow_up_requests_mapping_only_for_current_gaps():
     assert "Confirm test mappings for AC-03." in summary()
 
 
-def test_first_failure_resolution_and_conflict_stay_distinct():
+def test_same_commit_replacement_does_not_call_a_disagreement_resolved():
     state, current, _, before, _ = ci_comparison_inputs()
     current.runs[-1].outcomes.update(category_filter="passed", csv_header="failed")
     html = export_ci_comparison_html(
         compare_ci_status(state.bundle, before, current.model_dump_json().encode())
     )
     assert "Outcome changes 2" in html
-    assert "New failures 1" in html and "Resolved failures 1" in html
+    assert "New failures 1" in html and "Failed to passed 1 (unverified)" in html
+    assert "Resolved failure" not in html
+    assert "Pass after failure · Verify both reports" in html
+    panel = html.split("<h3>Conflicting results on the reviewed commit</h3>")[1].split("</ul>")[0]
+    assert "<code>category_filter</code> · AC-01 · Previous · <strong>Failed</strong>" in panel
+    assert "<code>category_filter</code> · AC-01 · Current · <strong>Passed</strong>" in panel
+    assert 'href="#previous-run-2">B</a>' in panel and 'href="#current-run-2">B</a>' in panel
+    assert "row_entitlement" not in panel and ">A</a>" not in panel
     assert "Retained failures 0" in html and "Skipped 1" in html
     current.runs.append(current.runs[-1].model_copy(update={
         "run_id": "conflict", "outcomes": {"category_filter": "failed"},
@@ -170,7 +177,7 @@ def test_first_failure_resolution_and_conflict_stay_distinct():
     html = export_ci_comparison_html(
         compare_ci_status(state.bundle, before, current.model_dump_json().encode())
     )
-    assert "Resolved failures 0" in html and "Conflicts 1" in html
+    assert "Failed to passed 0" in html and "Current conflicts 1 · Across both inputs 2" in html
     assert "Unknown 1" in html and "Exact-build results conflict" in html
 
 
@@ -202,3 +209,410 @@ def test_grouped_requirement_handoff_keeps_wording_once_and_retains_run_links():
         assert report.count(f'id="{link}"') == 1
     assert export_ci_comparison_html(value, group_by_requirement=True) == report
     assert "Recorded final acceptance (unchanged): <strong>No</strong>" in report
+
+
+def test_grouped_handoff_flags_passing_tests_with_outstanding_review_and_evidence():
+    value = comparison()
+    report = export_ci_comparison_html(value, group_by_requirement=True)
+    header = report.split("<h3>AC-03</h3>")[1].split("</section>")[0]
+    assert "Current · Passed" in header
+    assert "Awaiting decision" in header and "Blocking" in header
+    assert "Evidence gap" in header and "E3" in header
+    assert "3 awaiting a decision" in report
+    assert "Check the passing result against the missing evidence" in header
+    assert "Awaiting decision" not in export_ci_comparison_html(value)
+
+
+@pytest.mark.parametrize(("decision", "result", "next_step"), [
+    ("accepted", "Accepted", "Recheck the saved decision against the reported failure"),
+    ("accepted_exception", "Accepted exception", "Review the exception"),
+    ("not_in_scope", "Not in scope", "Check the recorded scope"),
+    ("change_required", "Change required", "Verify the requested change"),
+    ("rejected_finding", "Rejected finding", "Find alternative evidence"),
+])
+def test_grouped_handoff_keeps_decision_and_test_result_independent_and_private(
+    decision, result, next_step,
+):
+    from scopeproof_core.gates.evaluator import evaluate_gate
+    from scopeproof_core.schemas.models import HumanDecision, HumanResolution
+
+    state, _, _, before, after = ci_comparison_inputs()
+    bundle = state.bundle.model_copy(deep=True)
+    bundle.resolutions = [HumanResolution(
+        criterion_id="AC-02", decision=HumanDecision(decision),
+        reviewer="Private Reviewer", comment="Private notes",
+    )]
+    bundle.gate = evaluate_gate(
+        bundle.review, bundle.criteria, bundle.findings, bundle.resolutions,
+        bundle.evidence, bundle.file_scope_decisions,
+    )
+    value = compare_ci_status(bundle, before, after)
+    report = export_ci_comparison_html(value, group_by_requirement=True)
+    assert "2 awaiting a decision" in report
+    row = report.split("<h3>AC-02</h3>")[1].split("<h3>AC-03</h3>")[0]
+    assert result in row and next_step in row
+    assert "Current · Failed" in row and ">B-targeted</a>" in row
+    assert "Private Reviewer" not in report and "Private notes" not in report
+    assert value.bundle == bundle and not bundle.review.final_acceptance
+
+
+@pytest.mark.parametrize("github", [False, True])
+def test_missing_attempt_warning_survives_reopening_and_ignores_other_commits(github):
+    from scopeproof_core.reporting.ci_snapshot import export_ci_status_snapshot_html
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation, load_ci_continuation
+
+    state, current, _, before, _ = ci_comparison_inputs()
+    old, active = current.runs
+
+    def attempt(run, number):
+        name = f"supplied-{number}" if github else f"77/attempts/{number}"
+        base = "github.com/constructed/export/actions" if github else "example.org"
+        return run.model_copy(update={
+            "run_id": name, "source_url": f"https://{base}/runs/77/attempts/{number}",
+            "outcomes": dict.fromkeys(run.outcomes, "passed"),
+        })
+
+    current.runs = [attempt(active, 5), attempt(old, 2), attempt(active, 1), attempt(active, 4)]
+    value = compare_ci_status(state.bundle, before, current.model_dump_json().encode())
+    original = export_ci_continuation(value)
+    resumed = load_ci_continuation(state.bundle, original.encode())
+    warning = "Run 77 is missing attempts 2 through 3 for this commit."
+    assert warning in export_ci_status_snapshot_html(value.current_snapshot)
+    for grouped in (True, False):
+        html = export_ci_comparison_html(resumed, group_by_requirement=grouped)
+        assert warning in html.split("<details>")[0]
+        assert "Recorded final acceptance (unchanged): <strong>No</strong>" in html
+    assert export_ci_continuation(resumed) == original
+
+
+def test_complete_attempts_and_opaque_run_names_do_not_imply_gaps():
+    state, current, _, before, _ = ci_comparison_inputs()
+    active = current.runs[-1]
+    current.runs = [
+        active.model_copy(update={"run_id": name})
+        for name in ("run-3", "job/attempts/2", "job/attempts/1")
+    ]
+    report = compare_ci_status(state.bundle, before, current.model_dump_json().encode())
+    assert "Incomplete attempt history" not in export_ci_comparison_html(report)
+
+
+def test_sparse_large_attempt_uses_a_bounded_range_in_the_previous_context():
+    state, previous, _, _, after = ci_comparison_inputs()
+    previous.runs[-1].run_id = "77/attempts/999999"
+    report = compare_ci_status(state.bundle, previous.model_dump_json().encode(), after)
+    html = export_ci_comparison_html(report)
+    assert "Previous · Run 77 is missing attempts 1 through 999998 for this commit." in html
+    assert len(html) < 20_000
+
+
+def test_grouped_comparison_keeps_a_replaced_failure_visible_with_a_passing_current_file():
+    state, current, _, before, _ = ci_comparison_inputs()
+    current.runs[-1].outcomes = {test: "passed" for test in current.runs[-1].outcomes}
+    current.runs[-1].run_id = "new"
+    current.runs[-1].source_url = "https://ci.example.org/run/new"
+    value = compare_ci_status(state.bundle, before, current.model_dump_json().encode())
+    html = export_ci_comparison_html(value, group_by_requirement=True)
+    assert "All mapped current tests report a pass" not in html
+    assert 'href="#requirement-AC-01">AC-01</a>' in html
+    assert 'href="#requirement-AC-02"' not in html
+    assert "EV-AC-01-01" not in html
+    first = html.split("<h3>AC-01</h3>")[1].split("<h3>AC-02</h3>")[0]
+    assert "Current · Passed" in first and "Reconcile conflicting results" in first
+    for link in re.findall(r'href="#([^"]+)"', html):
+        assert f'id="{link}"' in html
+    assert "Recorded final acceptance (unchanged): <strong>No</strong>" in html
+
+
+@pytest.mark.parametrize(("mode", "reason"), [
+    ("removed", "Mapping removed"),
+    ("skipped", "Explicitly skipped"),
+    ("different_commit", "Different commit only"),
+    ("omitted", "No result supplied"),
+])
+def test_missing_retest_preserves_earlier_failure_and_cites_both_inputs(mode, reason):
+    state, current, _, before, _ = ci_comparison_inputs()
+    old, active = current.runs
+    active.outcomes = {"row_entitlement": "passed", "csv_header": "passed"}
+    if mode != "different_commit":
+        current.runs = [active]
+    if mode == "removed":
+        del current.expected_tests["AC-01"]
+    elif mode == "skipped":
+        active.outcomes["category_filter"] = "skipped"
+    pair = compare_ci_status(state.bundle, before, current.model_dump_json().encode())
+    gaps = [r for r in pair.test_changes() if r.missing_retest]
+    assert [(r.test_id, r.missing_retest) for r in gaps] == [("category_filter", reason)]
+    assert not pair.conflicting_observations()
+    html = export_ci_comparison_html(pair, group_by_requirement=True)
+    section = html.split("<h3>Earlier failures without a current result</h3>")[1].split("</ul>")[0]
+    assert f"Current · {reason}" in section
+    assert '<code>category_filter</code> · AC-01 · Previous failure' in section
+    assert 'href="#previous-run-2">B</a>' in section
+    if mode == "different_commit":
+        assert f'href="#current-run-1">{old.run_id}</a>' in section
+    if mode == "skipped":
+        assert 'href="#current-run-2">B</a>' in section
+    assert "Follow up the earlier failure" in html
+    assert "All mapped current tests report a pass" not in html
+    assert "Recorded final acceptance (unchanged): <strong>No</strong>" in html
+
+
+def _accept_header(bundle):
+    from scopeproof_core.gates.evaluator import evaluate_gate
+    from scopeproof_core.schemas.models import HumanDecision, HumanResolution
+
+    bundle.resolutions = [HumanResolution(
+        criterion_id="AC-03", decision=HumanDecision.ACCEPTED,
+        reviewer="Private Reviewer", comment="Private notes",
+    )]
+    bundle.gate = evaluate_gate(
+        bundle.review, bundle.criteria, bundle.findings, bundle.resolutions,
+        bundle.evidence, bundle.file_scope_decisions,
+    )
+
+
+def test_shared_test_loss_requires_rechecking_only_the_affected_acceptance():
+    from scopeproof_core.reporting.ci_comparison import requirement_reviews
+
+    state, previous, _, current, _ = ci_comparison_inputs()
+    bundle = state.bundle
+    _accept_header(bundle)
+    original = bundle.model_dump_json()
+    previous.expected_tests["AC-03"].append("category_filter")
+    shared = previous.model_dump_json().encode()
+    pair = compare_ci_status(bundle, shared, current)
+    rows = {row.criterion_id: row for row in requirement_reviews(pair)}
+    assert rows["AC-03"].reported_ci == "Passed"
+    assert rows["AC-03"].recheck and rows["AC-03"].decision == "Accepted"
+    assert "Review the removal of category_filter." in rows["AC-03"].next_action
+    assert "Review the removal" not in rows["AC-01"].next_action
+    assert not any(row.missing_retest for row in pair.test_changes())
+    for grouped in (False, True):
+        html = export_ci_comparison_html(pair, group_by_requirement=grouped)
+        summary = html.split("<details>")[0]
+        assert "Review removed test mappings for AC-03." in summary
+        assert "Earlier failures without a current result" not in html
+        assert "Private notes" not in html
+        if grouped:
+            assert "1 prior acceptances or verifications to recheck" in html
+            assert "Review the removal of category_filter." in html
+    reverse = compare_ci_status(bundle, current, shared)
+    assert "Review removed test mappings" not in export_ci_comparison_html(reverse)
+    assert bundle.model_dump_json() == original
+
+
+def test_missing_attempt_qualifies_an_otherwise_passing_handoff():
+    from scopeproof_core.reporting.ci_snapshot import export_ci_status_snapshot_html
+
+    state, first, _, _, _ = ci_comparison_inputs()
+    active = first.runs[-1]
+    active.outcomes = dict.fromkeys(active.outcomes, "passed")
+    active.run_id = "71/attempts/1"
+    first.runs = [active]
+    original = first.model_dump_json().encode()
+    retry = active.model_copy(update={
+        "run_id": "71/attempts/3", "source_url": "https://ci.example.invalid/third",
+    })
+    first.runs.append(retry)
+    pair = compare_ci_status(state.bundle, original, first.model_dump_json().encode())
+    guidance = "Check the missing attempt reports before relying on a pass."
+    for html in (
+        export_ci_status_snapshot_html(pair.current_snapshot),
+        export_ci_comparison_html(pair),
+        export_ci_comparison_html(pair, group_by_requirement=True),
+    ):
+        assert "Run 71 is missing attempt 2" in html and guidance in html
+        assert "All mapped" not in html
+        assert "Passed" in html
+    assert all(row.current.status == "passed" for row in pair.test_changes())
+    assert not pair.bundle.review.final_acceptance
+    first.runs.insert(1, active.model_copy(update={
+        "run_id": "71/attempts/2", "source_url": "https://ci.example.invalid/second",
+    }))
+    complete = compare_ci_status(state.bundle, original, first.model_dump_json().encode())
+    html = export_ci_comparison_html(complete)
+    assert "All mapped current tests report a pass" in html and guidance not in html
+
+
+def test_only_requirements_citing_an_incomplete_run_need_history_review():
+    from scopeproof_core.reporting.ci_comparison import requirement_reviews
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation, load_ci_continuation
+
+    state, current, _, _, _ = ci_comparison_inputs()
+    bundle = state.bundle
+    _accept_header(bundle)
+    original = bundle.model_dump_json()
+    stale, active = current.runs
+    active.outcomes = {"category_filter": "passed", "row_entitlement": "passed"}
+
+    def attempt(run, number, **outcomes):
+        return run.model_copy(update={
+            "run_id": f"report-{number}",
+            "source_url": f"https://github.com/constructed/export/actions/runs/71/attempts/{number}",
+            "outcomes": outcomes,
+        })
+
+    current.runs = [active, attempt(active, 1, csv_header="passed")]
+    before = current.model_dump_json().encode()
+    current.runs.extend([
+        attempt(stale, 2, csv_header="passed"),
+        attempt(active, 3, csv_header="passed"),
+    ])
+    pair = compare_ci_status(bundle, before, current.model_dump_json().encode())
+    saved = export_ci_continuation(pair).encode()
+    reopened = load_ci_continuation(bundle, saved)
+    rows = {row.criterion_id: row for row in requirement_reviews(reopened)}
+    notice = "Run 71 is missing attempt 2 for this commit."
+    assert rows["AC-03"].reported_ci == "Passed"
+    assert rows["AC-03"].decision == "Accepted" and rows["AC-03"].recheck
+    assert notice in rows["AC-03"].next_action
+    assert all(not rows[cid].recheck and notice not in rows[cid].next_action
+               for cid in ("AC-01", "AC-02"))
+    html = export_ci_comparison_html(reopened, group_by_requirement=True)
+    assert "1 prior acceptances or verifications to recheck" in html
+    assert notice in html.split("<h3>AC-03</h3>")[1]
+    assert export_ci_continuation(reopened).encode() == saved
+
+    current.runs[-2] = attempt(active, 2, csv_header="passed")
+    complete = compare_ci_status(bundle, before, current.model_dump_json().encode())
+    assert all(not row.recheck and notice not in row.next_action
+               for row in requirement_reviews(complete))
+    assert bundle.model_dump_json() == original
+
+
+@pytest.mark.parametrize("case", [
+    "filled", "disputed", "truncated", "changed", "unrelated", "empty", "reused_source",
+])
+def test_previous_gap_requires_retained_originals_and_a_distinct_result(case):
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation, load_ci_continuation
+
+    state, source, _, _, _ = ci_comparison_inputs()
+    active = source.runs[-1]
+
+    def attempt(number, workflow="77"):
+        return active.model_copy(update={
+            "run_id": f"{workflow}/attempts/{number}",
+            "source_url": f"https://ci.example.org/{workflow}/{number}",
+            "outcomes": dict.fromkeys(active.outcomes, "passed"),
+        })
+
+    def payload(*runs):
+        return source.model_copy(update={"runs": list(runs)}).model_dump_json().encode()
+
+    one, two, three = (attempt(n) for n in (1, 2, 3))
+    previous = payload(one, three)
+    current = [three, two, one]
+    if case == "truncated":
+        current = [one]
+    elif case == "unrelated":
+        current = [attempt(n, "88") for n in (1, 2, 3)]
+    elif case == "changed":
+        three.source_url += "/replacement"
+    elif case == "empty":
+        two.outcomes = {}
+    elif case == "reused_source":
+        two.source_url = one.source_url
+    elif case == "disputed":
+        two.outcomes["csv_header"] = "failed"
+
+    pair = compare_ci_status(state.bundle, previous, payload(*current))
+    saved = export_ci_continuation(pair).encode()
+    restored = load_ci_continuation(state.bundle, saved)
+    for grouped in (False, True):
+        html = export_ci_comparison_html(restored, group_by_requirement=grouped)
+        assert "Previous · Run 77 is missing attempt 2 for this commit." in html
+        assert ("All mapped current tests report a pass" in html) == (case == "filled")
+        if case in {"filled", "disputed"}:
+            assert "The current input fills the earlier gaps" in html
+            assert "Earlier gap filled" in html and "Incomplete attempt history" not in html
+            assert "Check the missing attempt reports" not in html
+        elif case == "empty":
+            assert "Run 77 has no reported results for attempt 2 on this commit." in html
+            assert "Earlier gap filled" not in html
+        else:
+            assert "The earlier gaps remain unconfirmed" in html
+        if case == "disputed":
+            assert "Conflicting results on the reviewed commit" in html
+    assert export_ci_continuation(restored).encode() == saved
+
+
+def test_only_the_acceptance_linked_to_dropped_attempts_stays_flagged_after_partial_recovery():
+    from scopeproof_core.reporting.ci_comparison import requirement_reviews
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation, load_ci_continuation
+
+    state, source, _, _, _ = ci_comparison_inputs()
+    _accept_header(state.bundle)
+    before = state.bundle.model_dump_json()
+    active = source.runs[-1]
+
+    def attempt(workflow, number, test):
+        return active.model_copy(update={
+            "run_id": f"{workflow}/attempts/{number}",
+            "source_url": f"https://ci.example.org/{workflow}/{number}",
+            "outcomes": {test: "passed"},
+        })
+
+    def payload(*runs):
+        return source.model_copy(update={"runs": list(runs)}).model_dump_json().encode()
+
+    header = [attempt("header", n, "csv_header") for n in (1, 2, 3)]
+    rows = [attempt("rows", n, "row_entitlement") for n in (1, 2, 3)]
+    category = attempt("category", 1, "category_filter")
+    old = payload(header[0], header[2], rows[0], rows[2], category)
+    replacement = payload(header[0], *rows, category)
+    pair = compare_ci_status(state.bundle, old, replacement)
+    saved = export_ci_continuation(pair).encode()
+    reopened = load_ci_continuation(state.bundle, saved)
+    results = {r.criterion_id: r for r in requirement_reviews(reopened)}
+    assert results["AC-03"].reported_ci == "Passed"
+    assert results["AC-03"].decision == "Accepted" and results["AC-03"].recheck
+    notice = "Previous · Run header is missing attempt 2 for this commit."
+    assert notice in results["AC-03"].next_action
+    assert all("Previous ·" not in results[cid].next_action for cid in ("AC-01", "AC-02"))
+    grouped = export_ci_comparison_html(reopened, group_by_requirement=True)
+    assert "1 prior acceptances or verifications to recheck" in grouped
+    assert notice in grouped.split("<h3>AC-03</h3>")[1]
+    assert export_ci_continuation(reopened).encode() == saved
+
+    repaired = compare_ci_status(state.bundle, old, payload(*header, *rows, category))
+    assert not any(r.recheck for r in requirement_reviews(repaired))
+    assert state.bundle.model_dump_json() == before
+
+
+def test_empty_numbered_attempt_does_not_complete_a_passing_snapshot_or_handoff():
+    from scopeproof_core.reporting.ci_comparison import requirement_reviews
+    from scopeproof_core.reporting.ci_snapshot import export_ci_status_snapshot_html
+
+    state, source, _, _, _ = ci_comparison_inputs()
+    _accept_header(state.bundle)
+    stale, active = source.runs
+    active.outcomes = {"category_filter": "passed", "row_entitlement": "passed"}
+
+    def attempt(run, number, outcomes):
+        return run.model_copy(update={
+            "run_id": f"77/attempts/{number}", "source_url": f"https://ci.example.org/77/{number}",
+            "outcomes": outcomes,
+        })
+
+    source.runs = [active, attempt(active, 1, {"csv_header": "passed"})]
+    original = source.model_dump_json().encode()
+    source.runs.extend([
+        attempt(active, 2, {}), attempt(active, 3, {"csv_header": "passed"}), attempt(stale, 4, {}),
+    ])
+    pair = compare_ci_status(state.bundle, original, source.model_dump_json().encode())
+    notice = "Run 77 has no reported results for attempt 2 on this commit."
+    for html in (
+        export_ci_status_snapshot_html(pair.current_snapshot),
+        export_ci_comparison_html(pair, group_by_requirement=True),
+    ):
+        assert notice in html and "All mapped" not in html
+    rows = {r.criterion_id: r for r in requirement_reviews(pair)}
+    assert rows["AC-03"].reported_ci == "Passed" and rows["AC-03"].recheck
+    assert notice in rows["AC-03"].next_action
+    assert all(notice not in rows[cid].next_action for cid in ("AC-01", "AC-02"))
+
+    source.runs[2].outcomes = {"csv_header": "skipped"}
+    repaired = compare_ci_status(state.bundle, original, source.model_dump_json().encode())
+    snapshot = export_ci_status_snapshot_html(repaired.current_snapshot)
+    assert "no reported results" not in snapshot and "All mapped CI tests" in snapshot
+    assert not any(row.recheck for row in requirement_reviews(repaired))
