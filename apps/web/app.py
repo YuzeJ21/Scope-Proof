@@ -1430,6 +1430,18 @@ if criteria_authoring_reset_keys:
     _clear_criteria_authoring_drafts(criteria_authoring_reset_keys)
 if st.session_state.pop("requirements_draft_reset_pending", False):
     _clear_requirements_draft()
+if (
+    not st.session_state["criteria"]
+    and not st.session_state["source_text"]
+    and st.session_state.get("criteria_source_reference")
+    and not st.session_state.get("requirements_input", "").strip()
+):
+    # Erasing an unprepared issue and discarding it both release its attribution.
+    st.session_state["requirements_input"] = ""
+    st.session_state["criteria_source_draft"] = None
+    for field in ("criteria_source_reference", "criteria_source_revision",
+                  "criteria_source_confirmer"):
+        st.session_state.pop(field, None)
 
 configured_storage = getenv(WORKBENCH_STORAGE_ENV)
 storage_directory = (
@@ -2221,12 +2233,6 @@ if has_pending_requirements_draft and st.button(
     "Discard unprepared requirements changes",
     key="discard_requirements_draft",
 ):
-    if not st.session_state["criteria"] and not st.session_state["source_text"]:
-        # The copied issue has no prepared requirements to restore its source to.
-        st.session_state["criteria_source_draft"] = None
-        for field in ("criteria_source_reference", "criteria_source_revision",
-                      "criteria_source_confirmer"):
-            st.session_state.pop(field, None)
     st.session_state["requirements_draft_reset_pending"] = True
     st.session_state["requirements_draft_discard_notice"] = (
         "Unprepared requirements changes discarded without changing the review."

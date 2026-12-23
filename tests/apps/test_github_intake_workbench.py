@@ -40,6 +40,11 @@ def test_full_workbench_copies_issue_source_but_requires_preparation_and_confirm
         assert app.button(key="confirm_criteria").disabled
         assert not app.session_state["criteria_confirmed"]
 
+        app.text_area(key="requirements_input").set_value("").run()
+        app.button(key="discard_requirements_draft").click().run()
+        assert app.text_area(key="requirements_input").value == ISSUE["body"]
+        assert app.text_input(key="criteria_source_reference").value.endswith("/issues/12")
+        assert app.text_input(key="criteria_source_revision").value == ISSUE["updated_at"]
         app.text_input(key="criteria_source_confirmer").set_value("Fixture reviewer").run()
         app.button(key="confirm_criteria").click().run()
         assert not app.exception
@@ -186,7 +191,8 @@ def test_issue_revision_does_not_replace_empty_older_or_unrelated_sources():
             assert app.text_area(key="requirements_input").value == issue.body
 
 
-def test_discarding_unprepared_issue_releases_its_source_before_manual_entry():
+@pytest.mark.parametrize("replacement", [None, "", " \n "], ids=["discard", "erase", "blank"])
+def test_discarding_unprepared_issue_releases_its_source_before_manual_entry(replacement):
     from tests.apps.test_streamlit_app import new_app
 
     app = new_app()
@@ -197,7 +203,10 @@ def test_discarding_unprepared_issue_releases_its_source_before_manual_entry():
         next(b for b in app.button if b.label == "Read public issue").click().run()
         next(b for b in app.button if b.label.startswith("Use description")).click().run()
         assert app.text_area(key="requirements_input").value == issue.body
-        app.button(key="discard_requirements_draft").click().run()
+        if replacement is None:
+            app.button(key="discard_requirements_draft").click().run()
+        else:
+            app.text_area(key="requirements_input").set_value(replacement).run()
         assert not app.exception
         assert not app.text_area(key="requirements_input").value
         assert any(b.label.startswith("Use description") for b in app.button)
