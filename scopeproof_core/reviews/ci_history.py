@@ -13,6 +13,8 @@ from scopeproof_core.reviews.ci_status import CIStatusManifest, CIStatusRun, git
 
 HISTORY_GUIDANCE = "Check the missing attempt reports before relying on a pass."
 
+SOURCE_GUIDANCE = "Supply a distinct source link for each attempt before relying on a pass."
+
 _PREPARED_ID = re.compile(r"(.+)/attempts/([1-9][0-9]{0,5})")
 
 
@@ -70,16 +72,51 @@ def attempt_history_gaps(manifest: CIStatusManifest, reviewed_head: str) -> tupl
     return tuple(dict.fromkeys(gaps_by_run_id(manifest, reviewed_head).values()))
 
 
+def reused_sources_by_run_id(manifest: CIStatusManifest, reviewed_head: str) -> dict[str, str]:
+    """Qualify numbered workflows whose attempts share a link on the reviewed commit."""
+    runs = [run for run in manifest.runs if run.head_sha == reviewed_head]
+    counts = Counter(run.source_url for run in runs)
+    workflows: dict[tuple[str, str], list[str]] = defaultdict(list)
+    repeated: dict[tuple[str, str], set[int]] = defaultdict(set)
+    for run in runs:
+        if identity := numbered_attempt(run):
+            key, number = identity
+            workflows[key].append(run.run_id)
+            if counts[run.source_url] > 1:
+                repeated[key].add(number)
+
+    notices = {}
+    for key, attempts in sorted(repeated.items()):
+        numbers = ", ".join(map(str, sorted(attempts)))
+        noun = "attempt" if len(attempts) == 1 else "attempts"
+        note = f"Run {key[1]} reuses a source link for {noun} {numbers}."
+        notices.update(dict.fromkeys(workflows[key], note))
+    return notices
+
+
 class AttemptHistory(BaseModel, frozen=True):
+    source_warnings: tuple[str, ...] = ()
     gaps: tuple[str, ...] = ()
     recovery: Literal["filled", "unconfirmed"] | None = None
 
+    @classmethod
+    def for_manifest(cls, manifest: CIStatusManifest, head: str) -> AttemptHistory:
+        sources = reused_sources_by_run_id(manifest, head)
+        return cls(
+            gaps=attempt_history_gaps(manifest, head),
+            source_warnings=tuple(dict.fromkeys(sources.values())),
+        )
+
     @property
     def needs_review(self) -> bool:
-        return bool(self.gaps) and self.recovery != "filled"
+        return bool(self.source_warnings) or (bool(self.gaps) and self.recovery != "filled")
 
     @property
     def guidance(self) -> str:
+        source = SOURCE_GUIDANCE if self.source_warnings else ""
+        return " ".join(filter(None, (self._gap_guidance(), source)))
+
+    def _gap_guidance(self) -> str:
         if self.recovery == "filled":
             return (
                 "The current input fills the earlier gaps and retains the original attempts "
@@ -126,16 +163,19 @@ def comparison_history(
     previous: CIStatusManifest, current: CIStatusManifest, reviewed_head: str,
 ) -> AttemptHistory:
     before = attempt_history_gaps(previous, reviewed_head)
-    after = attempt_history_gaps(current, reviewed_head)
+    history = AttemptHistory.for_manifest(current, reviewed_head)
+    after = history.gaps
     if before == after:
-        return AttemptHistory(gaps=tuple("Both inputs · " + note for note in before))
+        gaps = tuple("Both inputs · " + note for note in before)
+        return history.model_copy(update={"gaps": gaps})
     gaps = tuple("Previous · " + note for note in before) + tuple(
         "Current · " + note for note in after
     )
-    if after:
-        return AttemptHistory(gaps=gaps)
-    unresolved = unconfirmed_previous_gaps(previous, current, reviewed_head)
-    return AttemptHistory(gaps=gaps, recovery="unconfirmed" if unresolved else "filled")
+    recovery = None
+    if not after:
+        unresolved = unconfirmed_previous_gaps(previous, current, reviewed_head)
+        recovery = "unconfirmed" if unresolved else "filled"
+    return AttemptHistory(gaps=gaps, recovery=recovery, source_warnings=history.source_warnings)
 
 
 def comparison_history_gaps(

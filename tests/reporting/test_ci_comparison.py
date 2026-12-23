@@ -289,7 +289,7 @@ def test_complete_attempts_and_opaque_run_names_do_not_imply_gaps():
     state, current, _, before, _ = ci_comparison_inputs()
     active = current.runs[-1]
     current.runs = [
-        active.model_copy(update={"run_id": name})
+        active.model_copy(update={"run_id": name, "source_url": f"https://ci.example.org/{name}"})
         for name in ("run-3", "job/attempts/2", "job/attempts/1")
     ]
     report = compare_ci_status(state.bundle, before, current.model_dump_json().encode())
@@ -616,3 +616,46 @@ def test_empty_numbered_attempt_does_not_complete_a_passing_snapshot_or_handoff(
     snapshot = export_ci_status_snapshot_html(repaired.current_snapshot)
     assert "no reported results" not in snapshot and "All mapped CI tests" in snapshot
     assert not any(row.recheck for row in requirement_reviews(repaired))
+
+
+def test_repeated_attempt_link_qualifies_only_its_workflow_after_reopening():
+    from scopeproof_core.reporting.ci_comparison import requirement_reviews
+    from scopeproof_core.reporting.ci_snapshot import export_ci_status_snapshot_html
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation, load_ci_continuation
+
+    state, source, _, _, _ = ci_comparison_inputs()
+    _accept_header(state.bundle)
+    unchanged = state.bundle.model_dump_json()
+    stale, active = source.runs
+    active.outcomes = {"category_filter": "passed", "row_entitlement": "passed"}
+    one = active.model_copy(update={
+        "run_id": "77/attempts/1", "source_url": "https://ci.example.org/77/1",
+        "outcomes": {"csv_header": "passed"},
+    })
+    source.runs = [active, one]
+    before = source.model_dump_json().encode()
+    two = one.model_copy(update={"run_id": "77/attempts/2"})
+    source.runs.extend([two, stale.model_copy(update={"source_url": one.source_url})])
+    pair = compare_ci_status(state.bundle, before, source.model_dump_json().encode())
+    saved = export_ci_continuation(pair).encode()
+    reopened = load_ci_continuation(state.bundle, saved)
+    notice = "Run 77 reuses a source link for attempts 1, 2."
+    for html in (
+        export_ci_status_snapshot_html(reopened.current_snapshot),
+        export_ci_comparison_html(reopened),
+        export_ci_comparison_html(reopened, group_by_requirement=True),
+    ):
+        assert notice in html and "All mapped" not in html
+        assert "distinct source link" in html
+    rows = {row.criterion_id: row for row in requirement_reviews(reopened)}
+    header = rows["AC-03"]
+    assert header.decision == "Accepted" and header.reported_ci == "Passed"
+    assert header.recheck and notice in header.next_action
+    assert all(notice not in rows[cid].next_action for cid in ("AC-01", "AC-02"))
+    assert export_ci_continuation(reopened).encode() == saved
+
+    two.source_url = "https://ci.example.org/77/2"
+    fixed = compare_ci_status(state.bundle, before, source.model_dump_json().encode())
+    assert "All mapped CI tests" in export_ci_status_snapshot_html(fixed.current_snapshot)
+    assert not any(row.recheck for row in requirement_reviews(fixed))
+    assert state.bundle.model_dump_json() == unchanged

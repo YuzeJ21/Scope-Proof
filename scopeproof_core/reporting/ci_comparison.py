@@ -17,9 +17,11 @@ from scopeproof_core.reviews.ci_comparison import (
 )
 from scopeproof_core.reviews.ci_history import (
     HISTORY_GUIDANCE,
+    SOURCE_GUIDANCE,
     AttemptHistory,
     comparison_history,
     gaps_by_run_id,
+    reused_sources_by_run_id,
     unconfirmed_previous_gaps,
 )
 from scopeproof_core.reviews.ci_status import CI_STATUS_LABELS, CIStatusRun, CITestStatus
@@ -306,6 +308,7 @@ def requirement_reviews(comparison: CIStatusComparison) -> tuple[RequirementRevi
     }
     needs_review = disputed | unanswered | removed.keys()
     history = gaps_by_run_id(current.manifest, current.reviewed_head_sha)
+    sources = reused_sources_by_run_id(current.manifest, current.reviewed_head_sha)
     earlier = unconfirmed_previous_gaps(
         comparison.previous_manifest, current.manifest, current.reviewed_head_sha,
     )
@@ -346,18 +349,20 @@ def requirement_reviews(comparison: CIStatusComparison) -> tuple[RequirementRevi
         )
         # Qualify only results citing the incomplete workflow. A missing report
         # cannot tell us which other tests, if any, that attempt ran.
-        missing = sorted({
-            history[run] for test in result.tests for run in test.run_ids if run in history
-        })
+        cited = {run for test in result.tests for run in test.run_ids}
+        missing = sorted({history[run] for run in cited if run in history})
+        repeated = sorted({sources[run] for run in cited if run in sources})
         previous_only = earlier_by_criterion.get(cid, set()).difference(missing)
         missing.extend(f"Previous · {note}" for note in sorted(previous_only))
         recheck = reconfirm or (
             decision in (HumanDecision.ACCEPTED, HumanDecision.MANUALLY_VERIFIED)
-            and (result.status != "passed" or cid in needs_review or bool(missing))
+            and (result.status != "passed" or cid in needs_review or bool(missing or repeated))
         )
         action = _review_action(decision, result, gap, reconfirm=reconfirm)
         if missing:
             action = " ".join([*missing, HISTORY_GUIDANCE, action])
+        if repeated:
+            action = " ".join([*repeated, SOURCE_GUIDANCE, action])
         if cid in disputed:
             reconcile = "Reconcile conflicting results on this commit."
             action = reconcile if not decision and result.status == "unknown" else (
@@ -507,6 +512,8 @@ def export_ci_comparison_html(
                 f"<p><strong>{history_label}</strong> · {escape(note)}</p>"
                 for note in history.gaps
             ),
+            *(f"<p><strong>Repeated source</strong> · {escape(note)}</p>"
+              for note in history.source_warnings),
             "<h3>Saved acceptance record</h3>",
             *decision[1:], *follow_up,
             *[f"<p>{escape(step)}</p>" for step in summary.next_steps],

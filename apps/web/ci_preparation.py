@@ -40,7 +40,7 @@ from scopeproof_core.reviews.ci_status import (
     MAX_TESTS_PER_CRITERION,
     CIStatusRunReference,
     criterion_ci_statuses,
-    github_actions_run,
+    github_actions_identity,
     load_ci_status_manifest,
 )
 from scopeproof_core.schemas.models import ReviewBundle
@@ -59,7 +59,9 @@ def _show_archive_matches(
         ids = ", ".join(f"#{i}" for i in matches)
         run = preview.attempt
         try:
-            citation = github_actions_run(source_url) if source_url else None
+            citation = (
+                github_actions_identity(source_url, include_subpaths=True) if source_url else None
+            )
         except ValueError:
             # A partially entered URL is validated separately before confirmation.
             citation = None
@@ -71,6 +73,12 @@ def _show_archive_matches(
             st.warning(
                 f"{match} The report cites GitHub run {citation[1]}. "
                 "The run or repository differs. Check the selected report before confirming."
+            )
+        elif citation and citation[2] is not None and citation[2] != run.run_attempt:
+            st.warning(
+                f"{match} The report cites attempt {citation[2]}. "
+                f"You inspected attempt {run.run_attempt}. "
+                "Check which attempt produced the report before confirming."
             )
         elif source_url and not citation:
             st.caption(f"{match} Verify the report source separately using the supplied link.")

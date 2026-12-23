@@ -82,10 +82,12 @@ def github_actions_run(source_url: str) -> tuple[str, str] | None:
     return source[:2] if source else None
 
 
-def github_actions_identity(source_url: str) -> tuple[str, str, int | None] | None:
-    """Recognize run and attempt URLs without inferring an attempt from a job link."""
+def github_actions_identity(
+    source_url: str, *, include_subpaths: bool = False,
+) -> tuple[str, str, int | None] | None:
+    """Read explicit IDs. Job links may qualify a citation but never imply an attempt."""
     source = _actions_source(source_url)
-    return source[:3] if source and not source[3] else None
+    return source[:3] if source and (include_subpaths or not source[3]) else None
 
 
 def _validate_actions_sources(repository: str, runs: Sequence[CIStatusRun]) -> None:

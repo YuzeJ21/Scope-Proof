@@ -191,6 +191,11 @@ def test_zip_suggests_only_live_digest_matches_and_leaves_attempt_unconfirmed():
         pack.writestr("other.json", manifest.model_dump_json())
         manifest.runs[0].source_url = "https://github.com/sample/project/actions/runs/88/job/42"
         pack.writestr("job.json", manifest.model_dump_json())
+        earlier = "https://github.com/sample/project/actions/runs/77/attempts/1"
+        manifest.runs[0].source_url = earlier
+        pack.writestr("earlier.json", manifest.model_dump_json())
+        manifest.runs[0].source_url = earlier + "/job/42"
+        pack.writestr("earlier-job.json", manifest.model_dump_json())
         pack.writestr("results.xml", b'<testsuite name="ci"><testcase name="csv"/></testsuite>')
     payload = archive.getvalue()
     runs = discover_runs(public_review(), transport=public_api(
@@ -239,6 +244,22 @@ def test_zip_suggests_only_live_digest_matches_and_leaves_attempt_unconfirmed():
         assert not any("run 88" in w.value for w in app.warning)
         app.text_input[2].set_value(review.head_sha).run()
         assert any("run 77" in w.value for w in app.success)
+        def different_attempt():
+            assert not app.exception
+            assert not any("run 77" in w.value for w in app.success)
+            assert any(
+                "#42" in w.value and "run 77" in w.value and "cites attempt 1" in w.value
+                and "inspected attempt 2" in w.value for w in app.warning
+            )
+            assert not any(c.value for c in app.checkbox if c.label.startswith("I confirm"))
+
+        app.number_input[1].set_value(1)
+        app.text_input[3].set_value(earlier).run()
+        different_attempt()
+        assert app.text_input[2].value == review.head_sha
+        for member in ("earlier.json", "earlier-job.json"):
+            app.selectbox[1].select(member).run()
+            different_attempt()
         app.selectbox[1].select("job.json").run()
         mismatch()
         app.selectbox[1].select("other.json").run()

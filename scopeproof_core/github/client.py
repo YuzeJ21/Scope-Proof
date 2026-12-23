@@ -76,6 +76,10 @@ class GitHubNetworkError(GitHubIngestionError):
     pass
 
 
+class GitHubClientSetupError(GitHubNetworkError):
+    """The local HTTP client could not start. No GitHub request was made."""
+
+
 class DiffLimitExceeded(GitHubIngestionError):
     pass
 
@@ -316,12 +320,24 @@ class GitHubClient:
         }
         if token and token.strip():
             headers["Authorization"] = f"Bearer {token.strip()}"
-        self._client = httpx.Client(
-            base_url="https://api.github.com",
-            headers=headers,
-            transport=transport,
-            timeout=timeout_seconds,
-        )
+        try:
+            self._client = httpx.Client(
+                base_url="https://api.github.com",
+                headers=headers,
+                transport=transport,
+                timeout=timeout_seconds,
+            )
+        except ImportError:
+            raise GitHubClientSetupError(
+                "GitHub connection setup needs an additional dependency. "
+                "If you use a SOCKS proxy, install httpx[socks] in the ScopeProof environment."
+            ) from None
+        except (ValueError, OSError, httpx.InvalidURL):
+            # Proxy URLs and local certificate paths may be present in the original error.
+            raise GitHubClientSetupError(
+                "Could not set up the GitHub connection. Check the local proxy and "
+                "certificate settings, then retry."
+            ) from None
         self.max_files = max_files
         self.max_commits = max_commits
         self.max_patch_bytes = max_patch_bytes

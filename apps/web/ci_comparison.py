@@ -82,7 +82,7 @@ class CIStatusView:
             return "The new attempt is still awaiting confirmation."
         if self.mapping_warning:
             return self.mapping_warning
-        if self.history.recovery == "unconfirmed":
+        if self.history.source_warnings or self.history.recovery == "unconfirmed":
             return self.history.guidance
         if self.history.needs_review:
             return "Check the missing results in the current attempt history."
@@ -240,6 +240,8 @@ def render_ci_result_summary(
     st.text(summary.outcomes)
     st.text(summary.transitions)
     st.text(summary.context)
+    for note in view.history.source_warnings:
+        st.warning(f"Repeated source · {note}")
     for note in view.history.gaps:
         if view.history.recovery == "filled":
             st.info(f"Earlier gap filled · {note}")

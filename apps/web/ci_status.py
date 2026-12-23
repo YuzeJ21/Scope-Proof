@@ -29,7 +29,7 @@ from scopeproof_core.reporting.ci_snapshot import (
 )
 from scopeproof_core.reporting.references import render_artifact_reference_markdown
 from scopeproof_core.reviews.ci_handoff import load_exact_ci_manifest_with_payload
-from scopeproof_core.reviews.ci_history import AttemptHistory, attempt_history_gaps
+from scopeproof_core.reviews.ci_history import AttemptHistory
 from scopeproof_core.reviews.ci_status import (
     CI_STATUS_LABELS,
     EXACT_HEAD_PATTERN,
@@ -293,8 +293,10 @@ def render_criterion_ci_status(
             if view is None:
                 view = CIStatusView(
                     statuses,
-                    history=AttemptHistory(gaps=attempt_history_gaps(manifest, review.head_sha)),
+                    history=AttemptHistory.for_manifest(manifest, review.head_sha),
                 )
+                for note in view.history.source_warnings:
+                    st.warning(f"Repeated source · {note}")
                 for note in view.history.gaps:
                     st.warning(f"Incomplete attempt history · {note}")
                 if view.history.guidance:

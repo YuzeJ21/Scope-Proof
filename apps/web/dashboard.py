@@ -152,17 +152,19 @@ def render_dashboard(
             st.warning(f"{affected} no current pass or failure. Check the gaps under Verification.")
         if ci_view and ci_view.mapping_warning:
             st.warning(ci_view.mapping_warning + " Check the comparison under Verification.")
+        if ci_view and ci_view.history.source_warnings:
+            st.warning("CI attempts share a source link. Check the reports under Verification.")
         if ci_view and ci_view.history.recovery == "filled":
             st.caption("Only the previous CI input has gaps in its numbered attempts.")
         elif ci_view and ci_view.history.recovery == "unconfirmed":
             st.warning(ci_view.history.guidance)
-        elif ci_view and ci_view.history.needs_review:
+        elif ci_view and ci_view.history.gaps:
             st.warning("CI attempt history is incomplete. See missing attempts under Verification.")
         if ci_view and ci_view.pending_rerun:
             summary = "Saved comparison · Rerun pending confirmation · " + summary
         elif ci_view and (
             ci_view.conflict_count or ci_view.missing_retests
-            or ci_view.mapping_warning or ci_view.history.gaps
+            or ci_view.mapping_warning or ci_view.history.gaps or ci_view.history.source_warnings
         ):
             summary = "Current input · " + summary
         st.markdown(f"[Supplied CI tests](#verification) · {summary}")

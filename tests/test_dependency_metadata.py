@@ -52,3 +52,14 @@ def test_runtime_requirement_admission(
     }
     assert name in requirements, f"{boundary} must explicitly constrain {name}"
     assert requirements[name].specifier.contains(version) is admitted
+
+
+def test_github_client_installs_proxy_support():
+    project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]
+    requirements = [Requirement(value) for value in project["dependencies"]]
+    httpx = next(item for item in requirements if item.name == "httpx")
+    assert "socks" in httpx.extras
+    packages = tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))["package"]
+    locked = next(package for package in packages if package["name"] == "scopeproof")
+    dependency = next(item for item in locked["dependencies"] if item["name"] == "httpx")
+    assert "socks" in dependency.get("extra", [])

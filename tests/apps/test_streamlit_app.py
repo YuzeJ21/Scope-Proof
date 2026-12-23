@@ -1949,6 +1949,33 @@ def test_public_pr_fetch_failure_preserves_inputs_and_shows_retry_guidance(
     assert app.button(key="fetch_pr").disabled is False
 
 
+@pytest.mark.parametrize(("failure", "hint"), [
+    (ImportError("missing dependency at private-proxy"), "httpx[socks]"),
+    (ValueError("unknown proxy scheme at private-proxy"), "proxy"),
+])
+def test_public_pr_client_setup_failure_keeps_the_draft_and_hides_proxy_details(failure, hint):
+    requirement = "Keep the input after a network error."
+    app = new_app()
+    url = "https://github.com/acme/widget/pull/42"
+    app = app.text_input(key="pr_url").set_value(url).run()
+    app = app.text_area(key="requirements_input").set_value(requirement).run()
+    app = app.button(key="prepare_criteria").click().run()
+
+    with patch("scopeproof_core.github.client.httpx.Client", side_effect=failure) as client:
+        app = app.button(key="fetch_pr").click().run()
+
+    client.assert_called_once()
+    assert not app.exception
+    errors = " ".join(error.value for error in app.error)
+    assert hint in errors and "private-proxy" not in errors and "token" not in errors
+    assert "No review data was changed." in errors
+    assert app.text_input(key="pr_url").value == url
+    assert app.text_area(key="requirements_input").value == requirement
+    assert [c.text for c in app.session_state["criteria"]] == [requirement]
+    assert app.session_state["snapshot"] is None
+    assert not app.button(key="fetch_pr").disabled
+
+
 def test_loaded_public_pr_shows_validated_source_identity_before_criteria_confirmation() -> None:
     head_sha = "0123456789abcdef0123456789abcdef01234567"
     snapshot = load_demo_snapshot().model_copy(

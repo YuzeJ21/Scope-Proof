@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from scopeproof_core.gates.validation import validated_review_bundle
-from scopeproof_core.reviews.ci_history import HISTORY_GUIDANCE, attempt_history_gaps
+from scopeproof_core.reviews.ci_history import AttemptHistory
 from scopeproof_core.reviews.ci_status import (
     CI_STATUS_LABELS,
     EXACT_HEAD_PATTERN,
@@ -186,7 +186,7 @@ def _test_run_links(test: CITestStatus, runs: _NumberedRuns) -> str:
 
 
 def _follow_up_html(
-    follow_up: CIFollowUpSummary, runs: _NumberedRuns, *, incomplete: bool,
+    follow_up: CIFollowUpSummary, runs: _NumberedRuns, *, history: AttemptHistory,
 ) -> list[str]:
     lines = ['<section aria-labelledby="ci-follow-up"><h2 id="ci-follow-up">CI follow-up</h2>']
     if follow_up.tests:
@@ -205,10 +205,10 @@ def _follow_up_html(
                 f"<td>{escape(test.reason)}</td><td>{_test_run_links(test, runs)}</td></tr>"
             )
         lines.append("</tbody></table></div>")
-    elif not incomplete:
+    elif not history.needs_review:
         lines.append("<p>All mapped CI tests reported a pass for this commit.</p>")
-    if incomplete:
-        lines.append(f"<p>{HISTORY_GUIDANCE}</p>")
+    if history.guidance:
+        lines.append(f"<p>{escape(history.guidance)}</p>")
     if follow_up.unmapped_criterion_ids:
         criteria = escape(", ".join(follow_up.unmapped_criterion_ids))
         lines.append(f"<p>No CI tests are mapped to {criteria}.</p>")
@@ -252,7 +252,7 @@ def _criterion_html(
 def export_ci_status_snapshot_html(snapshot: CIStatusSnapshot) -> str:
     """Render a validated offline snapshot with no automatically loaded resources."""
     snapshot = CIStatusSnapshot.model_validate(snapshot.model_dump())
-    gaps = attempt_history_gaps(snapshot.manifest, snapshot.reviewed_head_sha)
+    history = AttemptHistory.for_manifest(snapshot.manifest, snapshot.reviewed_head_sha)
     metadata = (
         ("Review ID", snapshot.review_id),
         ("Repository", snapshot.repository),
@@ -282,7 +282,7 @@ def export_ci_status_snapshot_html(snapshot: CIStatusSnapshot) -> str:
         f"<h1>{_TITLE}</h1><p>{_EVIDENCE_BOUNDARY}</p>",
         *(
             f"<p><strong>Incomplete attempt history</strong> · {escape(note)}</p>"
-            for note in gaps
+            for note in (*history.gaps, *history.source_warnings)
         ),
         "<dl>",
         *(f"<dt>{label}</dt><dd>{escape(value)}</dd>" for label, value in metadata),
@@ -293,7 +293,7 @@ def export_ci_status_snapshot_html(snapshot: CIStatusSnapshot) -> str:
         ref.run_id: (index, by_id[ref.run_id]) for index, ref in enumerate(snapshot.cited_runs, 1)
     }
     lines.extend(_follow_up_html(
-        summarize_ci_follow_up(snapshot.criteria), runs, incomplete=bool(gaps),
+        summarize_ci_follow_up(snapshot.criteria), runs, history=history,
     ))
     for index, criterion in enumerate(snapshot.criteria, 1):
         lines.extend(_criterion_html(criterion, index, runs))

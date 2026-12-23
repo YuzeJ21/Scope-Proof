@@ -1069,6 +1069,36 @@ def test_resume_keeps_removed_mapping_visible_and_refuses_lossy_append(
     assert record.read_bytes() == before
 
 
+def test_reused_source_is_visible_at_acceptance_and_after_resuming(workbench, monkeypatch):
+    app, storage, state, previous, _ = workbench
+    record = storage / f"{state.review.review_id}.json"
+    original = record.read_bytes()
+    packages = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    data = json.loads(previous)
+    run = data["runs"][-1]
+    run["outcomes"] = dict.fromkeys(run["outcomes"], "passed")
+    run["run_id"] = "71/attempts/1"
+    baseline = json.dumps(dict(data, runs=[run])).encode()
+    retry = dict(run, run_id="71/attempts/2")
+    data["runs"] = [run, retry]
+
+    def check():
+        assert any("Run 71 reuses a source link for attempts 1, 2." in w.value for w in app.warning)
+        assert any("share a source link" in w.value for w in app.warning)
+        assert any("distinct source link" in m for m in _final_acceptance_panel_text(app))
+        assert not any("All mapped CI tests" in c.value for c in app.caption)
+
+    app = _upload(app, json.dumps(data).encode())
+    check()
+    app = _upload(_enable(app), baseline, previous=True)
+    check()
+    saved = packages[-1]().encode()
+    app = _upload_resume_file(_resume(app), saved)
+    check()
+    assert packages[-1]().encode() == saved
+    assert record.read_bytes() == original
+
+
 def test_dashboard_keeps_attempt_gap_through_reopening_and_clears_it_on_replacement(
     workbench, monkeypatch,
 ):

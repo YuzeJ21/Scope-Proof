@@ -118,6 +118,7 @@ from scopeproof_core.gates.evaluator import evaluate_gate
 from scopeproof_core.gates.guidance import decision_guidance, gate_guidance
 from scopeproof_core.github.client import (
     GitHubClient,
+    GitHubClientSetupError,
     GitHubIngestionError,
     InvalidPullRequestUrl,
     PrivateOrInaccessibleRepository,
@@ -1902,6 +1903,8 @@ if fetch_action_placeholder.button(
             )
         st.session_state["source_load_notice"] = source_load_notice
         st.rerun()
+    except GitHubClientSetupError as error:
+        st.error(f"{error} No review data was changed.")
     except (GitHubIngestionError, ValueError) as error:
         if head_check_state is not None:
             if snapshot is None and isinstance(error, PrivateOrInaccessibleRepository):
