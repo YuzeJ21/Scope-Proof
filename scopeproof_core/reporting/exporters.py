@@ -20,6 +20,7 @@ from scopeproof_core.presentation import (
     comparison_candidate_label,
     criterion_coverage_rows,
     evidence_status_text,
+    post_acceptance_warning,
     review_status_label,
 )
 from scopeproof_core.reporting.references import (
@@ -226,7 +227,8 @@ def _final_acceptance_handoff(
     reconfirmation_required = (
         "runtime_verification_reconfirmation_required" in bundle.gate.reason_codes
     )
-    if already_recorded and not (below_required or reconfirmation_required):
+    acceptance_warning = post_acceptance_warning(state)
+    if already_recorded and not (below_required or reconfirmation_required or acceptance_warning):
         return "Review status", "", []
     if not blockers:
         return "Review status", "Final Acceptance Guidance", [
@@ -256,16 +258,18 @@ def _final_acceptance_handoff(
             "Before new final acceptance, record verification at the required level or "
             "record an explicit reviewer decision with the applicable rationale."
         )
-    if already_recorded:
+    if already_recorded and (below_required or reconfirmation_required):
         messages.insert(0, "Revoke recorded final acceptance before replacing manual verification.")
         if reconfirmation_required:
             messages.append(
                 FINAL_ACCEPTANCE_BLOCKER_GUIDANCE[FinalAcceptanceBlocker.UNLINKED_MANUAL_VERIFICATION]
             )
+    if acceptance_warning:
+        messages.insert(0, acceptance_warning)
     heading = "Final Acceptance Guidance" if already_recorded else "Final Acceptance Prerequisites"
     status_label = (
         "Recorded review status"
-        if below_required or (already_recorded and reconfirmation_required)
+        if acceptance_warning or below_required or (already_recorded and reconfirmation_required)
         else "Review status"
     )
     return status_label, heading, messages

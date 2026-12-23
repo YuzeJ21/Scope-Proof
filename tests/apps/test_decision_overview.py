@@ -33,6 +33,7 @@ from tests.apps.test_streamlit_app import (
     select_saved_review,
 )
 from tests.reviews.test_file_scope_lifecycle import scope_decision, scope_state
+from tests.reviews.test_lifecycle import legacy_post_acceptance_state
 
 
 def test_overview_excludes_unsubmitted_file_scope_draft_from_save_status() -> None:
@@ -410,6 +411,32 @@ def test_overview_scope_preview_is_bounded_and_reopens_with_failing_checks() -> 
     assert "1 more in changed-file scope." in [item.value for item in reopened.caption]
     assert not any("a<img>.py" in item.value for item in reopened.markdown)
     assert record.read_bytes() == saved_bytes
+
+
+def test_reopened_acceptance_identifies_later_decisions_until_explicit_revocation():
+    state = legacy_post_acceptance_state()
+    store = JsonReviewStore(default_local_review_directory())
+    record = store.save(state)
+    original = record.read_bytes()
+    app = select_saved_review(new_app(), state.review.review_id)
+    app = app.button(key="reopen_review").click().run()
+    assert not app.exception
+    notice = "Final acceptance predates the latest decision for AC-01"
+    assert any(notice in value for value in _final_acceptance_panel_text(app))
+    assert any(notice in warning.value for warning in app.warning)
+    assert "**Recorded review status: Review complete**" in [item.value for item in app.markdown]
+    assert not any("Inspect or download the report" in item.value for item in app.markdown)
+    assert not any("Save the validated review" in item.value for item in app.caption)
+    assert app.session_state["review_state"] == state
+    assert record.read_bytes() == original
+
+    app = app.button(key="revoke_final_acceptance").click().run()
+    assert not app.exception
+    assert not any(notice in warning.value for warning in app.warning)
+    revoked = store.load(state.review.review_id)
+    assert not revoked.review.final_acceptance
+    assert revoked.resolution_events[:-1] == state.resolution_events
+    assert revoked.resolution_events[-1].final_acceptance is False
 
 
 def _final_acceptance_panel_text(app: AppTest) -> list[str]:

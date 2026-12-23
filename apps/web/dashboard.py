@@ -103,7 +103,7 @@ def _comparison_summary(comparison: ReviewComparison) -> str:
 def render_dashboard(
     bundle: ReviewBundle, *, ci_view: CIStatusView | None,
     comparison: ReviewComparison | None, pending: bool, conflict: bool,
-    unresolved: list[str], blockers: list[str],
+    unresolved: list[str], blockers: list[str], acceptance_warning: str,
 ) -> None:
     render_navigation(analyzed=True)
     if conflict:
@@ -122,6 +122,8 @@ def render_dashboard(
         status = review_status_label(bundle.gate.verdict)
         accepted = "Yes" if bundle.review.final_acceptance else "No"
         st.markdown(f"**{origin}** · {status} · Final acceptance **{accepted}**")
+        if acceptance_warning:
+            st.warning(acceptance_warning)
         # No requirement, repository, commit or result string is rendered as HTML.
         metrics = (
             ("Confirmed criteria", len(bundle.criteria)),
@@ -185,6 +187,8 @@ def render_dashboard(
             )
         elif ci_view and ci_view.review_advisory:
             st.markdown(f"**Next** · {CI_REVIEW_LINK} before relying on this review.")
+        elif acceptance_warning:
+            st.markdown("**Next** · [Recheck final acceptance](#final-review-acceptance).")
         elif not bundle.review.final_acceptance:
             st.markdown("**Next** · [Check the acceptance requirements](#final-review-acceptance).")
         else:

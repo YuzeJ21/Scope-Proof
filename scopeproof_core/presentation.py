@@ -19,6 +19,7 @@ from scopeproof_core.schemas.models import (
     HumanDecision,
     HumanResolution,
     ReviewBundle,
+    ReviewState,
 )
 
 if TYPE_CHECKING:
@@ -135,6 +136,26 @@ def evidence_status_label(
         if resolution.decision is HumanDecision.REJECTED_FINDING:
             return EvidenceStatus.REJECTED
     return _FINDING_STATUS[finding.status]
+
+
+def post_acceptance_warning(state: ReviewState) -> str:
+    """Identify later decisions in append order without rewriting a legacy sign-off."""
+    if not state.review.final_acceptance:
+        return ""
+    changed: set[str] = set()
+    for event in reversed(state.resolution_events):
+        if event.criteria_revision_number != state.criteria_revision.number:
+            continue
+        if event.criterion_id is None:
+            if not changed or not event.final_acceptance:
+                return ""
+            noun = "decision" if len(changed) == 1 else "decisions"
+            return (
+                f"Final acceptance predates the latest {noun} for {', '.join(sorted(changed))}. "
+                "Revoke final acceptance and review the changes before accepting again."
+            )
+        changed.add(event.criterion_id)
+    return ""
 
 
 def review_status_label(verdict: GateVerdict) -> str:

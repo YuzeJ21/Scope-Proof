@@ -141,6 +141,7 @@ from scopeproof_core.presentation import (
     comparison_candidate_label,
     criterion_coverage_rows,
     evidence_status_text,
+    post_acceptance_warning,
     review_status_label,
 )
 from scopeproof_core.reporting.exporters import (
@@ -3158,6 +3159,7 @@ else:
         )
     assert review_state is not None
     final_acceptance_recorded = review_state.review.final_acceptance
+    acceptance_warning = post_acceptance_warning(review_state)
     if overview_selection_to_restore is not None:
         st.session_state["selected_criterion"] = overview_selection_to_restore[0]
     overview_previous_selection = None
@@ -4255,6 +4257,8 @@ else:
     )
 
     st.markdown("### Final review acceptance")
+    if acceptance_warning:
+        st.warning(acceptance_warning)
     acceptance_ci_notice = st.empty()
     st.caption(
         "This records a review-level acceptance event. It does not resolve individual criteria "
@@ -4540,6 +4544,7 @@ else:
             render_dashboard(
                 bundle, ci_view=ci_view, comparison=comparison,
                 pending=has_pending_current_review, conflict=review_truth_conflict,
+                acceptance_warning=acceptance_warning,
                 unresolved=unresolved_ids, blockers=overview_blocker_ids,
             )
         st.header("6 · Summary & Export")
@@ -4550,7 +4555,7 @@ else:
         )
         status_label = (
             "Recorded review status"
-            if below_required_verification and not review_truth_conflict
+            if (below_required_verification or acceptance_warning) and not review_truth_conflict
             else "Review status"
         )
         st.markdown(f"**{status_label}: {review_status}**")
@@ -4590,6 +4595,8 @@ else:
                 "[Record final acceptance after reviewing every criterion]"
                 "(#final-review-acceptance)"
             )
+        elif acceptance_warning and not review_truth_conflict:
+            st.markdown("[Recheck the recorded final acceptance](#final-review-acceptance).")
         elif final_acceptance_recorded and not has_pending_current_review:
             st.caption("Save the validated review locally or download an export below.")
         st.caption(

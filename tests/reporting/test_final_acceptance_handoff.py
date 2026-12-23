@@ -32,6 +32,7 @@ from scopeproof_core.schemas.models import (
 from scopeproof_core.storage.json_store import JsonReviewStore
 from tests.reviews.test_file_scope_lifecycle import scope_decision, scope_state
 from tests.reviews.test_final_acceptance_blockers import _recompute_gate, _set_review_facts
+from tests.reviews.test_lifecycle import legacy_post_acceptance_state
 from tests.reviews.test_runtime_evidence_level import _previous_policy_record
 
 
@@ -43,6 +44,29 @@ def _handoff_section(report: str, heading: str) -> str:
     marker = f"## {heading}\n"
     assert marker in report
     return report.split(marker, 1)[1].split("\n## ", 1)[0].replace("\\", "")
+
+
+def test_handoff_flags_decisions_after_signoff_only_for_the_active_acceptance(tmp_path):
+    state = legacy_post_acceptance_state()
+    store = JsonReviewStore(tmp_path / "reviews")
+    path = store.save(state)
+    original = path.read_bytes()
+    saved = store.load(state.review.review_id)
+    assert saved.review.final_acceptance and saved.bundle.gate.verdict is GateVerdict.READY
+    structured = export_csv(saved), export_json(saved)
+    revoked = append_resolution(saved, ResolutionEvent(final_acceptance=False))
+    renewed = append_resolution(revoked, ResolutionEvent(final_acceptance=True))
+
+    for export in (export_markdown, export_html):
+        report = export(saved)
+        section = _handoff_section(report, "Final Acceptance Guidance")
+        assert "Recorded review status" in report
+        assert "Final acceptance predates the latest decision for AC-01" in section
+        assert "Revoke final acceptance" in section and "manual verification" not in section
+        for current in (saved.bundle, revoked, renewed):
+            assert "Final acceptance predates" not in export(current)
+    assert (export_csv(saved), export_json(saved)) == structured
+    assert path.read_bytes() == original
 
 
 def test_full_state_handoff_explains_scope_even_when_required_checks_fail(tmp_path: Path) -> None:

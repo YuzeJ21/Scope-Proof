@@ -1303,7 +1303,7 @@ def test_changing_an_accepted_exception_requires_revoking_final_acceptance(
     assert accepted.resolution_events[3].decision is decision
 
 
-def test_old_criterion_change_after_acceptance_remains_readable(tmp_path: Path) -> None:
+def legacy_post_acceptance_state() -> ReviewState:
     state = _conditionally_accepted_state()
     assert state.bundle is not None
     # This event order was allowed before new decisions required explicit revocation.
@@ -1321,6 +1321,11 @@ def test_old_criterion_change_after_acceptance_remains_readable(tmp_path: Path) 
         bundle.review, bundle.criteria, bundle.findings, bundle.resolutions, bundle.evidence,
     )
 
+    return state
+
+
+def test_old_criterion_change_after_acceptance_remains_readable(tmp_path: Path) -> None:
+    state = legacy_post_acceptance_state()
     store = JsonReviewStore(tmp_path)
     store.save(state)
     assert store.load(state.review.review_id) == state
