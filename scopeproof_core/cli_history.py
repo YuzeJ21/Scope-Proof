@@ -6,6 +6,7 @@ import argparse
 from pathlib import Path
 
 from scopeproof_core.reporting.criteria_comparison import (
+    export_change_worksheet,
     export_criteria_comparison_json,
     export_criteria_comparison_markdown,
 )
@@ -21,7 +22,11 @@ from scopeproof_core.reviews.historical_analysis import (
     locked_historical_analysis,
     prepare_historical_analysis,
 )
-from scopeproof_core.reviews.history_catalog import HistoricalExportRequest, build_history_catalog
+from scopeproof_core.reviews.history_catalog import (
+    HistoricalExportRequest,
+    build_decision_history,
+    build_history_catalog,
+)
 from scopeproof_core.storage.atomic_files import atomic_create_text_with_receipt
 from scopeproof_core.storage.json_store import JsonReviewStore
 
@@ -36,6 +41,19 @@ def _history(args: argparse.Namespace) -> int:
     with store.locked_load(args.review_id) as state:
         _require_owner(args.review_id, state.review.review_id)
         catalog = build_history_catalog(state)
+        print(catalog.model_dump_json())
+    return 0
+
+
+def _decision_history(args: argparse.Namespace) -> int:
+    store = JsonReviewStore(Path(args.storage_dir))
+    with store.locked_load(args.review_id) as state:
+        _require_owner(args.review_id, state.review.review_id)
+        catalog = build_decision_history(
+            state, criterion_id=args.criterion, final_only=args.final_only,
+            decision_event=args.decision_event,
+            expected_state_fingerprint=args.expected_state_fingerprint,
+        )
         print(catalog.model_dump_json())
     return 0
 
@@ -77,8 +95,12 @@ def _export_criteria_changes(args: argparse.Namespace) -> int:
     # Preparation rechecks the detached saved state; never nest non-reentrant record locks.
     selection = prepare_criteria_comparison(store, state, request.history_position - 1)
     with locked_criteria_comparison(store, selection) as report:
-        rendered = (export_criteria_comparison_json(report) if args.format == "json"
-                    else export_criteria_comparison_markdown(report))
+        if args.worksheet is not None:
+            rendered = export_change_worksheet(report, args.worksheet)
+        elif args.format == "markdown":
+            rendered = export_criteria_comparison_markdown(report)
+        else:
+            rendered = export_criteria_comparison_json(report)
         if args.output is None:
             print(rendered, end="")
         else:
@@ -95,6 +117,21 @@ def register_history_commands(commands: argparse._SubParsersAction) -> None:
     history.add_argument("review_id")
     history.add_argument("--storage-dir", default=".scopeproof/reviews")
     history.set_defaults(handler=_history)
+    decisions = commands.add_parser(
+        "decision-history", help="Inspect decisions and comparisons without reviewer notes",
+    )
+    decisions.add_argument("review_id")
+    decisions.add_argument("--storage-dir", default=".scopeproof/reviews")
+    selection = decisions.add_mutually_exclusive_group()
+    selection.add_argument("--criterion", help="One criterion ID across all recorded revisions")
+    selection.add_argument("--final-only", action="store_true", help="Review-level decisions")
+    selection.add_argument(
+        "--decision-event", type=int, help="Event number requires the saved-state fingerprint",
+    )
+    decisions.add_argument(
+        "--expected-state-fingerprint", help="Refuse changes since history or decision-history",
+    )
+    decisions.set_defaults(handler=_decision_history)
     export = commands.add_parser(
         "export-history", help="Export one explicit historical analysis; never current authority",
     )
@@ -116,7 +153,12 @@ def register_history_commands(commands: argparse._SubParsersAction) -> None:
                           help="One-based retained position from history; no default")
     criteria.add_argument("--expected-state-fingerprint", required=True,
                           help="Exact saved-state fingerprint from history")
-    criteria.add_argument("--format", choices=["json", "markdown"], default="json")
+    output = criteria.add_mutually_exclusive_group()
+    output.add_argument("--format", choices=["json", "markdown"], help="Default is JSON")
+    output.add_argument(
+        "--worksheet", metavar="AC-ID",
+        help="Plan a count, rate, condition, negation or evidence level check",
+    )
     criteria.add_argument("--output", help="Atomically create a new file without overwriting")
     criteria.add_argument("--storage-dir", default=".scopeproof/reviews")
     criteria.set_defaults(handler=_export_criteria_changes)

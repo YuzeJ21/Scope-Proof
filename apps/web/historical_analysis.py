@@ -7,8 +7,13 @@ import re
 
 import streamlit as st
 
-from apps.web.criteria_comparison import clear_criteria_comparison, render_criteria_comparison
+from apps.web.criteria_comparison import (
+    DefinitionBaseline,
+    clear_criteria_comparison,
+    render_criteria_comparison,
+)
 from apps.web.deferred_exports import HistoricalAnalysisExportLease, deferred_historical_export
+from apps.web.historical_ci import render_historical_ci
 from scopeproof_core.reporting.historical_analysis import (
     export_historical_json,
     export_historical_markdown,
@@ -96,7 +101,7 @@ def _render_identity(report: HistoricalAnalysisReport) -> None:
 
 def render_historical_analysis_selector(
     current: ReviewState | None, *, store: JsonReviewStore, current_is_saved: bool,
-) -> None:
+) -> DefinitionBaseline | None:
     if "historical_analysis_export_lease" not in st.session_state:
         st.session_state["historical_analysis_export_lease"] = HistoricalAnalysisExportLease()
     eligible = current is not None and current_is_saved
@@ -166,9 +171,10 @@ def render_historical_analysis_selector(
                         "preview and downloads remain unavailable under the existing export policy."
                     )
                 else:
+                    lease = st.session_state["historical_analysis_export_lease"]
+                    render_historical_ci(current, report, lease.generation)
                     with st.container(key="historical_analysis_preview"):
                         st.markdown(_readable_markdown(export_historical_markdown(report)))
-                    lease = st.session_state["historical_analysis_export_lease"]
                     for label, renderer, suffix, mime in (
                         ("JSON", export_historical_json, "json", "application/json"),
                         ("Markdown", export_historical_markdown, "md", "text/markdown"),
@@ -184,7 +190,13 @@ def render_historical_analysis_selector(
                             file_name=filename,
                             mime=mime, key=f"download_historical_{suffix}", on_click="ignore",
                         )
-            render_criteria_comparison(current, selection, store=store)
+            diff = render_criteria_comparison(current, selection, store=store)
+            if diff is not None and diff.selection.historical == report.selection:
+                # A legacy requirements-only preview cannot expose additional decisions.
+                decisions = {}
+                if report.analysis.review.criteria_source_provenance is not None:
+                    decisions = {r.criterion_id: r.decision for r in report.analysis.resolutions}
+                return DefinitionBaseline(diff, decisions)
         except (OSError, ValueError):
             _choice_changed()
             st.session_state["historical_analysis_unavailable"] = True

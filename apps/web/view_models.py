@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from scopeproof_core.presentation import linked_verification_level
 from scopeproof_core.schemas.models import (
     EvidenceItem,
     EvidenceLevel,
@@ -40,6 +41,14 @@ def criterion_next_actions(
         criterion_id = finding.criterion_id
         required_level = required_levels[criterion_id]
         resolution = resolutions.get(criterion_id)
+        if resolution is not None and resolution.change_observation_id is not None:
+            actions[criterion_id] = (
+                "Review the change request and its recorded observation. "
+                "Recheck the affected scenario before replacing the decision."
+            )
+            if required_level is EvidenceLevel.E4:
+                actions[criterion_id] += " E4 still requires explicit human acceptance."
+            continue
         if required_level is EvidenceLevel.E4:
             actions[criterion_id] = _e4_next_action(
                 resolution,
@@ -65,10 +74,7 @@ def criterion_next_actions(
 def _e4_next_action(
     resolution: HumanResolution | None, *, final_acceptance: bool, can_record: bool,
 ) -> str:
-    linked_level = (
-        resolution.claimed_evidence_level
-        if resolution is not None and resolution.runtime_evidence_id is not None else None
-    )
+    linked_level = linked_verification_level(resolution)
     if linked_level is EvidenceLevel.E4:
         return "Review the recorded E4 verification for this criterion."
     context = (

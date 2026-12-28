@@ -235,3 +235,72 @@ def test_existing_comparison_fields_remain_identical_when_only_runtime_context_c
         payload.pop("decision_context_comparison")
         payload.pop("decision_context_compared")
     assert changed == unchanged
+
+
+@pytest.mark.parametrize(("field", "old", "new", "label"), [
+    ("contradictions", ["Private finding"], [], "Recorded contradictions removed"),
+    ("contradictions", [], ["Private finding"], "Recorded contradictions added"),
+    ("contradictions", ["Private finding"], ["Different"], "Recorded contradictions changed"),
+    ("missing_evidence", ["Private finding"], ["Other gap"], "Missing evidence list changed"),
+    ("missing_evidence", ["First", "Second"], ["Second", "First", "First"], None),
+])
+def test_recorded_finding_details_recheck_an_unchanged_decision(field, old, new, label):
+    from scopeproof_core.reporting.exporters import (
+        export_comparison_json,
+        export_comparison_markdown,
+    )
+
+    previous = decision_bundle()
+    current = previous.model_copy(deep=True)
+    setattr(previous.findings[0], field, old)
+    setattr(current.findings[0], field, new)
+    before = previous.model_dump_json(), current.model_dump_json()
+    pair = compare_reviews(previous, current)
+    assert pair.previous_gate == pair.current_gate and not pair.changed_finding_statuses
+    assert pair.criteria_requiring_decision_review == (["AC-01"] if label else [])
+    assert pair.decision_recheck_reasons() == ({"AC-01": (label,)} if label else {})
+    data = export_comparison_json(pair)
+    assert "Private finding" not in data
+    restored = ReviewComparison.model_validate_json(data)
+    assert restored.decision_recheck_reasons() == pair.decision_recheck_reasons()
+    if label:
+        assert label in export_comparison_markdown(restored)
+    assert before == (previous.model_dump_json(), current.model_dump_json())
+
+
+def test_finding_detail_changes_require_complete_comparison_context():
+    from scopeproof_core.reporting.exporters import (
+        export_comparison_json,
+        export_comparison_markdown,
+    )
+
+    previous = decision_bundle()
+    current = previous.model_copy(deep=True)
+    previous.findings[0].contradictions = ["Earlier conflict"]
+    pair = compare_reviews(previous, current)
+    pair.criteria_requiring_decision_review = []
+    for export in (export_comparison_json, export_comparison_markdown):
+        with pytest.raises(ValueError, match="decision review"):
+            export(pair)
+    data = pair.model_dump(mode="python")
+    data["file_scope"]["current"].pop("finding_concerns")
+    with pytest.raises(ValueError, match="both"):
+        ReviewComparison.model_validate(data)
+    data["file_scope"]["previous"].pop("finding_concerns")
+    legacy = ReviewComparison.model_validate(data)
+    assert not legacy.decision_recheck_reasons()
+    assert "Recorded contradictions removed" not in export_comparison_markdown(legacy)
+
+
+@pytest.mark.parametrize("problem", ["wrong criterion", "short digest", "incomplete"])
+def test_finding_concerns_require_the_exact_criterion_catalog_and_valid_digests(problem):
+    data = compare_reviews(decision_bundle(), decision_bundle()).model_dump(mode="python")
+    concerns = data["file_scope"]["current"]["finding_concerns"]
+    if problem == "wrong criterion":
+        concerns["AC-99"] = concerns.pop("AC-01")
+    elif problem == "short digest":
+        concerns["AC-01"]["missing_evidence_sha256"] = "abcd"
+    else:
+        concerns["AC-01"].pop("contradictions_sha256")
+    with pytest.raises(ValueError, match="finding"):
+        ReviewComparison.model_validate(data)

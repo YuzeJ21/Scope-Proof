@@ -483,3 +483,52 @@ def test_comparison_exporters_revalidate_mutated_input(exporter) -> None:
 
     with pytest.raises(ValidationError, match="added evidence changes"):
         exporter(comparison)
+
+
+def test_comparison_preserves_indented_excerpt_without_context():
+    pair = example_comparison()
+    change = pair.evidence_changes[0]
+    change.previous.excerpt = "    export_csv()\n    </code></pre><img src=x>"
+    change.current.excerpt = "export_csv()"
+    report = export_comparison_markdown(pair)
+    assert "<pre><code>    export_csv()\n    &lt;/code&gt;&lt;/pre&gt;" in report
+    assert "<img" not in report and "&lt;img src=x&gt;" in report
+    assert change.previous.excerpt == "    export_csv()\n    </code></pre><img src=x>"
+
+
+@pytest.mark.parametrize("cause", ["commit", "ruleset", "excerpt", "junit", "invented"])
+def test_comparison_export_rechecks_its_prior_decision_list(cause):
+    from tests.reviews.test_comparison import citation_pair, with_junit_import
+
+    previous, current = citation_pair(("A",), ("A",))
+    if cause == "commit":
+        states = saved_comparison_states(final_acceptance_context=True)
+        current, previous = (s.bundle for s in states)
+    elif cause == "ruleset":
+        current.review.ruleset_version += ".new"
+    elif cause == "excerpt":
+        current.evidence[0].excerpt = "export_other()"
+    elif cause == "junit":
+        current = with_junit_import(
+            current, artifact_digest="b" * 64, mapped_case_ids=["suite-0001-case-0001"],
+        )
+    pair = compare_reviews(previous, current)
+    if cause == "invented":
+        pair.criteria_requiring_decision_review = ["AC-99"]
+    else:
+        assert pair.criteria_requiring_decision_review == ["AC-01"]
+        pair.criteria_requiring_decision_review.clear()
+    for export in (export_comparison_json, export_comparison_markdown):
+        with pytest.raises(ValidationError, match="decision review"):
+            export(pair)
+
+
+def test_historical_citation_change_still_explained_without_rewriting_original_list():
+    from tests.reviews.test_comparison import citation_pair
+
+    data = compare_reviews(*citation_pair()).model_dump(exclude_computed_fields=True)
+    data["criteria_requiring_decision_review"] = []
+    historical = ReviewComparison.model_validate(data)
+    assert r"AC\-01 · Finding citations changed" in export_comparison_markdown(historical)
+    exported = json.loads(export_comparison_json(historical))
+    assert exported["criteria_requiring_decision_review"] == []

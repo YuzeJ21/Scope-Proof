@@ -1,0 +1,473 @@
+"""Prepare report-only JUnit locally without granting evidence or writing a review."""
+
+import json
+import os
+import re
+import subprocess
+from hashlib import sha256
+from zipfile import ZipFile
+
+import pytest
+
+from scopeproof_core.cli import main
+from scopeproof_core.importers.ci_attempt import parse_ci_attempt, prepare_junit_report
+from scopeproof_core.importers.junit import parse_junit_artifact
+from scopeproof_core.reviews.ci_status import MAX_CI_STATUS_BYTES
+
+_RAW = (
+    b'<testsuites name="backend"><testsuite name="csv" hostname="private-host">'
+    b'<testcase name="rows"/><testcase name="filter"><failure>private</failure></testcase>'
+    b'<testcase name="header"><skipped message="private"/></testcase>'
+    b'<testcase name="total"><error>private</error></testcase>'
+    b'<system-out>private</system-out></testsuite></testsuites>'
+)
+
+
+@pytest.mark.parametrize("opaque", [False, True])
+@pytest.mark.parametrize("attribute,marker,warn", [
+    (' assertions="0"', "", True), (' assertions=" 00 "', "", True),
+    (' assertions="1"', "", False), ("", "", False),
+    (' assertions="private"', "", False), (' assertions="0"', "<skipped/>", False),
+    (' assertions="0"', "<failure/>", False), (' assertions="0"', "<error/>", False),
+])
+def test_only_explicit_zero_assertions_on_a_pass_survive_preparation(
+    opaque, attribute, marker, warn,
+):
+    raw = (
+        f'<testsuite name="suite"><testcase name="example"{attribute}>'
+        f'{marker}<system-out>private</system-out></testcase></testsuite>'
+    ).encode()
+    original = parse_ci_attempt(raw)
+    output = prepare_junit_report(raw, opaque_ids=opaque).encode()
+    assert (b'assertions="0"' in output) == warn
+    assert b"private" not in output
+    control = prepare_junit_report(raw.replace(attribute.encode(), b""), opaque_ids=opaque)
+    result = parse_ci_attempt(output)
+    assert result.outcomes == parse_ci_attempt(control.encode()).outcomes
+    assert list(result.outcomes.values()) == list(original.outcomes.values())
+    for parsed in (original, result):
+        assert any("zero assertions" in w for w in parsed.warnings) == warn
+    assert prepare_junit_report(output).encode() == output
+
+
+@pytest.mark.parametrize(("code", "marker", "accepted"), [
+    ("0", "", True), ("0", "<skipped/>", True),
+    ("1", "<failure/>", True), ("1", "<error/>", True),
+    ("1", "", False), ("1", "<skipped/>", False),
+    ("0", "<failure/>", False), ("0", "<error/>", False),
+    ("2", "<error/>", False), ("5", "", False),
+])
+@pytest.mark.parametrize("archive", [False, True])
+def test_pytest_status_must_agree_with_the_prepared_report(
+    tmp_path, capsys, code, marker, accepted, archive,
+):
+    raw = (
+        '<testsuite><testcase name="first"/>'
+        f'<testcase name="private_second">{marker}</testcase></testsuite>'
+    ).encode()
+    source = tmp_path / ("run.zip" if archive else "run.xml")
+    output = tmp_path / "prepared.xml"
+    args = [
+        "prepare-junit-report", str(source), "--output", str(output),
+        "--pytest-exit-code", code, "--show-fingerprints",
+    ]
+    if archive:
+        with ZipFile(source, "w") as data:
+            data.writestr("run.xml", raw)
+        args.extend(["--member", "run.xml", "--opaque-ids"])
+    else:
+        source.write_bytes(raw)
+    before = source.read_bytes()
+    if accepted:
+        assert main(args) == 0
+        report = output.read_bytes()
+        assert report == prepare_junit_report(raw, opaque_ids=archive).encode()
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["report_sha256"] == sha256(report).hexdigest()
+    else:
+        with pytest.raises(SystemExit) as error:
+            main(args)
+        captured = capsys.readouterr()
+        assert error.value.code == 2 and not output.exists() and not captured.out
+        assert "private_second" not in captured.err
+        if code in {"0", "1"}:
+            assert "pytest exit code" in captured.err and "JUnit" in captured.err
+    assert source.read_bytes() == before
+
+
+def test_report_command_matches_the_existing_script_without_touching_inputs(tmp_path, capsys):
+    from scripts.prepare_junit_report import prepare_report
+
+    source, output = tmp_path / "raw.xml", tmp_path / "results.xml"
+    source.write_bytes(_RAW)
+    command = ["prepare-junit-report", str(source), "--output", str(output)]
+    assert main(command) == 0
+    report = output.read_bytes()
+    assert b"private" not in report and b"<error" in report
+    assert parse_ci_attempt(report).outcomes == parse_ci_attempt(_RAW).outcomes
+    script_output = tmp_path / "script.xml"
+    prepare_report(source, script_output)
+    assert script_output.read_bytes() == report
+    output.write_bytes(b"existing")
+    with pytest.raises(SystemExit) as error:
+        main(command)
+    assert error.value.code == 2 and output.read_bytes() == b"existing"
+    assert source.read_bytes() == _RAW
+    assert "private" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("payload", [
+    b'<testsuite><testcase name="ok" file="private.py"/></testsuite>',
+    b'<testsuite><testcase name="ok">FAILED private</testcase></testsuite>',
+    b'{"private":true}', b"x" * (MAX_CI_STATUS_BYTES + 1),
+])
+def test_report_command_rejects_ambiguous_or_oversized_input_without_output(
+    tmp_path, payload, capsys,
+):
+    source, output = tmp_path / "untrusted.xml", tmp_path / "results.xml"
+    source.write_bytes(payload)
+    with pytest.raises(SystemExit) as error:
+        main(["prepare-junit-report", str(source), "--output", str(output)])
+    assert error.value.code == 2 and not output.exists()
+    message = capsys.readouterr().err
+    assert "invalid choice" not in message and "private" not in message
+    assert source.read_bytes() == payload
+
+
+def test_installed_report_command_works_without_a_source_checkout(tmp_path):
+    interpreter = os.environ.get("SCOPEPROOF_INSTALLED_PYTHON")
+    if not interpreter:
+        pytest.skip("requires an installed development wheel")
+    (tmp_path / "input.xml").write_bytes(_RAW)
+    result = subprocess.run(
+        [interpreter, "-I", "-B", "-m", "scopeproof_core.cli", "prepare-junit-report",
+         "input.xml", "--output", "results.xml"],
+        cwd=tmp_path, capture_output=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert b"private" not in result.stdout + result.stderr
+    report = (tmp_path / "results.xml").read_bytes()
+    assert b"private" not in report
+    assert parse_ci_attempt(report).outcomes == parse_ci_attempt(_RAW).outcomes
+    assert {p.name for p in tmp_path.iterdir()} == {"input.xml", "results.xml"}
+
+
+_OPAQUE = (
+    b'<testsuites name="private-project"><testsuite name="private/path" package="private">'
+    b'<testcase file="private-a" classname="private/class" name="private/url"/>'
+    b'<testcase file="private-b" classname="private/class" name="private/url">'
+    b'<failure message="private">private</failure></testcase>'
+    b'<testcase name="secret"><skipped/></testcase><testcase name="oops"><error/></testcase>'
+    b'<system-out>private</system-out></testsuite></testsuites>'
+)
+
+
+def test_opaque_report_requires_opt_in_and_keeps_each_distinct_result(tmp_path, capsys):
+    source, output = tmp_path / "raw.xml", tmp_path / "out.xml"
+    source.write_bytes(_OPAQUE)
+    with pytest.raises(ValueError, match="redacted"):
+        prepare_junit_report(_OPAQUE)
+    with pytest.raises(ValueError, match="redacted"):
+        parse_ci_attempt(_OPAQUE)
+    cmd = ["prepare-junit-report", str(source), "--opaque-ids", "--output", str(output)]
+    assert main(cmd) == 0
+    report = output.read_bytes()
+    assert source.read_bytes() == _OPAQUE
+    assert not any(x in report for x in (b"private", b"secret", b"oops", b"file=", b"classname="))
+    assert "private" not in capsys.readouterr().err
+    cases = parse_junit_artifact(report).suites[0].test_cases
+    assert [c.status.value for c in cases] == ["passed", "failure", "skipped", "error"]
+    assert all(re.fullmatch(r"scopeproof_opaque_[a-f0-9]{64}", c.test_name) for c in cases)
+    attempt = parse_ci_attempt(report)
+    assert list(attempt.outcomes.values()) == ["passed", "failed", "skipped", "failed"]
+    assert not attempt.suggested_mappings and not attempt.junit_name_sha256
+    assert attempt.head_sha is None and attempt.run_id is None
+    assert any("opaque" in msg for msg in attempt.warnings)
+    assert prepare_junit_report(_OPAQUE, opaque_ids=True).encode() == report
+
+
+def test_opaque_ids_follow_source_across_order_and_outcome_changes():
+    def outcomes(raw):
+        return parse_ci_attempt(prepare_junit_report(raw, opaque_ids=True).encode()).outcomes
+
+    first = b'<testcase name="a/b" file="one"/>'
+    second = b'<testcase name="a/b" file="two"/>'
+    template = b'<testsuite name="path/to">%s</testsuite>'
+    a, b = outcomes(template % (first + second))
+    assert outcomes(template % (second + first.replace(b"/>", b"><error/></testcase>"))) == {
+        b: "passed", a: "failed",
+    }
+    assert a not in outcomes(template.replace(b"path/to", b"path/two") % first)
+    assert a not in outcomes(template % first.replace(b"a/b", b"a/c"))
+
+
+@pytest.mark.parametrize("payload", [
+    _OPAQUE.replace(b"private-b", b"private-a"),
+    _OPAQUE.replace(b"<testsuite ", b'<testsuite tests="5" '),
+    _OPAQUE.replace(b"<error/>", b"<error/><failure/>"),
+    _OPAQUE.replace(b"secret", b" "),
+    _OPAQUE + b" " * MAX_CI_STATUS_BYTES,
+    b'<testsuite>' + b'<testcase name="a"/>' * 513 + b'</testsuite>',
+    b'<!DOCTYPE x>' + _OPAQUE, b"{}",
+])
+def test_opaque_preparation_rejects_ambiguous_and_invalid_inputs(payload):
+    with pytest.raises(ValueError) as error:
+        prepare_junit_report(payload, opaque_ids=True)
+    assert "private" not in str(error.value)
+
+
+@pytest.mark.parametrize("zipped", [False, True])
+def test_original_xml_is_distinct_from_prepared_xml_even_when_only_diagnostics_changed(
+    tmp_path, capsys, zipped,
+):
+    source = tmp_path / ("private.zip" if zipped else "private.xml")
+    receipts = []
+    changed = _OPAQUE.replace(b">private</failure>", b">other diagnostics</failure>")
+    for index, xml in enumerate((_OPAQUE, changed)):
+        target = tmp_path / f"clean-{index}.xml"
+        command = ["prepare-junit-report", str(source), "--opaque-ids", "--output", str(target)]
+        if zipped:
+            with ZipFile(source, "w") as archive:
+                archive.writestr("private/selected.xml", xml)
+            command.extend(["--member", "private/selected.xml"])
+        else:
+            source.write_bytes(xml)
+        command.append("--show-fingerprints")
+        assert main(command) == 0
+        captured = capsys.readouterr()
+        assert not captured.err and "private" not in captured.out
+        receipt = json.loads(captured.out)
+        assert receipt == {
+            "archive_sha256": sha256(source.read_bytes()).hexdigest() if zipped else None,
+            "original_xml_sha256": sha256(xml).hexdigest(),
+            "report_sha256": sha256(target.read_bytes()).hexdigest(),
+            "opaque_ids": True,
+        }
+        receipts.append(receipt)
+        with pytest.raises(SystemExit):
+            main(command)
+        assert not capsys.readouterr().out
+    assert receipts[0]["report_sha256"] == receipts[1]["report_sha256"]
+    assert receipts[0]["original_xml_sha256"] != receipts[1]["original_xml_sha256"]
+
+
+@pytest.mark.parametrize("zipped", [True, False])
+@pytest.mark.parametrize("opaque", [True, False])
+def test_pin_original_xml_before_preparing_a_report(tmp_path, capsys, zipped, opaque):
+    source = tmp_path / ("report.zip" if zipped else "report.xml")
+    output = tmp_path / "out.xml"
+    command = ["prepare-junit-report", str(source), "--output", str(output), "--show-fingerprints"]
+    if opaque:
+        command.append("--opaque-ids")
+    if zipped:
+        with ZipFile(source, "w") as archive:
+            archive.writestr("chosen.xml", _RAW)
+        command.extend(["--member", "chosen.xml", "--archive-sha256",
+                        sha256(source.read_bytes()).hexdigest()])
+    else:
+        source.write_bytes(_RAW)
+    before = source.read_bytes()
+    other = _RAW.replace(b"private-host", b"changed-host")
+    assert prepare_junit_report(other, opaque_ids=opaque) == prepare_junit_report(
+        _RAW, opaque_ids=opaque,
+    )
+    command.append("--original-xml-sha256")
+    for wrong in ("private-input", sha256(other).hexdigest()):
+        with pytest.raises(SystemExit) as exc:
+            main([*command, wrong])
+        captured = capsys.readouterr()
+        assert exc.value.code == 2 and not output.exists() and not captured.out
+        assert "original XML SHA-256" in captured.err and "private" not in captured.err
+    expected = sha256(_RAW).hexdigest()
+    assert main([*command, expected.upper()]) == 0
+    assert json.loads(capsys.readouterr().out)["original_xml_sha256"] == expected
+    assert output.read_text() == prepare_junit_report(_RAW, opaque_ids=opaque)
+    assert source.read_bytes() == before
+
+
+def test_filter_candidates_by_original_xml_digest_without_selecting_or_extracting(tmp_path, capsys):
+    from scopeproof_core.importers.ci_artifact import CIArtifactPreview
+
+    source = tmp_path / "artifact.zip"
+    with ZipFile(source, "w") as archive:
+        archive.writestr("first/results.xml", _RAW)
+        archive.writestr("other/private.xml", _OPAQUE)
+        archive.writestr("identical.json", _RAW)
+        archive.writestr("second/results.XML", _RAW)
+    data = source.read_bytes()
+    cmd = ["inspect-ci-artifact", str(source), "--archive-sha256", sha256(data).hexdigest(),
+           "--original-xml-sha256"]
+    expected = sha256(_RAW).hexdigest()
+    assert main([*cmd, expected.upper()]) == 0
+    result = CIArtifactPreview.model_validate_json(capsys.readouterr().out)
+    assert result.members == ("first/results.xml", "second/results.XML")
+    assert result.original_xml_sha256 == expected
+    assert result.archive_sha256 == sha256(data).hexdigest()
+    for bad in ("0" * 64, "private"):
+        with pytest.raises(SystemExit) as exc:
+            main([*cmd, bad])
+        captured = capsys.readouterr()
+        assert exc.value.code == 2 and not captured.out and "private" not in captured.err
+    assert set(tmp_path.iterdir()) == {source} and source.read_bytes() == data
+
+
+def test_inspect_candidates_and_pin_the_download_before_selecting_one_member(tmp_path, capsys):
+    from scopeproof_core.importers.ci_artifact import CIArtifactPreview
+
+    source, output = tmp_path / "artifact.zip", tmp_path / "out.xml"
+    member = "Linux runner/test.xml"
+    with ZipFile(source, "w") as archive:
+        archive.writestr(member, _RAW)
+        archive.writestr("other/test.xml", _OPAQUE)
+        archive.writestr("other/untested.json", b"private invalid content")
+    data = source.read_bytes()
+    digest = sha256(data).hexdigest()
+    inspect = ["inspect-ci-artifact", str(source)]
+    pin = ["--archive-sha256", "sha256:" + digest.upper()]
+    for flags in ([], pin):
+        assert main([*inspect, *flags]) == 0
+        captured = capsys.readouterr()
+        assert not captured.err and "private" not in captured.out
+        assert set(json.loads(captured.out)) == {"archive_sha256", "members"}
+        preview = CIArtifactPreview.model_validate_json(captured.out)
+        assert preview.archive_sha256 == digest
+        assert preview.members == (member, "other/test.xml", "other/untested.json")
+    assert set(tmp_path.iterdir()) == {source} and source.read_bytes() == data
+    prepare = ["prepare-junit-report", str(source), "--member", member, "--output", str(output)]
+    with ZipFile(source, "a") as archive:
+        archive.writestr("extra.xml", _RAW)
+    for command in (inspect, prepare, [*prepare, "--opaque-ids"]):
+        with pytest.raises(SystemExit) as exc:
+            main([*command, *pin])
+        captured = capsys.readouterr()
+        assert exc.value.code == 2 and not captured.out and not output.exists()
+        assert "archive SHA-256 does not match" in captured.err
+        assert "private" not in captured.err and member not in captured.err
+    source.write_bytes(data)
+    assert main([*prepare, *pin]) == 0
+    assert output.read_text() == prepare_junit_report(_RAW)
+    assert set(tmp_path.iterdir()) == {source, output} and source.read_bytes() == data
+
+
+def test_invalid_zip_inspection_never_lists_partial_candidates_or_reads_raw_xml(tmp_path, capsys):
+    archive = tmp_path / "archive.zip"
+    raw, output = tmp_path / "source.xml", tmp_path / "new.xml"
+    raw.write_bytes(_RAW)
+    with ZipFile(archive, "w") as source:
+        source.writestr("private-first.xml", _RAW)
+        source.writestr("../private-second.xml", _RAW)
+    inspect = ["inspect-ci-artifact", str(archive), "--original-xml-sha256",
+               sha256(_RAW).hexdigest()]
+    with pytest.raises(SystemExit) as exc:
+        main(inspect)
+    captured = capsys.readouterr()
+    assert exc.value.code == 2 and "simple relative paths" in captured.err
+    assert not captured.out and "private" not in captured.err
+    for command in (
+        [*inspect, "--archive-sha256", "private"],
+        ["prepare-junit-report", str(raw), "--archive-sha256", "a" * 64, "--output", str(output)],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main(command)
+        captured = capsys.readouterr()
+        assert exc.value.code == 2 and not captured.out and "private" not in captured.err
+        assert not output.exists()
+
+
+def test_prepare_from_artifact_selects_only_an_exact_safe_xml_member(tmp_path, capsys):
+    from scopeproof_core.importers.ci_artifact import read_ci_artifact_member
+
+    source, output = tmp_path / "report.zip", tmp_path / "out.xml"
+    with ZipFile(source, "w") as archive:
+        archive.writestr("first/test.xml", _RAW)
+        archive.writestr("second/test.xml", _OPAQUE)
+        archive.writestr("other.json", _RAW)
+    data = source.read_bytes()
+    with pytest.raises(ValueError, match="redacted"):
+        read_ci_artifact_member(data, "second/test.xml")
+    cli = ["prepare-junit-report", str(source), "--output", str(output)]
+    for member in ("", "test.xml", "SECOND/test.xml", "other.json", "../second/test.xml"):
+        with pytest.raises(SystemExit) as exc:
+            main([*cli, "--member", member, "--opaque-ids"])
+        assert exc.value.code == 2 and not output.exists()
+    with pytest.raises(SystemExit):
+        main([*cli, "--member", "second/test.xml"])
+    assert main([*cli, "--member", "second/test.xml", "--opaque-ids"]) == 0
+    assert output.read_text() == prepare_junit_report(_OPAQUE, opaque_ids=True)
+    assert source.read_bytes() == data
+    assert set(tmp_path.iterdir()) == {source, output}
+    with pytest.raises(SystemExit):
+        main([*cli, "--member", "first/test.xml"])
+    assert output.read_text() == prepare_junit_report(_OPAQUE, opaque_ids=True)
+    with ZipFile(source, "a") as archive:
+        archive.writestr("../unsafe.xml", _RAW)
+    with pytest.raises(SystemExit):
+        main([*cli[:-1], str(tmp_path / "other.xml"), "--member", "first/test.xml"])
+    assert set(tmp_path.iterdir()) == {source, output}
+    assert "private" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_already_opaque_ids_cannot_be_replaced_a_second_time(tmp_path, capsys, mixed):
+    once = prepare_junit_report(_OPAQUE, opaque_ids=True).encode()
+    if mixed:
+        once = once.replace(b"</testsuite>", b'<testcase name="private"/></testsuite>')
+    source, output = tmp_path / "prepared.xml", tmp_path / "results.xml"
+    source.write_bytes(once)
+    original = parse_ci_attempt(once)
+    scoped = parse_ci_attempt(once.replace(b"<testsuite>", b'<testsuite name="project">'))
+    assert len(scoped.junit_name_sha256) == int(mixed)
+    with pytest.raises(SystemExit) as exc:
+        main(["prepare-junit-report", str(source), "--opaque-ids", "--output", str(output)])
+    assert exc.value.code == 2 and not output.exists()
+    error = capsys.readouterr().err
+    assert "already contains opaque" in error and "private" not in error
+    assert once == source.read_bytes()
+    assert parse_ci_attempt(prepare_junit_report(once).encode()).outcomes == original.outcomes
+
+
+@pytest.mark.parametrize(("report", "suite"), [
+    (b'name="/private/workspace"', b""),
+    (b'package="https://example.invalid/private"', b""),
+    (b"", b'package="C:\\private\\tests"'),
+])
+@pytest.mark.parametrize("archive", [False, True])
+def test_report_only_output_refuses_paths_in_retained_scope(
+    tmp_path, capsys, report, suite, archive,
+):
+    raw = (
+        b'<testsuites %s><testsuite %s><testcase name="first"/>'
+        b'<testcase name="second"><failure/></testcase></testsuite></testsuites>'
+    ) % (report, suite)
+    source = tmp_path / ("input.zip" if archive else "input.xml")
+    output = tmp_path / "results.xml"
+    command = ["prepare-junit-report", str(source), "--output", str(output)]
+    if archive:
+        with ZipFile(source, "w") as handle:
+            handle.writestr("suite/test.xml", raw)
+        command.extend(["--member", "suite/test.xml"])
+    else:
+        source.write_bytes(raw)
+    original = source.read_bytes()
+    preview = parse_ci_attempt(raw)
+    assert "private" not in preview.model_dump_json()
+    with pytest.raises(SystemExit) as error:
+        main(command)
+    assert error.value.code == 2 and not output.exists()
+    messages = capsys.readouterr()
+    assert "--opaque-ids" in messages.err and "private" not in messages.err + messages.out
+    assert main([*command, "--opaque-ids"]) == 0
+    prepared = output.read_bytes()
+    assert b"private" not in prepared and b"first" not in prepared
+    assert list(parse_ci_attempt(prepared).outcomes.values()) == ["passed", "failed"]
+    assert source.read_bytes() == original
+
+
+def test_report_only_output_binds_ordinary_package_names_to_existing_case_ids():
+    raw = (
+        b'<testsuites name="backend" package="com.example"><testsuite package="orders.unit">'
+        b'<testcase name="first"/></testsuite></testsuites>'
+    )
+    prepared = prepare_junit_report(raw).encode()
+    assert b"com.example" in prepared and b"orders.unit" in prepared
+    assert parse_ci_attempt(raw).outcomes == parse_ci_attempt(prepared).outcomes

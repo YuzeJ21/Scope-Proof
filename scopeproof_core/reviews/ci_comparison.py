@@ -20,11 +20,17 @@ from scopeproof_core.schemas.models import ReviewBundle
 
 _Payload = Annotated[bytes, Field(min_length=1, max_length=MAX_CI_STATUS_BYTES)]
 _Change = Literal["added", "removed", "changed", "unchanged"]
-CI_COMPARISON_BOUNDARY = (
-    "Externally supplied CI context. Previous/current reflect supplied file order, "
-    "not verified chronology. ScopeProof does not authenticate these manifests, run tests, "
-    "or change the saved review, evidence or acceptance decision."
-)
+
+
+def comparison_boundary(last: Literal["Current", "Baseline"]) -> str:
+    return (
+        f"Externally supplied CI context. Previous/{last.lower()} reflect supplied file order, "
+        "not verified chronology. ScopeProof does not authenticate these manifests, run tests, "
+        "or change the saved review, evidence or acceptance decision."
+    )
+
+
+CI_COMPARISON_BOUNDARY = comparison_boundary("Current")
 
 
 class CITestComparison(BaseModel):
@@ -39,6 +45,13 @@ class CITestComparison(BaseModel):
     source_changed: bool = False
     metadata_changed: bool = False
     assertion_changed: bool = False
+    previous_other_commit_skip_ids: tuple[str, ...] = ()
+    other_commit_skip_ids: tuple[str, ...] = ()
+
+    @property
+    def retest_citations(self) -> tuple[str, ...]:
+        """Keep off-commit skip references separate from effective result citations."""
+        return (self.current.run_ids or self.other_commit_skip_ids) if self.current else ()
 
     @property
     def outcome_changed(self) -> bool:
@@ -60,6 +73,8 @@ class CITestComparison(BaseModel):
         if self.current.status == "stale":
             return "Different commit only"
         if self.current.status == "unknown" and not self.current.run_ids:
+            if self.other_commit_skip_ids:
+                return "Skipped only on a different commit"
             return "No result supplied"
         return None
 
@@ -101,6 +116,17 @@ def _parse_manifest(payload: bytes) -> CIStatusManifest:
         return load_ci_status_manifest(payload)
     except ValidationError:
         raise ValueError("CI comparison input does not match the manifest format") from None
+
+
+def _other_commit_skips(manifest: CIStatusManifest, head: str) -> dict[str, list[str]]:
+    """Keep observations in report order and outside the effective test result."""
+    skips: dict[str, list[str]] = {}
+    for run in manifest.runs:
+        if run.head_sha != head:
+            for test, outcome in run.outcomes.items():
+                if outcome == "skipped":
+                    skips.setdefault(test, []).append(run.run_id)
+    return skips
 
 
 def _tests(
@@ -233,6 +259,9 @@ class CIStatusComparison(BaseModel):
         current, current_criteria = _tests(self.current_snapshot)
         previous_runs = {run.run_id: run for run in previous_manifest.runs}
         current_runs = {run.run_id: run for run in current_manifest.runs}
+        head = self.bundle.review.head_sha
+        prior_skips = _other_commit_skips(previous_manifest, head)
+        other_skips = _other_commit_skips(current_manifest, head)
         rows = []
         for test_id in sorted(previous.keys() | current.keys()):
             before, after = previous.get(test_id), current.get(test_id)
@@ -256,6 +285,8 @@ class CIStatusComparison(BaseModel):
                 previous_criterion_ids=before_ids, current_criterion_ids=after_ids,
                 previous=before, current=after,
                 source_changed=source, metadata_changed=metadata, assertion_changed=assertion,
+                previous_other_commit_skip_ids=tuple(prior_skips.get(test_id, ())),
+                other_commit_skip_ids=tuple(other_skips.get(test_id, ())),
             ))
         return tuple(rows)
 

@@ -86,6 +86,72 @@ def test_same_target_union_is_canonical_and_group_removal_only_removes_that_targ
         module.build_drafted_junit_import(state, XML, revised, importer="CONSTRUCTED actor")
 
 
+def test_unstage_cases_resolves_overlapping_scopes_without_changing_results():
+    module = api()
+    state = exact_head_state()
+    xml = XML.replace(b'<testcase name="first"/>', (
+        b'<testcase name="first"/><testcase name="second"><skipped/></testcase>'
+    ))
+    first, second, other = "suite-0001-case-0001", "suite-0001-case-0002", "suite-0002-case-0001"
+    draft = module.extend_junit_mapping_draft(
+        state, xml, module.new_junit_mapping_draft(state, xml), [
+            choice("suite-0001", "AC-01"), choice(second, "AC-01"), choice("suite-0002", "AC-02"),
+        ], importer="Constructed",
+    )
+    before = draft.model_dump_json(), state.model_dump_json()
+    for payload, cases in ((xml, []), (xml, [second, other]), (xml + b" ", [second])):
+        with pytest.raises(ValueError):
+            module.remove_junit_mapping_cases(
+                state, payload, draft, "AC-01", cases, importer="Constructed",
+            )
+    revised = module.remove_junit_mapping_cases(
+        state, xml, draft, "AC-01", [second], importer="Constructed",
+    )
+    candidate = module.build_drafted_junit_import(state, xml, revised, importer="Constructed")
+    assert [(m.criterion_id, m.test_case_ids) for m in candidate.criterion_mappings] == [
+        ("AC-01", [first]), ("AC-02", [other]),
+    ]
+    assert candidate.totals.skipped == candidate.totals.failures == 1
+    empty = module.remove_junit_mapping_cases(
+        state, xml, revised, "AC-01", [first], importer="Constructed",
+    )
+    assert {s.criterion_id for s in empty.selections} == {"AC-02"}
+    assert (draft.model_dump_json(), state.model_dump_json()) == before
+
+
+def test_move_only_explicit_cases_between_known_targets_in_one_draft_edit():
+    module = api()
+    state = exact_head_state()
+    xml = XML.replace(b'<testcase name="first"/>', (
+        b'<testcase name="first"/><testcase name="also_first"><skipped/></testcase>'
+    ))
+    draft = module.extend_junit_mapping_draft(
+        state, xml, module.new_junit_mapping_draft(state, xml), [
+            choice("suite-0001", "AC-01"), choice("suite-0002", "AC-02"),
+        ], importer="Constructed",
+    )
+    before = draft.model_dump_json(), state.model_dump_json()
+    skipped, failed = "suite-0001-case-0002", "suite-0002-case-0001"
+    links = {skipped: "AC-01", failed: "AC-02"}
+    for selected, target in (
+        (links, "AC-01"), (links, "AC-90"), ({**links, skipped: "AC-02"}, "AC-03"),
+        ({"suite-0001": "AC-01"}, "AC-03"), ({}, "AC-03"),
+    ):
+        with pytest.raises(ValueError):
+            module.edit_junit_mapping_cases(
+                state, xml, draft, selected, destination=target, importer="Constructed",
+            )
+    moved = module.edit_junit_mapping_cases(
+        state, xml, draft, links, destination="AC-03", importer="Constructed",
+    )
+    candidate = module.build_drafted_junit_import(state, xml, moved, importer="Constructed")
+    assert [(m.criterion_id, m.test_case_ids) for m in candidate.criterion_mappings] == [
+        ("AC-01", ["suite-0001-case-0001"]), ("AC-03", [skipped, failed]),
+    ]
+    assert candidate.totals.skipped == candidate.totals.failures == 1
+    assert (draft.model_dump_json(), state.model_dump_json()) == before
+
+
 def test_draft_rejects_replacement_bytes_even_when_scope_ids_are_identical():
     module = api()
     state = exact_head_state()

@@ -59,6 +59,26 @@ def _statuses(app: AppTest) -> list[dict]:
     return app.table[0].value.to_dict(orient="records")
 
 
+def test_supplied_pass_cannot_displace_the_saved_failure_in_the_plan(manifest_payload):
+    from tests.apps.test_ci_comparison import _check_plan, _upload
+    from tests.apps.test_junit_audit import reopen
+
+    app, state, _, path = reopen()
+    before = path.read_bytes()
+    app.selectbox(key="selected_criterion").set_value("AC-02").run()
+    plan = _check_plan(app).code[0].value
+    assert "Saved JUnit · constructed-junit-import · suite-0001-case-0002 · failure" in plan
+    manifest_payload["runs"][-1]["outcomes"]["row_access"] = "passed"
+    app = _upload(app, json.dumps(manifest_payload).encode())
+    panel = _check_plan(app)
+    assert panel.code[0].value == plan and "row_access" not in plan
+    assert panel.dataframe[0].value["Mapped test"].tolist() == ["row_access"]
+    assert "Passed" in panel.dataframe[0].value["Attempt outcomes"].iloc[0]
+    app = _upload(app, None)
+    assert _check_plan(app).code[0].value == plan and not _check_plan(app).dataframe
+    assert app.session_state["review_state"] == state and path.read_bytes() == before
+
+
 def test_ci_display_uses_current_manifest_and_shows_explicit_run_source(
     manifest_payload: dict,
 ) -> None:

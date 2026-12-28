@@ -12,10 +12,12 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from scopeproof_core.importers.ci_attempt import parse_ci_attempt
+from scopeproof_core.importers.ci_attempt import parse_ci_attempt, prepare_junit_report
 from scopeproof_core.reviews.ci_status import MAX_CI_STATUS_BYTES
+from scopeproof_core.schemas.strict_json import require_unique_json_fields
 
 MAX_CI_ARTIFACT_BYTES = 4 * 1024 * 1024
+MAX_JUNIT_RECEIPT_BYTES = 2048
 _MAX_ENTRIES = 32
 _MAX_RATIO = 200
 _INVALID = "Choose an intact, single-volume ZIP containing only XML or JSON reports."
@@ -33,6 +35,7 @@ class CIArtifactPreview(BaseModel):
 
     archive_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     members: tuple[str, ...] = Field(min_length=1, max_length=_MAX_ENTRIES)
+    original_xml_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 def _directory(payload: bytes) -> tuple[int, int]:
@@ -189,19 +192,103 @@ def _reports(payload: bytes) -> dict[str, bytes]:
         raise ValueError(_INVALID) from None
 
 
-def inspect_ci_artifact(payload: bytes) -> CIArtifactPreview:
-    """Validate the container without treating any member as a CI result."""
+def normalize_archive_sha256(value: str) -> str:
+    """Accept a copied provider digest or a bare hash without echoing invalid input."""
+    match = re.fullmatch(r"(?:sha256:)?([a-fA-F0-9]{64})", value)
+    if not match:
+        raise ValueError("Supply the 64 hexadecimal characters of the archive SHA-256.")
+    return match[1].lower()
+
+
+def normalize_original_xml_sha256(value: str) -> str:
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", value):
+        raise ValueError("Supply the 64 hexadecimal characters of the original XML SHA-256.")
+    return value.lower()
+
+
+def inspect_ci_artifact(
+    payload: bytes, *, expected_original_xml_sha256: str | None = None,
+) -> CIArtifactPreview:
+    """Validate all members before narrowing candidates. No report is selected or parsed."""
+    reports = _reports(payload)
+    members = tuple(reports)
+    digest = None
+    if expected_original_xml_sha256 is not None:
+        digest = normalize_original_xml_sha256(expected_original_xml_sha256)
+        members = tuple(
+            name for name, raw in reports.items()
+            if name.lower().endswith(".xml") and sha256(raw).hexdigest() == digest
+        )
+        if not members:
+            raise ValueError("No XML member matches the original XML SHA-256. Check the download.")
     return CIArtifactPreview(
-        members=tuple(_reports(payload)), archive_sha256=sha256(payload).hexdigest(),
+        members=members, archive_sha256=sha256(payload).hexdigest(), original_xml_sha256=digest,
     )
+
+
+def _selected_member(payload: bytes, member: str) -> bytes:
+    reports = _reports(payload)
+    if not isinstance(member, str) or member not in reports:
+        raise ValueError("Please select a report from the current ZIP.")
+    return reports[member]
+
+
+class JUnitPreparationFingerprints(BaseModel, frozen=True, strict=True, extra="forbid"):
+    """A local preparation receipt without file paths, names or test output."""
+
+    archive_sha256: str | None = Field(pattern=r"^[0-9a-f]{64}$")
+    original_xml_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    report_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    opaque_ids: bool
+
+    @classmethod
+    def from_receipt(cls, payload: bytes) -> JUnitPreparationFingerprints:
+        if not isinstance(payload, bytes) or not 0 < len(payload) <= MAX_JUNIT_RECEIPT_BYTES:
+            raise ValueError("Supply a JUnit preparation receipt up to 2 KiB.")
+        try:
+            require_unique_json_fields(payload, artifact="JUnit preparation receipt")
+            return cls.model_validate_json(payload)
+        except ValueError:
+            raise ValueError("Use the complete JSON receipt from prepare-junit-report.") from None
+
+
+def prepare_junit_with_fingerprints(
+    payload: bytes, *, member: str | None = None, opaque_ids: bool = False,
+    expected_original_xml_sha256: str | None = None,
+) -> tuple[str, JUnitPreparationFingerprints]:
+    """Hash the same validated input bytes used to build this report."""
+    raw = payload if member is None else _selected_member(payload, member)
+    if member is not None and not member.lower().endswith(".xml"):
+        raise ValueError("Choose a JUnit report named .xml.")
+    if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_CI_STATUS_BYTES:
+        raise ValueError("Choose a nonempty JUnit report up to 1 MiB.")
+    digest = sha256(raw).hexdigest()
+    if (
+        expected_original_xml_sha256 is not None
+        and digest != normalize_original_xml_sha256(expected_original_xml_sha256)
+    ):
+        raise ValueError("The original XML SHA-256 does not match. Check the selected report.")
+    report = prepare_junit_report(raw, opaque_ids=opaque_ids)
+    return report, JUnitPreparationFingerprints(
+        archive_sha256=sha256(payload).hexdigest() if member is not None else None,
+        original_xml_sha256=digest,
+        report_sha256=sha256(report.encode()).hexdigest(),
+        opaque_ids=opaque_ids,
+    )
+
+
+def prepare_junit_artifact_member(
+    payload: bytes, member: str, *, opaque_ids: bool = False,
+) -> str:
+    """Prepare only an explicitly chosen XML member after checking the whole archive."""
+    if member is None:
+        raise ValueError("Please select a report from the current ZIP.")
+    return prepare_junit_with_fingerprints(payload, member=member, opaque_ids=opaque_ids)[0]
 
 
 def read_ci_artifact_member(payload: bytes, member: str) -> bytes:
     """Recheck the supplied archive and return only an exact, supported single attempt."""
-    reports = _reports(payload)
-    if not isinstance(member, str) or member not in reports:
-        raise ValueError("Please select a report from the current ZIP.")
-    raw = reports[member]
+    raw = _selected_member(payload, member)
     preview = parse_ci_attempt(raw)
     if (preview.format == "junit") != member.lower().endswith(".xml"):
         raise ValueError("Choose JUnit results named .xml or single-run CI results named .json.")

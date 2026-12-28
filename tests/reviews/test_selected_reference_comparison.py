@@ -91,6 +91,36 @@ def test_empty_new_snapshots_are_available_but_legacy_projection_is_unknown():
     assert legacy.reviewer_selected_references_compared is False
 
 
+def test_lost_reference_requires_known_active_records_and_an_existing_decision():
+    from tests.reviews.test_reference_audit import correct, withdraw
+
+    state, snapshot = source_state()
+    selected = append(state, snapshot)
+    assert not compare_reviews(selected.bundle, state.bundle).reference_recheck_ids()
+    decided = append_resolution(selected, ResolutionEvent(
+        criterion_id=selected.bundle.criteria[0].criterion_id,
+        decision=HumanDecision.ACCEPTED_EXCEPTION, comment="Constructed exception",
+    ))
+    corrected = correct(decided, snapshot)
+    pair = compare_reviews(decided.bundle, corrected.bundle)
+    assert pair.reference_recheck_ids() == {decided.bundle.criteria[0].criterion_id}
+    changed = decided.bundle.model_copy(deep=True)
+    original = changed.reviewer_selected_references[0]
+    changed.reviewer_selected_references[0] = original.model_copy(
+        update={"rationale": "Same ID, different context"},
+    )
+    assert compare_reviews(decided.bundle, changed).reference_recheck_ids()
+    withdrawn = withdraw(decided)
+    assert not compare_reviews(withdrawn.bundle, decided.bundle).reference_recheck_ids()
+    assert not compare_reviews(decided.bundle, decided.bundle).reference_recheck_ids()
+    # A legacy record has no terminal event and cannot encode a same-location correction.
+    loss = compare_reviews(decided.bundle, withdrawn.bundle)
+    for side in ("previous", "current"):
+        data = loss.model_dump(mode="json")
+        data["selected_reference_comparison"].pop(f"{side}_reference_events")
+        assert not ReviewComparison.model_validate(data).reference_recheck_ids()
+
+
 def test_identical_complete_record_is_preserved_on_both_sides():
     _, current = constructed_pair()
     context = projection(current, current)

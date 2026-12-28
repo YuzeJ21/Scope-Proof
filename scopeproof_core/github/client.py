@@ -987,6 +987,14 @@ class GitHubClient:
         ):
             raise GitHubIngestionError(mismatch)
 
+    @staticmethod
+    def _pull_text(metadata: dict) -> tuple[str, str]:
+        title = metadata.get("title", "")
+        body = metadata.get("body")
+        if not isinstance(title, str) or (body is not None and not isinstance(body, str)):
+            raise GitHubIngestionError("GitHub returned malformed pull request metadata.")
+        return title, body or ""
+
     def fetch_pull_request(self, url: str) -> PullRequestSnapshot:
         owner, repository, pr_number = parse_pr_url(url)
         full_repository = f"{owner}/{repository}"
@@ -1004,10 +1012,7 @@ class GitHubClient:
             expected_repository=full_repository,
             expected_pr_number=pr_number,
         )
-        title = pr_data.get("title", "")
-        body = pr_data.get("body")
-        if not isinstance(title, str) or (body is not None and not isinstance(body, str)):
-            raise GitHubIngestionError("GitHub returned malformed pull request metadata.")
+        self._pull_text(pr_data)
         repository_id = pr_data["base"]["repo"].get("id")
         verified_repository_id = (
             repository_id
@@ -1184,7 +1189,7 @@ class GitHubClient:
             expected_head_sha=head_sha,
             collection_notes=tuple(note for note in (check_issue, status_issue) if note),
         )
-        _, _, final_base_sha, final_head_sha = self._read_pull_metadata(
+        final_pr, _, final_base_sha, final_head_sha = self._read_pull_metadata(
             self._get(pr_path, budget=budget),
             expected_repository=full_repository,
             expected_pr_number=pr_number,
@@ -1193,12 +1198,17 @@ class GitHubClient:
             raise GitHubIngestionError(
                 "Pull request head or base changed during ingestion. Retry the review."
             )
+        # A PR body can change independently of both SHAs. Use the last public read for
+        # requirements and closing references. An explicit null clears the description.
+        if "body" in pr_data and "body" not in final_pr:
+            raise GitHubIngestionError("GitHub returned incomplete pull request metadata.")
+        title, description = self._pull_text(final_pr)
         return PullRequestSnapshot(
             repository=full_repository,
             repository_visibility=repository_visibility,
             pr_number=pr_number,
             title=title,
-            description=body or "",
+            description=description,
             html_url=f"https://github.com/{full_repository}/pull/{pr_number}",
             base_sha=base_sha,
             head_sha=head_sha,

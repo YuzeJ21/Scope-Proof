@@ -6,8 +6,8 @@ import json
 
 from scopeproof_core.reporting.exporters import (
     _render_markdown_code,
+    _review_markdown,
     _validated_exportable,
-    export_markdown,
 )
 from scopeproof_core.reviews.historical_analysis import HistoricalAnalysisReport
 
@@ -28,15 +28,7 @@ def export_historical_markdown(report: HistoricalAnalysisReport) -> str:
     report = _validated_report(report)
     analysis = report.analysis
     selection = report.selection
-    body = export_markdown(analysis)
-    if not body.startswith("# ScopeProof Acceptance Review\n"):
-        raise ValueError("historical report requires the supported bundle report format")
-    body = body.replace(
-        "# ScopeProof Acceptance Review", "## Historical acceptance-review details", 1,
-    )
-    body = body.replace(
-        "**Review status:**", "**Historical review status (installed policy):**", 1,
-    )
+    body = _review_markdown(analysis, historical=True)
     lines = [
         "# ScopeProof Historical Analysis", "", f"> {report.boundary}", "",
         f"- Owning record: {_render_markdown_code(selection.review_id)}",

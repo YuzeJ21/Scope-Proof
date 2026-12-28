@@ -16,6 +16,7 @@ from scopeproof_core.criteria.confirmation import normalized_criteria_sha256
 from scopeproof_core.gates.validation import validated_review_state
 from scopeproof_core.schemas.models import (
     MAX_JUNIT_IMPORTS_PER_REVIEW,
+    ZERO_ASSERTIONS_WARNING,
     JUnitCaseResult,
     JUnitCaseStatus,
     JUnitCriterionMapping,
@@ -53,8 +54,29 @@ _FIXED_LIMITATIONS = (
 )
 
 
+JUnitWarningCode = Literal[
+    "output_discarded", "declared_counts_differ", "names_redacted", "other_warning",
+    "pass_without_assertions",
+]
+
+
+def junit_warning_codes(warnings: list[str]) -> tuple[JUnitWarningCode, ...]:
+    """Use known parser messages without exposing arbitrary retained warning text."""
+    known: dict[str, JUnitWarningCode] = {
+        _DISCARDED_WARNING: "output_discarded",
+        _COUNT_WARNING: "declared_counts_differ",
+        _REDACTED_NAME_WARNING: "names_redacted",
+        ZERO_ASSERTIONS_WARNING: "pass_without_assertions",
+    }
+    return tuple(dict.fromkeys(known.get(w, "other_warning") for w in warnings))
+
+
 class JUnitImportError(ValueError):
     """A bounded public error that never exposes artifact contents."""
+
+
+class JUnitRetryError(JUnitImportError):
+    """A case combines attempts that cannot be represented by one reported outcome."""
 
 
 class ParsedJUnitSuite(BaseModel):
@@ -191,7 +213,26 @@ def _totals_for_cases(cases: list[JUnitCaseResult]) -> JUnitResultTotals:
     )
 
 
+def _check_assertion_total(element: ElementTree.Element) -> None:
+    """A declared aggregate needs explicit counts, including for failed or skipped cases."""
+    if "assertions" not in element.attrib:
+        return
+
+    def count(node: ElementTree.Element) -> int:
+        raw = node.get("assertions", "").strip()
+        if not re.fullmatch(r"[0-9]{1,20}", raw):
+            raise JUnitImportError(
+                "A JUnit assertion total requires a non-negative count of up to 20 digits "
+                "on the group and every case."
+            )
+        return int(raw)
+
+    if count(element) != sum(count(case) for case in element.iter("testcase")):
+        raise JUnitImportError("JUnit assertion total differs from its case counts.")
+
+
 def _declared_counts_differ(element: ElementTree.Element, totals: JUnitResultTotals) -> bool:
+    _check_assertion_total(element)
     declared = {
         "tests": _declared_count(element, "tests"),
         "failures": _declared_count(element, "failures"),
@@ -231,6 +272,13 @@ def _parse_case(
         for name in element.attrib
     ):
         raise JUnitImportError("JUnit test case has an unsupported outcome attribute.")
+    if any(child.tag in {"flakyFailure", "flakyError", "rerunFailure", "rerunError"}
+           for child in element):
+        raise JUnitRetryError(
+            f"JUnit {suite_id}-case-{case_number:04d} contains embedded retries. "
+            "Check the original job and supply separate reports for each attempt. "
+            "Keep earlier failures visible."
+        )
     result_markers: list[str] = []
     discarded = False
     for child in element:
@@ -262,6 +310,7 @@ def _parse_case(
             class_name=class_name,
             test_name=test_name,
             status=JUnitCaseStatus(marker),
+            zero_assertions_reported=reports_zero_assertions(element),
         )
     except ValidationError:
         raise JUnitImportError("JUnit names exceed the supported length or shape.") from None
@@ -314,6 +363,15 @@ def _parse_suite(
     )
 
 
+def reports_zero_assertions(node: ElementTree.Element) -> bool:
+    """Only an explicit zero on a marker-free, structurally checked case raises a caution."""
+    return (
+        node.tag == "testcase"
+        and re.fullmatch("0+", node.get("assertions", "").strip()) is not None
+        and not any(child.tag in {"failure", "error", "skipped"} for child in node)
+    )
+
+
 def parse_junit_artifact(artifact_bytes: bytes) -> ParsedJUnitArtifact:
     """Return a bounded sanitized projection without interpreting external references."""
 
@@ -349,6 +407,16 @@ def parse_junit_artifact(artifact_bytes: bytes) -> ParsedJUnitArtifact:
         raise JUnitImportError("JUnit artifact exceeds the element limit.")
     for element in elements:
         element_name = _local_name(element.tag)
+        # A marker-free case means passed only when no unrecognized outcome
+        # text was discarded. Keep diagnostics inside their supported elements.
+        if element_name in {"testsuites", "testsuite", "testcase", "properties"} and (
+            (element.text or "").strip(" \t\r\n")
+            or any((child.tail or "").strip(" \t\r\n") for child in element)
+        ):
+            raise JUnitImportError(
+                "JUnit contains unexpected text outside result or output elements. "
+                "Use failure, error or skipped elements for non-passing tests."
+            )
         for attribute_name in element.attrib:
             _local_name(attribute_name)
             if element_name in {"testsuite", "testsuites"} and attribute_name not in {
@@ -357,6 +425,7 @@ def parse_junit_artifact(artifact_bytes: bytes) -> ParsedJUnitArtifact:
                 "failures",
                 "errors",
                 "skipped",
+                "assertions",
                 "time",
                 "timestamp",
                 "hostname",
@@ -416,6 +485,8 @@ def parse_junit_artifact(artifact_bytes: bytes) -> ParsedJUnitArtifact:
         warnings.append(_COUNT_WARNING)
     if names_redacted:
         warnings.append(_REDACTED_NAME_WARNING)
+    if any(case.zero_assertions_reported for case in all_cases):
+        warnings.append(ZERO_ASSERTIONS_WARNING)
     return ParsedJUnitArtifact(
         artifact_sha256=sha256(artifact_bytes).hexdigest(),
         suites=suites,

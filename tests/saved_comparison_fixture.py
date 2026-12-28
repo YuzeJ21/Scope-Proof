@@ -44,6 +44,7 @@ def _constructed_state(
     revision_number: int = 1, selected_context: str | None = None,
     failing_checks: bool = False,
     requirement_text: str = "Export CSV",
+    required_level: EvidenceLevel = EvidenceLevel.E2,
     repository: str = "acme/widget",
 ) -> ReviewState:
     files = [
@@ -90,7 +91,7 @@ def _constructed_state(
         fetched_at=datetime(2026, 10, 30, 12, tzinfo=UTC), files=files,
     )
     criterion = Criterion(
-        criterion_id="AC-01", text=requirement_text, required_evidence_level=EvidenceLevel.E2,
+        criterion_id="AC-01", text=requirement_text, required_evidence_level=required_level,
     )
     bundle = build_review(snapshot, {
         "fixture": "constructed-durable-saved-comparison-v1",

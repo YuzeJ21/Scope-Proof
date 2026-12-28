@@ -193,9 +193,16 @@ def test_full_state_handoff_invites_final_acceptance_when_prerequisites_are_met(
         assert "Final Acceptance Guidance" not in render(accepted)
 
 
-def test_bare_bundle_and_historical_handoff_exclude_current_prerequisites(tmp_path: Path) -> None:
-    active = _previous_policy_record(accepted=True)
+@pytest.mark.parametrize(("accepted", "linked"), [(True, True), (False, True), (True, False)])
+def test_bare_bundle_and_historical_handoff_exclude_current_prerequisites(
+    tmp_path: Path, accepted: bool, linked: bool,
+) -> None:
+    active = _previous_policy_record(accepted=accepted)
     assert active.bundle is not None
+    if not linked:
+        active.bundle.resolutions[0].runtime_evidence_id = None
+        active.resolution_events[0].runtime_evidence_id = None
+        _recompute_gate(active)
     state = revise_criteria(
         active, [Criterion(criterion_id="AC-01", text="Export filtered CSV")],
         "Export filtered CSV",
@@ -207,7 +214,21 @@ def test_bare_bundle_and_historical_handoff_exclude_current_prerequisites(tmp_pa
         assert report.analysis == state.analysis_history[0]
         historical = export_historical_markdown(report)
 
-    assert "Historical review status (installed policy):** Review complete" in historical
+    if not accepted:
+        assert "final_acceptance_required" in historical
+        assert "## What To Do Next" in export_markdown(active.bundle)
+    elif linked:
+        assert "Historical review status (installed policy):** Review complete" in historical
+    assert "## What To Do Next" not in historical
+    assert "Record final acceptance only after" not in historical
+    assert "**Recorded recommendation:**" in historical
+    assert "**Recommended action:**" not in historical
+    if linked:
+        assert "**Recorded verification:** E3 (below required E4)" in historical
+    else:
+        assert "**Recorded verification:** No linked verification" in historical
+        assert "E3 (below required E4)" not in historical
+        assert "Not linked to a current manual resolution" not in historical
     for export in (export_markdown(active.bundle), export_html(active.bundle), historical):
         assert "Final Acceptance Prerequisites" not in export
         assert "Final Acceptance Guidance" not in export

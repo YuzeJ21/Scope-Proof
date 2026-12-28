@@ -74,6 +74,36 @@ def test_requirements_stdout_and_atomic_file_are_identical(tmp_path, capsys, for
     assert path.read_bytes() == before
 
 
+def test_change_worksheet_cli_pins_the_revisions_and_protects_the_destination(tmp_path, capsys):
+    from scopeproof_core.reporting.criteria_comparison import export_change_worksheet
+    from scopeproof_core.reviews.criteria_comparison import CriteriaRevisionComparison
+    from tests.reporting.test_criteria_comparison import change_state
+
+    pair = change_state("Keep at most 4 files.", "Keep below 4 files.")
+    state, store, path = saved(tmp_path, pair)
+    before = path.read_bytes()
+    base = args(state, store)
+    assert main(base) == 0
+    report = CriteriaRevisionComparison.model_validate_json(capsys.readouterr().out)
+    expected = export_change_worksheet(report, "AC-01")
+    command = [*base, "--worksheet", "AC-01"]
+    assert main(command) == 0
+    assert capsys.readouterr().out == expected
+    target = tmp_path / "worksheet.txt"
+    write = [*command, "--output", str(target)]
+    assert main(write) == 0 and capsys.readouterr().out == ""
+    assert target.read_text() == expected
+    target.write_text("Retain reviewer work")
+    stale = list(command)
+    stale[stale.index("--expected-state-fingerprint") + 1] = "0" * 64
+    for invalid in (write, stale, [*base, "--worksheet", "AC-99"], [*command, "--format", "json"]):
+        with pytest.raises(SystemExit) as exc:
+            main(invalid)
+        assert exc.value.code == 2 and not capsys.readouterr().out
+        assert target.read_text() == "Retain reviewer work"
+    assert path.read_bytes() == before
+
+
 def test_unknown_provenance_is_requirements_only_and_never_relaxes_acceptance(tmp_path, capsys):
     state = historical_analysis_state()
     state.analysis_history[0].review.criteria_source_provenance = None

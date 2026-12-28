@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import stat
+import sys
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -28,6 +30,8 @@ from scopeproof_core.cli_junit_audit import register_junit_audit_commands
 from scopeproof_core.cli_transfer import register_transfer_commands
 from scopeproof_core.criteria.confirmation import (
     build_criteria_source_provenance,
+    pr_description_changed,
+    pr_description_revision,
     read_exact_utf8_text,
     validate_criteria_source_confirmation,
 )
@@ -40,15 +44,31 @@ from scopeproof_core.evals.comparison_runner import run_bundled_comparison_bench
 from scopeproof_core.evals.metrics import EvidenceQualityMetrics
 from scopeproof_core.evals.runner import run_bundled_benchmark
 from scopeproof_core.gates.evaluator import evaluate_gate
-from scopeproof_core.github.client import GitHubClient, GitHubIngestionError
+from scopeproof_core.github.client import GitHubClient, GitHubIngestionError, parse_pr_url
+from scopeproof_core.importers.ci_artifact import (
+    MAX_CI_ARTIFACT_BYTES,
+    MAX_JUNIT_RECEIPT_BYTES,
+    inspect_ci_artifact,
+    normalize_archive_sha256,
+    prepare_junit_with_fingerprints,
+)
 from scopeproof_core.importers.junit import (
     MAX_JUNIT_BYTES,
     JUnitMappingDocument,
     build_junit_evidence_import,
     parse_junit_artifact,
 )
-from scopeproof_core.reporting.ci_comparison import export_ci_comparison_html
+from scopeproof_core.reporting.ci_comparison import (
+    WorksheetReports,
+    check_ci_text,
+    check_manifest_context,
+    decision_ci_positions,
+    export_ci_comparison_html,
+    note_result_warnings,
+    worksheet_ci_rechecks,
+)
 from scopeproof_core.reporting.ci_snapshot import (
+    CIStatusSnapshot,
     build_ci_status_snapshot,
     export_ci_status_snapshot_html,
 )
@@ -61,27 +81,47 @@ from scopeproof_core.reporting.exporters import (
     export_markdown,
 )
 from scopeproof_core.retrieval.engine import retrieve_evidence_with_diagnostics
-from scopeproof_core.reviews.ci_comparison import compare_ci_status
+from scopeproof_core.reviews.ci_comparison import CIStatusComparison, compare_ci_status
 from scopeproof_core.reviews.ci_continuation import (
     MAX_CI_CONTINUATION_BYTES,
     export_ci_continuation,
     load_ci_continuation,
 )
+from scopeproof_core.reviews.ci_history import selected_report_manifest
+from scopeproof_core.reviews.ci_note import (
+    check_decision_history,
+    check_decision_note,
+    check_retained_decision_note,
+    retained_ci_analysis,
+)
+from scopeproof_core.reviews.ci_preparation import (
+    MAX_GUIDED_ATTEMPTS,
+    MAX_JOB_SUMMARY_CHARS,
+    compare_supplied_links,
+)
+from scopeproof_core.reviews.ci_report_check import ReportCheck, check_ci_report, report_targets
 from scopeproof_core.reviews.ci_status import (
     MAX_CI_STATUS_BYTES,
     CIStatusManifest,
+    ReportFingerprints,
+    changed_links_sha256,
     load_ci_status_manifest,
+    saved_test_positions,
 )
 from scopeproof_core.reviews.comparison import compare_reviews
+from scopeproof_core.reviews.junit_suggestions import assigned_name_cautions
 from scopeproof_core.reviews.lifecycle import (
     acceptance_requires_comment,
     append_external_verification,
     append_file_scope_decision,
     append_junit_evidence_import,
     append_resolution,
+    append_runtime_change_request,
     new_review_state,
 )
+from scopeproof_core.reviews.resolution_history import current_change_observation, recheck_cautions
 from scopeproof_core.schemas.models import (
+    GITHUB_REPOSITORY_PATTERN,
     ActionValidationRecord,
     CriteriaSourceProvenance,
     Criterion,
@@ -109,6 +149,20 @@ from scopeproof_core.storage.atomic_files import (
     rollback_created_file,
 )
 from scopeproof_core.storage.json_store import JsonReviewStore
+from scopeproof_core.verification.check_ideas import (
+    MAX_REPLY_BYTES,
+    SENTENCE_FOCUSES,
+    WORKSHEET_FOCUSES,
+    IdeaRequest,
+    check_worksheet,
+    manual_worksheet,
+    sentence_choices,
+)
+from scopeproof_core.verification.plan import (
+    VerificationPlan,
+    boundary_choices,
+    verification_plan,
+)
 from scopeproof_core.verification.service import build_findings
 from scopeproof_core.version import __version__
 
@@ -178,6 +232,13 @@ def _build_bundle(
     input_origin: ReviewInputOrigin = ReviewInputOrigin.LEGACY_UNKNOWN,
 ) -> ReviewBundle:
     require_verified_public_origin(snapshot.repository_visibility, input_origin)
+    if input_origin is ReviewInputOrigin.LIVE_PUBLIC_GITHUB and pr_description_changed(
+        snapshot, criteria_source_provenance.source_uri, criteria_source_provenance.source_revision,
+    ):
+        raise ValueError(
+            "The PR description changed. Review the current requirements and confirm the "
+            "criteria with the updated source revision before analysis."
+        )
     review = Review(
         repository=snapshot.repository,
         repository_visibility=snapshot.repository_visibility,
@@ -339,6 +400,180 @@ def _export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _require_saved_fingerprint(state: ReviewState, expected: str | None) -> None:
+    if expected is not None and JsonReviewStore.state_fingerprint(state) != expected:
+        raise ValueError("Saved review changed. Inspect it again and refresh the fingerprint.")
+
+
+def _read_idea_reply(source: str, expected: str | None) -> str:
+    if expected is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
+        raise ValueError("Use the 64 hexadecimal characters from the reply preview.")
+    raw = (
+        sys.stdin.buffer.read(MAX_REPLY_BYTES + 1) if source == "-"
+        else _read_bounded_regular_file(
+            Path(source), max_bytes=MAX_REPLY_BYTES, label="Assistant reply",
+        )
+    )
+    if len(raw) > MAX_REPLY_BYTES:
+        raise ValueError("Assistant reply exceeds the byte limit")
+    if expected is not None and sha256(raw).hexdigest() != expected.lower():
+        raise ValueError("Assistant reply changed. Review the numbered questions again.")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("Use a UTF-8 JSON assistant reply.") from None
+
+
+def _plan_ideas(
+    plan: VerificationPlan, state: ReviewState, reviewer: str, raw: str | None,
+    worksheet: int | None, digests: tuple[str, ...],
+) -> str:
+    context = json.dumps(["cli", JsonReviewStore.state_fingerprint(state), reviewer, *digests])
+    if worksheet is not None:
+        if raw is None:
+            raise ValueError("--worksheet requires --idea-reply.")
+        return check_worksheet(plan, context, raw, worksheet)
+    request = IdeaRequest.for_plan(plan, context)
+    if request is None:
+        raise ValueError("This requirement is too long for a single request. Use the full check.")
+    if raw is None:
+        return request.prompt()
+    ideas = request.read(raw)
+    if not ideas:
+        return plan.text() + "\n\nNo ideas proposed. Use the confirmed wording and check above."
+    guidance = request.unquoted_guidance(ideas)
+    manual = []
+    for check in request.manual_checks(ideas):
+        flags = f"--focus {check.focus}"
+        if check.limit_number:
+            flags += f" --limit-number {check.limit_number}"
+        elif check.focus != "boundary":
+            flags += f" --sentence-number {check.number}"
+        manual.append(f"Sentence {check.number} · {flags}")
+    if manual:
+        manual = ["", "For a separate manual check, replace --idea-reply FILE with", *manual]
+    return "\n".join([
+        plan.text(), "",
+        "ScopeProof questions for assistant-selected phrases and topics.",
+        "No test ran and no evidence was added.",
+        *([guidance] if guidance else []),
+        *(f"{i}. {idea.text()}" for i, idea in enumerate(ideas, start=1)),
+        *manual,
+        "",
+        "To pin this reply, replace N with a question number and add",
+        f"--worksheet N --expected-reply-sha256 {sha256(raw.encode()).hexdigest()}",
+    ])
+
+
+def _read_saved_comparison(path: str) -> bytes:
+    return _read_bounded_regular_file(
+        Path(path), max_bytes=MAX_CI_CONTINUATION_BYTES, label="Saved CI comparison",
+    )
+
+
+def _saved_comparison(bundle: ReviewBundle, saved: bytes) -> CIStatusComparison:
+    try:
+        return load_ci_continuation(bundle, saved)
+    except ValueError:
+        raise ValueError(
+            "Check the saved comparison, review ID, commit and criteria revision."
+        ) from None
+
+
+def _plan_ci(bundle: ReviewBundle, args: argparse.Namespace) -> tuple[tuple[str, ...], str]:
+    """Bind each request to the supplied bytes, excluding the details from assistant text."""
+    display = args.include_ci_rechecks or (
+        not args.idea_request and args.worksheet is None and args.focus is None
+    )
+    if args.saved_comparison is not None:
+        comparison = _saved_comparison(bundle, _read_saved_comparison(args.saved_comparison))
+    elif args.manifest is not None:
+        manifest, payload = _read_ci_snapshot_manifest(Path(args.manifest))
+        if args.previous_manifest is None:
+            digest, text = check_manifest_context(
+                bundle, manifest, payload, args.criterion if display else None,
+                worksheet=args.include_ci_rechecks,
+            )
+            return (digest,), text
+        _, previous = _read_ci_snapshot_manifest(Path(args.previous_manifest))
+        comparison = compare_ci_status(bundle, previous, payload)
+    else:
+        return (), ""
+    if args.include_ci_rechecks:
+        text = worksheet_ci_rechecks(
+            args.criterion,
+            ((comparison.previous_sha256, comparison.previous_snapshot.criteria),
+             (comparison.current_sha256, comparison.current_snapshot.criteria)),
+            comparison.conflicting_observations(), comparison.test_changes(),
+            attempts=WorksheetReports.from_snapshots(
+                comparison.previous_snapshot, comparison.current_snapshot,
+            ),
+        )
+    else:
+        text = check_ci_text(comparison, args.criterion) if display else ""
+    return (comparison.previous_sha256, comparison.current_sha256), text
+
+
+def _plan_check(args: argparse.Namespace) -> int:
+    if args.limit_number is not None and args.focus != "boundary":
+        raise ValueError("--limit-number requires --focus boundary.")
+    if args.sentence_number is not None and args.focus not in SENTENCE_FOCUSES:
+        raise ValueError("--sentence-number requires --focus condition, rate or prohibition.")
+    if args.previous_manifest is not None and args.manifest is None:
+        raise ValueError("--previous-manifest requires --manifest.")
+    if args.include_ci_rechecks:
+        if args.worksheet is None and args.focus is None:
+            raise ValueError("Choose a worksheet with --focus or --worksheet first.")
+        if args.manifest is None and args.saved_comparison is None:
+            raise ValueError("--include-ci-rechecks requires a CI input.")
+    if args.worksheet is not None and args.idea_reply is None:
+        raise ValueError("--worksheet requires --idea-reply.")
+    if args.expected_reply_sha256 is not None and args.worksheet is None:
+        raise ValueError("--expected-reply-sha256 requires --worksheet.")
+    with_ideas = args.idea_request or args.idea_reply is not None
+    if with_ideas and not args.reviewer.strip():
+        raise ValueError("Supply --reviewer for a local assistant request or reply.")
+    # Never wait for piped input while holding a saved-review lock.
+    raw = (
+        _read_idea_reply(args.idea_reply, args.expected_reply_sha256)
+        if args.idea_reply is not None else None
+    )
+    store = JsonReviewStore(Path(args.storage_dir))
+    with store.locked_load(args.review_id) as state:
+        _require_saved_fingerprint(state, args.expected_state_fingerprint)
+        plan = verification_plan(state.bundle, args.criterion) if state.bundle else None
+        if plan is None:
+            raise ValueError("Choose an open criterion in a confirmed, complete current review.")
+        digests, ci_text = _plan_ci(state.bundle, args)
+        if args.focus is not None:
+            output = manual_worksheet(
+                plan, args.focus, limit_number=args.limit_number,
+                sentence_number=args.sentence_number,
+            )
+            if args.sentence_number is None and (
+                choices := sentence_choices(plan.requirement, args.focus)
+            ):
+                output += f"\n\nChoose one {args.focus} with --sentence-number N\n" + "\n".join(
+                    f"{n} · {sentence}" for n, (sentence, _) in choices.items()
+                )
+            if args.focus == "boundary" and args.limit_number is None:
+                options = boundary_choices(plan.requirement)
+                if options:
+                    output += "\n\nChoose one limit with --limit-number N\n" + "\n".join(
+                        f"{n} · {sentence}" for n, (sentence, _) in enumerate(options, 1)
+                    )
+        elif with_ideas:
+            output = _plan_ideas(plan, state, args.reviewer.strip(), raw, args.worksheet, digests)
+        else:
+            output = plan.text()
+        if ci_text:
+            output += "\n\n" + ci_text
+        if any(c not in "\n\t" and not c.isprintable() for c in output):
+            raise ValueError("The check contains characters unsafe to display in a terminal.")
+        print(output)
+    return 0
+
+
 def _read_ci_snapshot_manifest(path: Path) -> tuple[CIStatusManifest, bytes]:
     payload = _read_bounded_regular_file(
         path, max_bytes=MAX_CI_STATUS_BYTES, label="CI status manifest",
@@ -350,23 +585,185 @@ def _read_ci_snapshot_manifest(path: Path) -> tuple[CIStatusManifest, bytes]:
     return manifest, payload
 
 
-def _ci_snapshot(args: argparse.Namespace) -> int:
-    output = Path(args.output)
-    suffix = ".json" if args.format == "comparison-json" else ".html"
-    if output.suffix.lower() != suffix:
-        raise ValueError(f"CI snapshot output must end in {suffix}")
+def _print_ci_note_check(
+    state: ReviewState, digests: tuple[str, ...], args: argparse.Namespace,
+    *, links_sha256: str | None, source: CIStatusSnapshot | CIStatusComparison,
+) -> int:
+    # Both snapshot and comparison validation require an exact-commit run in every input.
+    checks = ()
+    if args.history_position is not None:
+        checks = (check_retained_decision_note(
+            state, digests, history_position=args.history_position,
+            decision_event=args.decision_event, links_sha256=links_sha256,
+        ),)
+    elif args.all_decisions:
+        checks = check_decision_history(
+            state, digests, covers_commit=True, links_sha256=links_sha256,
+        )
+    if not checks:
+        checks = (check_decision_note(
+            state, digests, covers_commit=True, decision_event=args.decision_event,
+            links_sha256=links_sha256,
+        ),)
+    trace = None
+    if args.criterion is not None and checks[0].status == "match":
+        trace = decision_ci_positions(
+            source, args.criterion, decision_event=args.decision_event,
+            historical=args.history_position is not None,
+        )
+    outcome_warnings = note_result_warnings(source)
+    for check in checks:
+        print(check.message, *(outcome_warnings if check.status == "match" else ()))
+    if trace:
+        print(trace)
+    # A superseded match cannot override the latest decision.
+    return int(checks[0].status != "match")
+
+
+def _read_link_sources(args: argparse.Namespace) -> tuple[tuple[bytes, ...], bytes | None]:
+    if not args.link_report and not args.mapping_template:
+        return (), None
+    if args.command == "ci-snapshot" and args.format == "comparison-json":
+        raise ValueError("Reattached link sources cannot be stored in comparison JSON.")
+    if len(args.link_report) > MAX_GUIDED_ATTEMPTS or len(args.mapping_template) > 1:
+        raise ValueError(
+            f"Supply up to {MAX_GUIDED_ATTEMPTS} link reports and one mapping template."
+        )
+    reports = tuple(
+        _read_bounded_regular_file(
+            Path(path), max_bytes=MAX_CI_STATUS_BYTES, label="CI link report",
+        ) for path in args.link_report
+    )
+    template = None
+    if args.mapping_template:
+        template = _read_bounded_regular_file(
+            Path(args.mapping_template[0]), max_bytes=MAX_CI_STATUS_BYTES,
+            label="CI mapping template",
+        )
+    return reports, template
+
+
+def _check_run_reports(
+    args: argparse.Namespace, bundle: ReviewBundle, manifest: CIStatusManifest, digest: str,
+    previous: CIStatusManifest | None,
+) -> ReportFingerprints | None:
+    if args.command != "ci-snapshot" or not args.run_report:
+        return None
+    if args.format == "comparison-json":
+        raise ValueError("Report fingerprints require HTML output.")
+    paths = dict(args.run_report)
+    if len(paths) != len(args.run_report) or len(paths) > MAX_GUIDED_ATTEMPTS:
+        raise ValueError(f"Supply up to {MAX_GUIDED_ATTEMPTS} distinct run reports.")
+    reports = []
+    for run in manifest.runs:
+        if (path := paths.pop(run.run_id, None)) is None:
+            continue
+        raw = _read_bounded_regular_file(
+            Path(path), max_bytes=MAX_CI_STATUS_BYTES, label="CI report",
+        )
+        result = check_ci_report(bundle, manifest, run.run_id, raw, previous=previous)
+        if not result.matches:
+            raise ValueError(result.summary)
+        reports.append(result.fingerprint())
+    if paths:
+        raise ValueError("Choose run IDs from the current manifest.")
+    return ReportFingerprints(manifest_sha256=digest, reports=tuple(reports))
+
+
+def _list_ci_runs(
+    bundle: ReviewBundle, manifest: CIStatusManifest, previous: CIStatusManifest | None,
+    criterion: str | None, *, select_previous: bool,
+) -> int:
+    if criterion is not None and criterion not in {c.criterion_id for c in bundle.criteria}:
+        raise ValueError("Choose a confirmed requirement ID from this review.")
+    targets = report_targets(bundle, manifest, previous=previous, select_previous=select_previous)
+    if criterion:
+        targets = tuple(row for row in targets if criterion in row.criteria)
+    label = "Previous" if select_previous else "Current"
+    print(f"{label} input · Reviewed commit · {bundle.review.head_sha}")
+    print("No report checked. Counts include skips. Listing runs cannot verify execution "
+          "or grant acceptance.")
+    if not targets:
+        print("No supplied runs report results for this selection.")
+    for row in targets:
+        print(f"Run ID · {row.run_id}")
+        print(f"  Reported commit · {row.head_sha}")
+        if row.github_link:
+            print(f"  GitHub Actions link · {row.github_link}")
+        print(f"  Tests · {row.test_count} · Requirements · {', '.join(row.criteria) or 'None'}")
+        print(f"  {row.problem or 'Choose a report for check-ci-report with this --run-id.'}")
+    return 0
+
+
+def _print_junit_wording(
+    bundle: ReviewBundle, manifest: CIStatusManifest, report: ReportCheck,
+) -> None:
+    """Print only saved mapping positions and fixed reasons for the selected report."""
+    if not report.matches or not report.junit_name_sha256:
+        print("Wording check skipped. It requires a matching JUnit report with readable names.")
+        print(report.boundary)
+        return
+    mapping = manifest.expected_tests
+    cautions = assigned_name_cautions(
+        bundle, mapping, named_ids=frozenset(report.junit_name_sha256),
+        variants=report.junit_variants, title_lengths=report.junit_title_lengths,
+        title_operators=report.junit_title_operators, include_related_ids=False,
+        uncertain_parameters=report.junit_uncertain_parameters,
+    )
+    positions = saved_test_positions(mapping)
+    print(
+        f"JUnit name hints available for {len(report.junit_name_sha256)} of "
+        f"{report.saved_count} tests. Review the assertions separately."
+    )
+    if not cautions:
+        print("No wording warning identified. Some titles may lack comparable wording.")
+    for row in cautions:
+        position = positions[row.test_id][row.criterion_id]
+        print(f"{row.criterion_id} #{position} · {row.reason}")
+    print("Wording cannot confirm test links, job or commit. Execution was not verified.")
+
+
+def _ci_inputs(args: argparse.Namespace) -> int:
+    """Validate the same bounded inputs and exact review for export or local note checks."""
+    check_only = args.command != "ci-snapshot"
+    check_report = args.command == "check-ci-report"
+    if not check_only:
+        output = Path(args.output)
+        suffix = ".json" if args.format == "comparison-json" else ".html"
+        if output.suffix.lower() != suffix:
+            raise ValueError(f"CI snapshot output must end in {suffix}")
+    if check_report:
+        receipt = None
+        if args.preparation_receipt is not None:
+            receipt = _read_bounded_regular_file(
+                Path(args.preparation_receipt), max_bytes=MAX_JUNIT_RECEIPT_BYTES,
+                label="JUnit preparation receipt",
+            )
+        job_summary = None
+        if args.job_summary is not None:
+            raw = _read_bounded_regular_file(
+                Path(args.job_summary), max_bytes=4 * MAX_JOB_SUMMARY_CHARS,
+                label="GitHub job summary",
+            )
+            try:
+                job_summary = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ValueError("Supply a UTF-8 GitHub job summary.") from None
+        supplied_report = _read_bounded_regular_file(
+            Path(args.report), label="CI report",
+            max_bytes=MAX_CI_ARTIFACT_BYTES if args.member is not None else MAX_CI_STATUS_BYTES,
+        )
+    elif args.command != "list-ci-runs":
+        reports, template = _read_link_sources(args)
 
     if args.saved_comparison is not None:
         if args.manifest is not None or args.previous_manifest is not None:
             raise ValueError("Choose a saved comparison or the original manifests separately.")
-        saved = _read_bounded_regular_file(
-            Path(args.saved_comparison), max_bytes=MAX_CI_CONTINUATION_BYTES,
-            label="Saved CI comparison",
-        )
+        saved = _read_saved_comparison(args.saved_comparison)
     else:
         if args.manifest is None:
             raise ValueError("Supply a CI manifest or --saved-comparison.")
-        if args.previous_manifest is None and args.format != "html":
+        if not check_only and args.previous_manifest is None and args.format != "html":
             raise ValueError("This format requires two manifests or a saved comparison.")
         saved = None
         manifest, payload = _read_ci_snapshot_manifest(Path(args.manifest))
@@ -375,31 +772,112 @@ def _ci_snapshot(args: argparse.Namespace) -> int:
 
     store = JsonReviewStore(Path(args.storage_dir))
     with store.locked_load(args.review_id) as state:
-        if state.bundle is None:
-            raise ValueError("CI snapshot requires an active analysis in the saved review")
-        if saved is not None:
-            try:
-                comparison = load_ci_continuation(state.bundle, saved)
-            except ValueError:
+        bundle = state.bundle
+        if args.command == "check-ci-note":
+            if args.review_id != state.review.review_id:
+                raise ValueError("Saved filename and review identity differ.")
+            _require_saved_fingerprint(state, args.expected_state_fingerprint)
+            if (
+                (args.history_position is not None or args.criterion is not None)
+                and (args.decision_event is None or not args.expected_state_fingerprint)
+            ):
                 raise ValueError(
-                    "Check the saved comparison, review ID, commit and criteria revision."
-                ) from None
+                    "Retained or criterion checks require --decision-event and "
+                    "--expected-state-fingerprint from decision-history."
+                )
+            if args.history_position is not None:
+                bundle = retained_ci_analysis(state, args.history_position, args.decision_event)
+        if bundle is None:
+            raise ValueError("CI snapshot requires an active analysis in the saved review")
+
+        comparison = None
+        if saved is not None:
+            comparison = _saved_comparison(bundle, saved)
         elif args.previous_manifest is not None:
-            comparison = compare_ci_status(state.bundle, previous_payload, payload)
+            comparison = compare_ci_status(bundle, previous_payload, payload)
         else:
             snapshot = build_ci_status_snapshot(
-                state.bundle, manifest, manifest_payload=payload, source="local-file",
+                bundle, manifest, manifest_payload=payload, source="local-file",
             )
-            atomic_create_text(output, export_ci_status_snapshot_html(snapshot))
-            return 0
-        if args.format == "comparison-json":
+        previous = comparison.previous_manifest if comparison else None
+        if args.command == "list-ci-runs":
+            return _list_ci_runs(
+                bundle, comparison.current_manifest if comparison else manifest,
+                previous, args.criterion, select_previous=args.input == "previous",
+            )
+        if check_report:
+            current = comparison.current_manifest if comparison else manifest
+            result = check_ci_report(
+                bundle, current,
+                args.run_id, supplied_report, expected_sha256=args.report_sha256, previous=previous,
+                select_previous=args.input == "previous",
+                job_summary=job_summary, rebuild_report=args.rebuild_report,
+                preparation_receipt=receipt,
+                member=args.member, expected_archive_sha256=args.archive_sha256,
+                opaque_ids=args.opaque_ids, expected_original_xml_sha256=args.original_xml_sha256,
+            )
+            if comparison:
+                print(f"{args.input.title()} input · Reviewed commit · {state.review.head_sha}")
+            print(result.summary)
+            if result.archive_sha256:
+                print(f"Archive SHA-256 · {result.archive_sha256}")
+            if result.original_xml_sha256:
+                print(f"Original XML SHA-256 · {result.original_xml_sha256}")
+            print(f"Report SHA-256 · {result.sha256}")
+            if result.differences:
+                print("Saved mapping positions · Saved run → Attached report")
+                for row in result.differences:
+                    case = f" · XML case #{row.xml_case}" if row.xml_case else ""
+                    print(f"{row.mapping_label} · {row.saved_label} → {row.supplied_label}{case}")
+            if args.check_junit_wording:
+                selected = selected_report_manifest(
+                    current, previous, select_previous=args.input == "previous",
+                )
+                _print_junit_wording(bundle, selected, result)
+            else:
+                print(result.boundary)
+            return int(not result.matches)
+
+        fingerprints = _check_run_reports(
+            args, bundle, comparison.current_manifest if comparison else manifest,
+            comparison.current_sha256 if comparison else snapshot.manifest_sha256,
+            previous=previous,
+        )
+        audit = None
+        if reports or template is not None:
+            try:
+                audit = compare_supplied_links(
+                    bundle, comparison.current_payload if comparison else payload,
+                    reports, mapping_source=template, report_fingerprints=fingerprints,
+                )
+            except ValidationError:
+                raise ValueError("Check the supplied link reports and mapping template.") from None
+
+        if check_only:
+            digests = (
+                (comparison.previous_sha256, comparison.current_sha256)
+                if comparison else (snapshot.manifest_sha256,)
+            )
+            return _print_ci_note_check(
+                state, digests, args,
+                links_sha256=changed_links_sha256(audit.changes) if audit else None,
+                source=comparison if comparison else snapshot,
+            )
+        if comparison is None:
+            report = export_ci_status_snapshot_html(
+                snapshot, mapping_audit=audit, report_fingerprints=fingerprints,
+            )
+        elif args.format == "comparison-json":
             store.require_export_destination(output)
             report = export_ci_continuation(comparison)
         else:
             report = export_ci_comparison_html(
-                comparison, group_by_requirement=args.format == "grouped-html",
+                comparison, group_by_requirement=args.format == "grouped-html", mapping_audit=audit,
+                report_fingerprints=fingerprints,
             )
         atomic_create_text(output, report)
+        if (reports or template is not None) and audit is None:
+            print("No link differences in the supplied sources. Execution was not verified.")
     return 0
 
 
@@ -448,9 +926,11 @@ def _mutation_metadata(
     )
 
 
-def _require_criteria_revision(state: ReviewState, expected_revision: int) -> None:
+def _require_review_context(state: ReviewState, args: argparse.Namespace) -> None:
+    """Check the record under the same lock as the requested change."""
+    _require_saved_fingerprint(state, args.expected_state_fingerprint)
     active_revision = state.criteria_revision.number
-    if expected_revision != active_revision:
+    if args.criteria_revision != active_revision:
         raise ValueError(
             "The saved criteria revision differs from the requested revision. "
             f"Reopen the review and supply --criteria-revision {active_revision}."
@@ -472,7 +952,7 @@ def _resolve(args: argparse.Namespace) -> int:
     )
 
     def transition(state: ReviewState) -> ReviewState:
-        _require_criteria_revision(state, args.criteria_revision)
+        _require_review_context(state, args)
         if state.bundle is None:
             raise ValueError("Run a confirmed analysis before recording a resolution")
         criterion_by_id = {
@@ -504,20 +984,27 @@ def _verify_runtime(args: argparse.Namespace) -> int:
     """Atomically record human-supplied runtime evidence and its decision."""
 
     store = JsonReviewStore(Path(args.storage_dir))
+    if args.reuse_setup:
+        if args.scenario is not None or args.environment is not None:
+            raise ValueError("cannot combine --reuse-setup with --scenario or --environment")
+        if not args.expected_state_fingerprint:
+            raise ValueError("--reuse-setup requires --expected-state-fingerprint from history")
+    elif args.scenario is None or args.environment is None:
+        raise ValueError("supply both --scenario and --environment or use --reuse-setup")
     runtime_id = str(uuid4())
     reviewer = args.reviewer.strip()
     level = EvidenceLevel(args.level)
-    event = ResolutionEvent(
-        criterion_id=args.criterion_id,
-        decision=HumanDecision.MANUALLY_VERIFIED,
-        comment=Path(args.comment_file).read_text(encoding="utf-8"),
-        claimed_evidence_level=level,
-        runtime_evidence_id=runtime_id,
-        reviewer=reviewer,
-    )
+    comment = Path(args.comment_file).read_text(encoding="utf-8")
+    cautions: list[str] = []
 
     def transition(state: ReviewState) -> ReviewState:
-        _require_criteria_revision(state, args.criteria_revision)
+        _require_review_context(state, args)
+        prior = state.bundle and current_change_observation(state.bundle, args.criterion_id)
+        scenario, environment = args.scenario, args.environment
+        if args.reuse_setup:
+            if prior is None:
+                raise ValueError("no observation linked to a current change request here")
+            scenario, environment = prior.scenario, prior.environment
         evidence = RuntimeEvidence(
             runtime_evidence_id=runtime_id,
             repository=state.review.repository,
@@ -525,17 +1012,32 @@ def _verify_runtime(args: argparse.Namespace) -> int:
             head_sha=state.review.head_sha,
             criterion_id=args.criterion_id,
             artifact_reference=args.artifact_reference,
-            scenario=args.scenario,
-            environment=args.environment,
+            scenario=scenario,
+            environment=environment,
             result=args.result,
             reviewer=reviewer,
             evidence_level=level,
             limitations=args.limitation,
         )
+        if prior is not None:
+            cautions.extend(recheck_cautions(
+                prior, artifact_reference=evidence.artifact_reference,
+                scenario=evidence.scenario, environment=evidence.environment,
+            ))
+        if args.request_changes:
+            return append_runtime_change_request(state, evidence, comment=comment)
+        event = ResolutionEvent(
+            criterion_id=args.criterion_id, decision=HumanDecision.MANUALLY_VERIFIED,
+            comment=comment, claimed_evidence_level=level, runtime_evidence_id=runtime_id,
+            reviewer=reviewer,
+        )
         return append_external_verification(state, evidence, event)
 
     updated, path = store.mutate(args.review_id, transition)
-    print(_mutation_metadata(updated, path, event.event_id).model_dump_json())
+    event_id = updated.resolution_events[-1].event_id
+    print(_mutation_metadata(updated, path, event_id).model_dump_json())
+    for caution in cautions:
+        print(caution, file=sys.stderr)
     return 0
 
 
@@ -546,7 +1048,7 @@ def _scope_file(args: argparse.Namespace) -> int:
     event_id = str(uuid4())
 
     def transition(state: ReviewState) -> ReviewState:
-        _require_criteria_revision(state, args.criteria_revision)
+        _require_review_context(state, args)
         decision = FileScopeDecision(
             event_id=event_id,
             review_id=state.review.review_id,
@@ -580,7 +1082,9 @@ def _final_acceptance(args: argparse.Namespace) -> int:
     )
 
     def transition(state: ReviewState) -> ReviewState:
-        _require_criteria_revision(state, args.criteria_revision)
+        _require_review_context(state, args)
+        if not args.accept and not state.review.final_acceptance:
+            raise ValueError("There is no active final acceptance to revoke in this revision.")
         return append_resolution(state, event)
 
     updated, path = store.mutate(args.review_id, transition)
@@ -654,6 +1158,56 @@ def _read_bounded_junit_artifact(path: Path) -> bytes:
     )
 
 
+def _read_ci_archive(args: argparse.Namespace) -> bytes:
+    """Check the optional digest against the exact bytes used for this command."""
+    expected = args.archive_sha256
+    if expected is not None:
+        expected = normalize_archive_sha256(expected)
+    data = _read_bounded_regular_file(
+        Path(args.artifact), max_bytes=MAX_CI_ARTIFACT_BYTES, label="CI artifact",
+    )
+    if expected is not None and sha256(data).hexdigest() != expected:
+        raise ValueError("The archive SHA-256 does not match. Recheck the original download.")
+    return data
+
+
+def _inspect_ci_artifact(args: argparse.Namespace) -> int:
+    preview = inspect_ci_artifact(
+        _read_ci_archive(args), expected_original_xml_sha256=args.original_xml_sha256,
+    )
+    print(preview.model_dump_json(indent=2, exclude_none=True))
+    return 0
+
+
+def _prepare_junit_report(args: argparse.Namespace) -> int:
+    output = Path(args.output)
+    if output.suffix.casefold() != ".xml":
+        raise ValueError("Choose a new .xml file for the JUnit report.")
+    if args.member is not None:
+        raw = _read_ci_archive(args)
+    else:
+        if args.archive_sha256 is not None:
+            raise ValueError("Choose an exact ZIP member with --member to check an archive digest.")
+        raw = _read_bounded_regular_file(
+            Path(args.artifact), max_bytes=MAX_CI_STATUS_BYTES, label="JUnit report",
+        )
+    report, fingerprints = prepare_junit_with_fingerprints(
+        raw, member=args.member, opaque_ids=args.opaque_ids,
+        expected_original_xml_sha256=args.original_xml_sha256,
+    )
+    if args.pytest_exit_code is not None:
+        totals = parse_junit_artifact(report.encode()).totals
+        if bool(totals.failures or totals.errors) != (args.pytest_exit_code == "1"):
+            raise ValueError(
+                "The pytest exit code disagrees with the JUnit failures and errors. "
+                "Check that the report covers the same test invocation."
+            )
+    atomic_create_text(output, report)
+    if args.show_fingerprints:
+        print(fingerprints.model_dump_json(indent=2))
+    return 0
+
+
 def _inspect_junit(args: argparse.Namespace) -> int:
     """Print a sanitized bytes-only JUnit projection without persistence."""
 
@@ -683,7 +1237,7 @@ def _import_junit(args: argparse.Namespace) -> int:
 
     def transition(state: ReviewState) -> ReviewState:
         nonlocal imported
-        _require_criteria_revision(state, args.criteria_revision)
+        _require_review_context(state, args)
         imported = build_junit_evidence_import(
             state,
             artifact_bytes,
@@ -742,9 +1296,30 @@ def _prepare_requirements_confirmation(args: argparse.Namespace) -> int:
     source_text = read_exact_utf8_text(requirements_path)
     criteria = _criteria_for_args(args, source_text)
     source_uri = normalize_public_https_source_uri(args.source_uri)
+    revision = args.source_revision
+    if args.pr_description_file is not None:
+        owner, repo, number = parse_pr_url(source_uri)
+        canonical = f"https://github.com/{owner}/{repo}/pull/{number}"
+        if (
+            number < 1 or source_uri.rstrip("/") != canonical
+            or not re.fullmatch(GITHUB_REPOSITORY_PATTERN, f"{owner}/{repo}")
+        ):
+            raise ValueError("Use the GitHub PR URL for the original description.")
+        raw = _read_bounded_regular_file(
+            Path(args.pr_description_file), max_bytes=MAX_CRITERIA_DOCUMENT_BYTES,
+            label="PR description",
+        )
+        try:
+            description = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("PR description must use UTF-8.") from None
+        if not description.strip():
+            raise ValueError("PR description must contain text.")
+        source_uri = canonical
+        revision = pr_description_revision(description)
     confirmation = build_criteria_source_provenance(
         source_uri=source_uri,
-        source_revision=args.source_revision,
+        source_revision=revision,
         source_text=source_text,
         criteria=criteria,
         confirmed_by=args.confirmed_by,
@@ -872,7 +1447,14 @@ def _owner_rehearsal_show(args: argparse.Namespace) -> int:
     return 0
 
 
-def _add_criteria_revision_argument(parser: argparse.ArgumentParser) -> None:
+def _add_fingerprint_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--expected-state-fingerprint", help="Require this state_fingerprint from history",
+    )
+
+
+def _add_review_context_arguments(parser: argparse.ArgumentParser) -> None:
+    _add_fingerprint_argument(parser)
     parser.add_argument(
         "--criteria-revision",
         type=int,
@@ -917,27 +1499,166 @@ def _parser() -> argparse.ArgumentParser:
     export.add_argument("--format", choices=["json", "markdown", "csv", "html"], default="json")
     export.set_defaults(handler=_export)
 
+    plan = commands.add_parser(
+        "plan-check", help="Show one proposed check without running tests or recording results",
+    )
+    plan.add_argument("review_id")
+    plan.add_argument("--criterion", required=True, help="Open criterion ID, e.g. AC-01")
+    plan.add_argument("--storage-dir", default=".scopeproof/reviews")
+    _add_fingerprint_argument(plan)
+    ci = plan.add_mutually_exclusive_group()
+    ci.add_argument("--manifest", metavar="FILE", help="Current CI manifest for this check")
+    plan.add_argument("--previous-manifest", metavar="FILE", help="Earlier input for --manifest")
+    ci.add_argument(
+        "--saved-comparison", metavar="FILE",
+        help="Inspect a saved CI pair for this check. Binds local ideas to both input hashes.",
+    )
+    plan.add_argument(
+        "--include-ci-rechecks", action="store_true",
+        help="Add input hashes and mapped result positions to a local worksheet only.",
+    )
+    plan.add_argument("--reviewer", default="", help="Local identity for test ideas")
+    ideas = plan.add_mutually_exclusive_group()
+    ideas.add_argument(
+        "--focus", choices=WORKSHEET_FOCUSES,
+        help="Prepare a blank worksheet for the whole requirement without an assistant.",
+    )
+    plan.add_argument(
+        "--sentence-number", type=int, metavar="N",
+        help="Choose a sentence listed by --focus condition, rate or prohibition.",
+    )
+    plan.add_argument(
+        "--limit-number", type=int, metavar="N",
+        help="Choose one numbered limit listed by --focus boundary.",
+    )
+    ideas.add_argument(
+        "--idea-request", action="store_true",
+        help="Preview a local assistant request with this requirement. No model is called.",
+    )
+    ideas.add_argument(
+        "--idea-reply", metavar="FILE",
+        help="Validate a local JSON reply (8 KiB max). Use - for standard input.",
+    )
+    plan.add_argument(
+        "--worksheet", type=int, metavar="N",
+        help="Show an unrun worksheet for question N in --idea-reply, starting at 1.",
+    )
+    plan.add_argument(
+        "--expected-reply-sha256", metavar="SHA256",
+        help="Require the exact previewed reply bytes when selecting a worksheet.",
+    )
+    plan.set_defaults(handler=_plan_check)
+
     ci_snapshot = commands.add_parser(
         "ci-snapshot", help="Export externally supplied CI status for one saved review",
     )
-    ci_snapshot.add_argument("review_id")
-    ci_snapshot.add_argument("manifest", nargs="?", help="Local CI manifest JSON, up to 1 MiB")
+    check_note = commands.add_parser(
+        "check-ci-note", help="Compare local CI inputs with the latest final decision note",
+        description="Check editable fingerprints only. Exit 0 for a match, 1 for a difference "
+        "or unavailable reference, and 2 for invalid inputs. No review or report is written.",
+    )
+    selection = check_note.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--all-decisions", action="store_true",
+        help="Check every final decision in this revision, latest first. "
+        "Only the latest check determines the exit code.",
+    )
+    selection.add_argument(
+        "--decision-event", type=int,
+        help="Final event number from decision-history. Defaults to the latest active decision.",
+    )
+    check_note.add_argument(
+        "--criterion", help="Show mapped positions and report rows for one pinned matching event.",
+    )
+    check_note.add_argument(
+        "--history-position", type=int,
+        help="Check only this retained revision with its event number and saved-state fingerprint.",
+    )
+    check_note.add_argument(
+        "--expected-state-fingerprint",
+        help="Refuse changes since decision-history. Required for a historical check.",
+    )
+    check_report = commands.add_parser(
+        "check-ci-report", help="Compare one local report with a selected saved run",
+        description="Check normalized results and an optional prior report SHA-256. "
+        "Exit 0 for agreement, 1 for a difference and 2 for invalid inputs. "
+        "This does not verify execution or update the review.",
+    )
+    check_report.add_argument("--run-id", required=True, help="Exact run ID in the selected input")
+    check_report.add_argument(
+        "--report", required=True, help="JUnit XML, single-run JSON or report-only ZIP",
+    )
+    check_report.add_argument("--member", help="Exact XML or JSON path inside a ZIP")
+    check_report.add_argument(
+        "--job-summary", help="UTF-8 file with the five GitHub summary fields for this JUnit ZIP",
+    )
+    check_report.add_argument("--archive-sha256", help="Original ZIP digest from the CI provider")
+    rebuild = check_report.add_mutually_exclusive_group()
+    rebuild.add_argument(
+        "--preparation-receipt",
+        help="Rebuild and compare all digests using prepare-junit-report --show-fingerprints JSON",
+    )
+    rebuild.add_argument(
+        "--rebuild-report", action="store_true",
+        help="Reproduce prepare-junit-report in memory, retaining the original test names",
+    )
+    rebuild.add_argument(
+        "--opaque-ids", action="store_true",
+        help="Rebuild opaque XML in memory from the original JUnit input before comparison",
+    )
+    check_report.add_argument(
+        "--original-xml-sha256", help="Prior original XML digest when rebuilding a JUnit report",
+    )
+    check_report.add_argument("--report-sha256", help="Prior report digest from prepared HTML")
+    check_report.add_argument(
+        "--check-junit-wording", action="store_true",
+        help="Flag conflicting JUnit names by saved mapping position. Exit status is unchanged.",
+    )
+    list_runs = commands.add_parser(
+        "list-ci-runs", help="Find saved run IDs and source issues before attaching reports",
+        description="List the selected input by requirement and reported commit. "
+        "This command does not read report files, verify execution or change a review.",
+    )
+    list_runs.add_argument("--criterion", help="Only runs reporting a test mapped to this ID")
+    for command in (list_runs, check_report):
+        command.add_argument(
+            "--input", choices=("previous", "current"), default="current",
+            help="Which comparison input to inspect. Defaults to current.",
+        )
+    for ci_command in (ci_snapshot, check_note, check_report, list_runs):
+        ci_command.add_argument("review_id")
+        ci_command.add_argument("manifest", nargs="?", help="Local CI manifest JSON, up to 1 MiB")
+        ci_command.add_argument(
+            "--saved-comparison", help="Reopen a saved comparison file for this exact review",
+        )
+        ci_command.add_argument("--storage-dir", default=".scopeproof/reviews")
+        ci_command.set_defaults(handler=_ci_inputs)
+        ci_command.add_argument(
+            "--previous-manifest",
+            help="Compare an earlier supplied local manifest for the same review and exact commit",
+        )
+    for ci_command in (ci_snapshot, check_note):
+        ci_command.add_argument(
+            "--link-report", action="append", default=[], metavar="PATH",
+            help="Compare links from a matching single-run JSON report. "
+                 f"Repeat for up to {MAX_GUIDED_ATTEMPTS} reports.",
+        )
+        ci_command.add_argument(
+            "--mapping-template", action="append", default=[], metavar="PATH",
+            help="Compare links from one compatible manifest. Its results are ignored.",
+        )
     ci_snapshot.add_argument(
-        "--saved-comparison", help="Reopen a saved comparison file for this exact review",
+        "--run-report", nargs=2, action="append", metavar=("RUN_ID", "PATH"),
+        help="Include a matching XML or JSON report fingerprint in HTML. "
+             f"Repeat for up to {MAX_GUIDED_ATTEMPTS} current runs.",
     )
     ci_snapshot.add_argument(
         "--format", choices=("html", "grouped-html", "comparison-json"), default="html",
         help="For comparisons, group HTML by requirement or save the pair to reopen later",
     )
     ci_snapshot.add_argument(
-        "--previous-manifest",
-        help="Compare an earlier supplied local manifest for the same review and exact commit",
-    )
-    ci_snapshot.add_argument(
         "--output", required=True, help="New .html file, or .json for comparison-json",
     )
-    ci_snapshot.add_argument("--storage-dir", default=".scopeproof/reviews")
-    ci_snapshot.set_defaults(handler=_ci_snapshot)
     list_reviews = commands.add_parser("list", help="List safe local saved review IDs")
     list_reviews.add_argument("--storage-dir", default=".scopeproof/reviews")
     list_reviews.set_defaults(handler=_list)
@@ -947,7 +1668,7 @@ def _parser() -> argparse.ArgumentParser:
     delete.set_defaults(handler=_delete)
     resolve = commands.add_parser("resolve", help="Record one human criterion decision")
     resolve.add_argument("review_id")
-    _add_criteria_revision_argument(resolve)
+    _add_review_context_arguments(resolve)
     resolve.add_argument("--criterion-id", required=True)
     resolve.add_argument(
         "--decision",
@@ -967,7 +1688,7 @@ def _parser() -> argparse.ArgumentParser:
         "scope-file", help="Record a reviewer decision for one uncited changed file"
     )
     scope_file.add_argument("review_id")
-    _add_criteria_revision_argument(scope_file)
+    _add_review_context_arguments(scope_file)
     scope_file.add_argument("--head-sha", required=True)
     scope_file.add_argument("--path", required=True)
     scope_file.add_argument(
@@ -981,20 +1702,29 @@ def _parser() -> argparse.ArgumentParser:
     scope_file.set_defaults(handler=_scope_file)
     verify_runtime = commands.add_parser(
         "verify-runtime",
-        help="Atomically record external runtime evidence and manual verification",
+        help="Record an external observation with manual verification or a change request",
     )
     verify_runtime.add_argument("review_id")
     verify_runtime.add_argument("--criterion-id", required=True)
-    _add_criteria_revision_argument(verify_runtime)
+    _add_review_context_arguments(verify_runtime)
     verify_runtime.add_argument(
         "--level",
         required=True,
         choices=[EvidenceLevel.E3.value, EvidenceLevel.E4.value],
     )
+    verify_runtime.add_argument(
+        "--request-changes", action="store_true",
+        help="Record a blocking change request with an E3 observation instead of verification.",
+    )
     verify_runtime.add_argument("--reviewer", required=True)
     verify_runtime.add_argument("--artifact-reference", required=True)
-    verify_runtime.add_argument("--scenario", required=True)
-    verify_runtime.add_argument("--environment", required=True)
+    verify_runtime.add_argument("--scenario", help="Required unless using --reuse-setup")
+    verify_runtime.add_argument("--environment", help="Required unless using --reuse-setup")
+    verify_runtime.add_argument(
+        "--reuse-setup", action="store_true",
+        help="Reuse only the scenario and environment from this criterion's open failed check. "
+             "Requires --expected-state-fingerprint from history.",
+    )
     verify_runtime.add_argument("--result", required=True)
     verify_runtime.add_argument("--comment-file", required=True)
     verify_runtime.add_argument("--limitation", action="append", default=[])
@@ -1005,7 +1735,7 @@ def _parser() -> argparse.ArgumentParser:
         help="Record or revoke final human acceptance",
     )
     final_acceptance.add_argument("review_id")
-    _add_criteria_revision_argument(final_acceptance)
+    _add_review_context_arguments(final_acceptance)
     final_action = final_acceptance.add_mutually_exclusive_group(required=True)
     final_action.add_argument("--accept", action="store_true", dest="accept")
     final_action.add_argument("--revoke", action="store_false", dest="accept")
@@ -1020,6 +1750,53 @@ def _parser() -> argparse.ArgumentParser:
     compare.add_argument("--output")
     compare.add_argument("--storage-dir", default=".scopeproof/reviews")
     compare.set_defaults(handler=_compare)
+    inspect_archive = commands.add_parser(
+        "inspect-ci-artifact",
+        help="List candidate report paths and the SHA-256 of a bounded local ZIP",
+        description=(
+            "Validate a local report-only ZIP up to 4 MiB without extraction. "
+            "Lists candidate paths only. Reports, commits and test execution remain unchecked."
+        ),
+    )
+    inspect_archive.add_argument("artifact", help="Local CI artifact ZIP")
+    inspect_archive.add_argument("--archive-sha256", help="Require this exact ZIP digest")
+    inspect_archive.add_argument(
+        "--original-xml-sha256", help="List only XML candidates matching this original file digest",
+    )
+    inspect_archive.set_defaults(handler=_inspect_ci_artifact)
+    prepare_junit = commands.add_parser(
+        "prepare-junit-report",
+        help="Strip JUnit diagnostics for a report-only artifact without running tests",
+        description=(
+            "Prepare one JUnit report up to 1 MiB with 1 to 512 unique cases. "
+            "Use public-safe test, class, suite and package names. "
+            "File-dependent IDs require --opaque-ids."
+        ),
+    )
+    prepare_junit.add_argument("artifact", help="Local JUnit XML file or report-only ZIP")
+    prepare_junit.add_argument(
+        "--member", help="Exact XML path in a report-only ZIP up to 4 MiB. No extraction.",
+    )
+    prepare_junit.add_argument(
+        "--opaque-ids", action="store_true",
+        help="Replace all names with stable pseudonyms. Reconfirm mappings using the original.",
+    )
+    prepare_junit.add_argument(
+        "--archive-sha256", help="Require this exact ZIP digest when selecting --member",
+    )
+    prepare_junit.add_argument(
+        "--original-xml-sha256", help="Require this XML digest before any report preparation",
+    )
+    prepare_junit.add_argument(
+        "--show-fingerprints", action="store_true",
+        help="Print JSON hashes of the original XML, prepared report and optional ZIP",
+    )
+    prepare_junit.add_argument(
+        "--pytest-exit-code", choices=("0", "1"),
+        help="Require no JUnit failures or errors for pytest 0, or at least one for pytest 1.",
+    )
+    prepare_junit.add_argument("--output", required=True, help="New .xml file")
+    prepare_junit.set_defaults(handler=_prepare_junit_report)
     inspect_junit = commands.add_parser(
         "inspect-junit",
         help="Inspect bounded local JUnit XML without saving or executing it",
@@ -1031,7 +1808,7 @@ def _parser() -> argparse.ArgumentParser:
         help="Append mapped external JUnit results to one exact-head saved review",
     )
     import_junit.add_argument("review_id")
-    _add_criteria_revision_argument(import_junit)
+    _add_review_context_arguments(import_junit)
     import_junit.add_argument("artifact", help="Explicit local JUnit XML file")
     import_junit.add_argument("--mapping", required=True, help="Strict mapping JSON file")
     import_junit.add_argument("--importer", required=True, help="Asserted importer identity")
@@ -1073,7 +1850,12 @@ def _parser() -> argparse.ArgumentParser:
         help="Optional source-bound normalized criteria JSON; inspect before attesting",
     )
     prepare_confirmation.add_argument("--source-uri", required=True)
-    prepare_confirmation.add_argument("--source-revision")
+    revision_source = prepare_confirmation.add_mutually_exclusive_group()
+    revision_source.add_argument("--source-revision")
+    revision_source.add_argument(
+        "--pr-description-file",
+        help="Fingerprint the original UTF-8 PR description (up to 1 MiB) for a GitHub PR URL",
+    )
     prepare_confirmation.add_argument(
         "--confirmed-by",
         required=True,

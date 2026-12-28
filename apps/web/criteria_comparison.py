@@ -1,5 +1,7 @@
 """Explicit read-only saved requirements changes, separate from evidence comparison."""
 
+from dataclasses import dataclass
+
 import streamlit as st
 
 from apps.web.deferred_exports import (
@@ -12,12 +14,22 @@ from scopeproof_core.reporting.criteria_comparison import (
 )
 from scopeproof_core.reviews.criteria_comparison import (
     CRITERIA_COMPARISON_BOUNDARY,
+    CriteriaRevisionComparison,
+    RecordedCriteriaDiff,
     locked_criteria_comparison,
     prepare_criteria_comparison,
 )
 from scopeproof_core.reviews.historical_analysis import HistoricalAnalysisSelection
-from scopeproof_core.schemas.models import ReviewState
+from scopeproof_core.schemas.models import HumanDecision, ReviewState
 from scopeproof_core.storage.json_store import JsonReviewStore
+
+
+@dataclass(frozen=True)
+class DefinitionBaseline:
+    """Ephemeral view of an explicit comparison. Only retained history has decisions."""
+
+    diff: RecordedCriteriaDiff
+    historical_decisions: dict[str, HumanDecision] | None = None
 
 
 def clear_criteria_comparison() -> None:
@@ -32,7 +44,7 @@ def render_criteria_comparison(
     historical: HistoricalAnalysisSelection,
     *,
     store: JsonReviewStore,
-) -> None:
+) -> CriteriaRevisionComparison | None:
     if "criteria_comparison_export_lease" not in st.session_state:
         st.session_state["criteria_comparison_export_lease"] = CriteriaComparisonExportLease()
     st.caption(
@@ -74,6 +86,8 @@ def render_criteria_comparison(
                         f"-criteria-changes.{suffix}"
                     ), mime=mime, key=f"download_criteria_changes_{suffix}", on_click="ignore",
                 )
+        return report
     except (OSError, ValueError):
         clear_criteria_comparison()
         st.warning("Saved requirements are unavailable or changed. Reopen and compare again.")
+        return None

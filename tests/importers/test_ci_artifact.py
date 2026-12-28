@@ -30,6 +30,49 @@ def archive(*files, compression=zipfile.ZIP_DEFLATED):
     return stream.getvalue()
 
 
+def test_report_only_producer_preserves_cases_and_strips_diagnostics(tmp_path):
+    from scopeproof_core.importers.ci_attempt import parse_ci_attempt
+    from scripts.prepare_junit_report import prepare_report
+
+    raw = (
+        b'<testsuites name="pytest"><testsuite name="csv" hostname="private-host">'
+        b'<testcase classname="CSV" name="header"/><testcase name="filter">'
+        b'<failure message="private message">private trace</failure></testcase>'
+        b'<testcase name="access"><skipped>private reason</skipped></testcase>'
+        b'<testcase name="export"><error>private log</error></testcase>'
+        b'<system-out>private output</system-out></testsuite></testsuites>'
+    )
+    source, result = tmp_path / "raw.xml", tmp_path / "results.xml"
+    source.write_bytes(raw)
+    prepare_report(source, result)
+    data = archive(("results.xml", result.read_bytes()))
+    assert inspect_ci_artifact(data).members == ("results.xml",)
+    payload = read_ci_artifact_member(data, "results.xml")
+    assert b"private" not in payload and b"<error" in payload
+    cases = parse_ci_attempt(payload).outcomes
+    assert cases == parse_ci_attempt(raw).outcomes
+    assert sorted(cases.values()) == ["failed", "failed", "passed", "skipped"]
+    assert source.read_bytes() == raw
+    with pytest.raises(FileExistsError):
+        prepare_report(source, result)
+
+
+@pytest.mark.parametrize("raw", [
+    _XML.replace(b'name="filter"', b'name="filter" file="src/file.py"'),
+    b"x" * (MAX_CI_STATUS_BYTES + 1),
+    b"<testsuite/>",
+    b'<testsuite><testcase name="filter">FAILED</testcase></testsuite>',
+], ids=["identity-change", "oversize", "empty", "ambiguous-outcome"])
+def test_report_only_producer_refuses_drift_and_oversize(tmp_path, raw):
+    from scripts.prepare_junit_report import prepare_report
+
+    source, result = tmp_path / "raw.xml", tmp_path / "results.xml"
+    source.write_bytes(raw)
+    with pytest.raises(ValueError):
+        prepare_report(source, result)
+    assert not result.exists()
+
+
 @pytest.mark.parametrize("compression", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
 def test_explicit_member_preserves_bytes_and_separates_same_basename(compression):
     other = _XML.replace(b"<failure/>", b"<skipped/>")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
@@ -11,6 +12,8 @@ from scopeproof_core.schemas.models import (
     CONSTRUCTED_DEMO_CRITERIA_SOURCE_URI,
     CriteriaSourceProvenance,
     Criterion,
+    PullRequestSnapshot,
+    Review,
     normalized_criteria_sha256,
     source_text_sha256,
 )
@@ -20,11 +23,43 @@ __all__ = [
     "CONSTRUCTED_DEMO_CRITERIA_SOURCE_URI",
     "build_criteria_source_provenance",
     "canonical_criteria_sha256",
+    "is_pr_description_revision",
+    "pr_description_changed",
+    "pr_description_revision",
     "read_exact_utf8_text",
     "source_text_sha256",
     "validate_criteria_source_confirmation",
     "validate_requirements_confirmation",
 ]
+
+
+_PR_DESCRIPTION_PREFIX = "PR description SHA-256 "
+
+
+def pr_description_revision(description: str) -> str:
+    """Identify the original PR body independently of the code checkout or edited draft."""
+    return _PR_DESCRIPTION_PREFIX + source_text_sha256(description)
+
+
+def is_pr_description_revision(
+    source: Review | PullRequestSnapshot, source_uri: str, revision: str | None,
+) -> bool:
+    """Only match a recognized PR body revision for this exact requirements source."""
+    uri = f"https://github.com/{source.repository}/pull/{source.pr_number}"
+    return (
+        source_uri.casefold() == uri.casefold()
+        and revision is not None
+        and re.fullmatch(_PR_DESCRIPTION_PREFIX + r"[0-9a-f]{64}", revision) is not None
+    )
+
+
+def pr_description_changed(
+    snapshot: PullRequestSnapshot, source_uri: str, revision: str | None,
+) -> bool:
+    return (
+        is_pr_description_revision(snapshot, source_uri, revision)
+        and revision != pr_description_revision(snapshot.description)
+    )
 
 
 def canonical_criteria_sha256(criteria: Sequence[Criterion]) -> str:

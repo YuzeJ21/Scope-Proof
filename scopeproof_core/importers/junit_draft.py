@@ -107,6 +107,51 @@ def remove_junit_mapping_criterion(
     )
 
 
+def remove_junit_mapping_cases(
+    state: ReviewState, artifact_bytes: bytes, draft: JUnitMappingDraft, criterion_id: str,
+    case_ids: list[str], *, importer: str,
+) -> JUnitMappingDraft:
+    """Unstage specific links, including cases selected through a whole suite."""
+    return edit_junit_mapping_cases(
+        state, artifact_bytes, draft, dict.fromkeys(case_ids, criterion_id),
+        destination=None, importer=importer,
+    )
+
+
+def edit_junit_mapping_cases(
+    state: ReviewState, artifact_bytes: bytes, draft: JUnitMappingDraft,
+    source_links: dict[str, str], *, destination: str | None, importer: str,
+) -> JUnitMappingDraft:
+    """Move or unstage exact case links after rechecking every displayed owner."""
+    candidate = build_drafted_junit_import(state, artifact_bytes, draft, importer=importer)
+    owners = {
+        case: m.criterion_id for m in candidate.criterion_mappings for case in m.test_case_ids
+    }
+    if not source_links or any(
+        case not in owners or owners[case] != owner or owner == destination
+        for case, owner in source_links.items()
+    ):
+        raise ValueError("Choose staged cases linked to the displayed source requirements.")
+    # Expand only the affected groups so a suite cannot restore an old link.
+    affected = set(source_links.values())
+    retained = [item for item in draft.selections if item.criterion_id not in affected]
+    retained.extend(
+        JUnitMappingSelection(criterion_id=owner, scope_id=case)
+        for case, owner in owners.items() if owner in affected and case not in source_links
+    )
+    revised = JUnitMappingDraft(
+        state_fingerprint=draft.state_fingerprint, artifact_sha256=draft.artifact_sha256,
+        selections=tuple(sorted(retained, key=lambda item: (item.criterion_id, item.scope_id))),
+    )
+    if destination is None:
+        return revised
+    return extend_junit_mapping_draft(
+        state, artifact_bytes, revised,
+        [JUnitMappingSelection(criterion_id=destination, scope_id=case) for case in source_links],
+        importer=importer,
+    )
+
+
 def build_drafted_junit_import(
     state: ReviewState,
     artifact_bytes: bytes,

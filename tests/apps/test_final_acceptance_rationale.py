@@ -78,6 +78,53 @@ def test_optional_rationale_is_only_saved_with_the_explicit_acceptance_event(acc
     assert "Constructed rationale &lt;keep as text&gt;" in export_markdown(saved)
 
 
+def test_pending_acceptance_note_blocks_reconfirmation_after_a_criterion_edit(monkeypatch):
+    app, _, path, before = open_acceptance_review(accepted=False)
+    raw = path.read_bytes()
+    app = open_note_editor(app)
+
+    def fail_save(*args, **kwargs):
+        raise OSError("Constructed save interruption")
+
+    # A rejected save must leave the note available for another explicit submission.
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(JsonReviewStore, "save", fail_save)
+        app.text_area(key="final_acceptance_note").set_value(NOTE)
+        app.button(key="record_final_acceptance").click().run()
+    assert any("Your note is still pending" in error.value for error in app.error)
+    app.text_input(key="criterion_text_AC-01").set_value("Changed criterion").run()
+    assert not app.exception
+    assert app.button(key="confirm_criteria").disabled
+    assert app.button(key="record_final_acceptance").disabled
+    app.button(key="discard_criteria_draft").click().run()
+    assert not app.exception
+    assert not app.button(key="record_final_acceptance").disabled
+    assert app.text_area(key="final_acceptance_note").value == NOTE
+    assert app.session_state["review_state"] == before
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("accept", [True, False])
+def test_queued_final_decision_cannot_change_reviewer(accept):
+    app, store, path, before = open_acceptance_review(accepted=not accept)
+    raw = path.read_bytes()
+    action = "record_final_acceptance" if accept else "revoke_final_acceptance"
+    old_button = app.button(key=action)
+    assert not old_button.disabled
+    app.text_input(key="decision_reviewer").set_value("Constructed replacement")
+    app = old_button.click().run()
+
+    assert not app.exception
+    assert path.read_bytes() == raw
+    assert app.session_state["review_state"] == before
+    assert any("No decision was saved" in w.value for w in app.warning)
+    app = app.button(key=action).click().run()
+    saved = store.load(before.review.review_id)
+    assert saved.resolution_events[:-1] == before.resolution_events
+    assert saved.resolution_events[-1].reviewer == "Constructed replacement"
+    assert saved.review.final_acceptance is accept
+
+
 def test_changing_reviewer_clears_acceptance_rationale_without_recording_an_event():
     app, store, _, before = open_acceptance_review()
     app = open_note_editor(app)

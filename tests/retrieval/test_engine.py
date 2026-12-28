@@ -179,9 +179,28 @@ def test_matching_test_line_is_e2_candidate_evidence() -> None:
     assert "Candidate test evidence requires reviewer confirmation" in evidence[0].limitations
 
 
-@pytest.mark.parametrize("path", ["tests/README.md", "test_guide.rst", "EVALS/guide.SPEC.MD"])
+@pytest.mark.parametrize("path", [
+    "tests/README.md", "test_guide.rst", "EVALS/guide.SPEC.MD", "tests/README.markdown",
+    "EVALS/Guide.MDOWN", "tests/guide.mkdn", "tests/guide.mkd", "eval/guide.mdwn",
+    "test_guide.adoc", "docs/export.spec.AsciiDoc",
+    "src/guide.markdown", "contracts/export.adoc", "tests/guide.MDX", "eval/test_intro.qmd",
+])
 @pytest.mark.parametrize("unchanged", [False, True])
 def test_documentation_preserves_the_test_evidence_gap(path: str, unchanged: bool) -> None:
+    _check_static_gap(path, unchanged, EvidenceType.DOCUMENTATION)
+
+
+@pytest.mark.parametrize("path", [
+    "web/__tests__/__snapshots__/orders.spec.ts.snap", "tests/orders.test.js.snap",
+    "web/__snapshots__/orders.ts.snap",
+    "tests/types.d.ts", "orders.test.d.cts", "test_schema.d.mts", "src/orders.d.ts",
+])
+@pytest.mark.parametrize("unchanged", [False, True])
+def test_declarations_and_expected_outputs_preserve_the_test_evidence_gap(path, unchanged):
+    _check_static_gap(path, unchanged, EvidenceType.CONTRACT)
+
+
+def _check_static_gap(path: str, unchanged: bool, expected: EvidenceType) -> None:
     text = "Export printable receipts"
     snapshot = snapshot_with_files(
         [] if unchanged else [changed_file(path, [(LineChangeType.ADDED, 1, text)])]
@@ -200,10 +219,127 @@ def test_documentation_preserves_the_test_evidence_gap(path: str, unchanged: boo
     finding, = build_findings(criteria, evidence, snapshot.ingestion_state)
 
     assert item.file_path == path
-    assert item.evidence_type is EvidenceType.DOCUMENTATION
+    assert item.evidence_type is expected
     assert item.evidence_level is EvidenceLevel.E1
     assert finding.status is FindingStatus.PARTIAL
     assert finding.missing_evidence == ["Evidence at required level E2"]
+
+
+@pytest.mark.parametrize(("path", "text"), [
+    ("src/payments/orders_test.py", "assert order_cancelled()"),
+    ("pkg/orders_test.go", "func TestCancel(t *testing.T) { order_cancelled() }"),
+    ("web/__tests__/orders.ts", "expect(order_cancelled()).toBe(true)"),
+    ("web/__tests__/units/orders.jsx", 'it("order_cancelled", runCase)'),
+    ("web/__tests__/orders.mjs", "expect(order_cancelled()).toBe(true)"),
+    ("web/__tests__/orders.cts", "expect(order_cancelled()).toBe(true)"),
+    ("__tests__/orders.tsx", 'test.skip("order_cancelled", handler)'),
+])
+@pytest.mark.parametrize("unchanged", [False, True])
+def test_conventional_test_sources_require_a_matching_line(path, text, unchanged):
+    from scopeproof_core.reviews.related_source import saved_test_cautions
+
+    snapshot = snapshot_with_files(
+        [] if unchanged else [changed_file(path, [(LineChangeType.ADDED, 1, text)])]
+    )
+    candidates = [RetrievedFile(
+        path=path, content=text, commit_sha=snapshot.head_sha, retrieval_reason="Fixture",
+    )] if unchanged else []
+    criteria = [
+        Criterion(criterion_id="AC-01", text="Record order_cancelled",
+                  required_evidence_level=EvidenceLevel.E3),
+        Criterion(criterion_id="AC-02", text="Record shipment_received"),
+    ]
+    result = retrieval_engine.retrieve_evidence_with_diagnostics(snapshot, criteria, candidates)
+    item, = result.evidence
+    assert item.criterion_id == "AC-01" and item.file_path == path
+    assert item.evidence_type is EvidenceType.TEST and item.evidence_level is EvidenceLevel.E2
+    assert result.diagnostics[0].searched_evidence_types == [EvidenceType.TEST]
+    assert "Candidate test evidence requires reviewer confirmation" in item.limitations
+    assert any("not execution" in note for note in item.limitations)
+    if text.startswith("test.skip"):
+        assert "disabled or unfinished" in saved_test_cautions(item)[0]
+    finding = build_findings(criteria, result.evidence, snapshot.ingestion_state)[0]
+    assert finding.status is FindingStatus.PARTIAL and finding.evidence_ids == [item.evidence_id]
+    assert finding.missing_evidence == ["Evidence at required level E3"]
+
+
+@pytest.mark.parametrize("path", [
+    "src/orders_test.py.bak", "src/orders_test.pyx", "src/orders_tests.py",
+    "src/orders_test.PY", "src/contest.py", "src/orders_test.py/fixture.py",
+    "docs/orders_test.py", "DOCS/examples/orders_test.py", "src/_test.py",
+])
+def test_pytest_suffix_does_not_promote_unrelated_files(path):
+    assert classify_changed_path_evidence_type(path) is not EvidenceType.TEST
+
+
+@pytest.mark.parametrize("path", [
+    "pkg/orders_test.go.bak", "pkg/orders_test.GO", "pkg/orders_tests.go",
+    "pkg/_internal_test.go", "pkg/.editor_test.go", "pkg/testdata/orders_test.go",
+    "vendor/pkg/orders_test.go", "docs/orders_test.go", "web/__tests__/orders.json",
+    "web/__tests__/__mocks__/orders.ts", "web/__tests__/fixtures/orders.ts",
+    "web/__tests__/__snapshots__/orders.js", "web/__tests__/types.d.ts",
+    "web/__tests__/types.d.cts", "web/__tests__/orders.js.snap", "web/__tests__/example.py",
+    "web/my__tests__/orders.ts", "node_modules/lib/__tests__/orders.js",
+    "docs/__tests__/examples.tsx", "web/__tests__/guide.md",
+])
+def test_script_and_go_test_paths_exclude_lookalikes_and_support_files(path):
+    assert classify_changed_path_evidence_type(path) is not EvidenceType.TEST
+
+
+@pytest.mark.parametrize("path", [
+    "vendor/acme/tests/test_export.py", "tests/fixtures/test_export.py",
+    "node_modules/acme/export.spec.js", "lib/__mocks__/export.test.ts",
+    "lib/__fixtures__/test_export.jsx", "src/testdata/export_test.py",
+    "src/__snapshots__/export.spec.js", "TESTS/Fixtures/test_export.ts",
+])
+@pytest.mark.parametrize("unchanged", [False, True])
+def test_test_names_inside_support_directories_do_not_fill_a_test_gap(path, unchanged):
+    _check_static_gap(path, unchanged, EvidenceType.IMPLEMENTATION)
+
+
+@pytest.mark.parametrize("path", [
+    "tests/helper.go", "pkg/test_orders.go", "tests/_draft_test.go",
+    "tests/.draft_test.go", "tests/orders_test.GO", "pkg/orders.spec.go",
+])
+@pytest.mark.parametrize("unchanged", [False, True])
+def test_go_helpers_in_test_paths_leave_static_test_evidence_missing(path, unchanged):
+    _check_static_gap(path, unchanged, EvidenceType.IMPLEMENTATION)
+
+
+def test_go_helper_matches_keep_test_threshold_and_explain_file_rule():
+    snapshot = snapshot_with_files([
+        changed_file("tests/helper.go", [(LineChangeType.ADDED, 1, "export_cancelled()"),
+                                         (LineChangeType.ADDED, 2, "export")]),
+        changed_file("tests/orders_test.go", [(LineChangeType.ADDED, 3, "export_cancelled()")]),
+    ])
+    items = retrieve_evidence(snapshot, [
+        Criterion(criterion_id="AC-01", text="Record export_cancelled"),
+        Criterion(criterion_id="AC-02", text="Export printable receipts"),
+    ])
+    helper, test = sorted(items, key=lambda item: item.file_path)
+    assert test.evidence_type is EvidenceType.TEST
+    assert helper.line_start == 1 and any("_test.go" in note for note in helper.limitations)
+
+
+def test_support_caution_retains_the_test_threshold_and_matches_whole_directories():
+    path = "vendor/acme/tests/test_export.py"
+    snapshot = snapshot_with_files([
+        changed_file(path, [(LineChangeType.ADDED, 1, "export_cancelled()"),
+                            (LineChangeType.ADDED, 2, "export")]),
+        changed_file("tests/vendor_payments/test_export.py", [
+            (LineChangeType.ADDED, 3, "assert export_cancelled()"),
+        ]),
+    ])
+    strong, weak = [
+        Criterion(criterion_id="AC-01", text="Record export_cancelled"),
+        Criterion(criterion_id="AC-02", text="Export printable receipts"),
+    ]
+    items = retrieve_evidence(snapshot, [strong, weak])
+    assert [item.file_path for item in items if item.evidence_type is EvidenceType.TEST] == [
+        "tests/vendor_payments/test_export.py",
+    ]
+    support, = [item for item in items if item.file_path == path]
+    assert support.line_start == 1 and any("support directory" in s for s in support.limitations)
 
 
 def test_path_segment_classification_is_casefolded_but_not_substring_matched() -> None:

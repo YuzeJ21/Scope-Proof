@@ -8,7 +8,7 @@ from scopeproof_core.criteria.confirmation import (
     normalized_criteria_sha256,
 )
 from scopeproof_core.gates.evaluator import evaluate_gate
-from scopeproof_core.reporting.exporters import export_comparison_json
+from scopeproof_core.reporting.exporters import export_comparison_json, export_comparison_markdown
 from scopeproof_core.reviews.comparison import (
     ComparisonIncompatible,
     ComparisonRejectionReason,
@@ -943,3 +943,179 @@ def test_comparison_revalidates_junit_import_relationships_before_projection() -
 
     with pytest.raises(ValidationError, match="JUnit import identity"):
         compare_reviews(valid, tampered)
+
+
+def citation_pair(
+    previous_ids=("A", "B"), current_ids=("A",), *, comment="Reviewed the cited lines.",
+):
+    sha = "a" * 40
+    bundle = bundle_with(
+        evidence("A", sha=sha), evidence("B", sha=sha, line=3, excerpt="write_csv()"),
+        head_sha=sha,
+    )
+    bundle.findings[0].evidence_ids = list(previous_ids)
+    previous = append_resolution(
+        new_review_state(bundle),
+        ResolutionEvent(
+            criterion_id="AC-01", decision=HumanDecision.ACCEPTED,
+            reviewer="Fixture reviewer", comment=comment,
+        ),
+    ).bundle
+    current = previous.model_copy(deep=True)
+    current.findings[0].evidence_ids = list(current_ids)
+    return previous, current
+
+
+@pytest.mark.parametrize(
+    "old,new,renumber,started,stopped",
+    [
+        (("A", "B"), ("A",), False, 0, 1),
+        (("A",), ("A", "B"), False, 1, 0),
+        (("A",), ("B",), True, 0, 0),  # Same line, different ID
+        (("A",), ("A",), True, 1, 1),  # Same ID, different line
+    ],
+)
+def test_finding_citation_change_follows_candidate_identity(old, new, renumber, started, stopped):
+    previous, current = citation_pair(old, new)
+    if renumber:
+        current.evidence[0].evidence_id, current.evidence[1].evidence_id = "B", "A"
+    before = previous.model_dump_json(), current.model_dump_json()
+    comparison = compare_reviews(previous, current)
+    assert comparison.evidence_change_counts.unchanged == 2
+    assert comparison.file_scope.previous.cited_paths == comparison.file_scope.current.cited_paths
+    assert not comparison.changed_finding_statuses and not comparison.changed_human_resolutions
+    assert comparison.previous_gate == comparison.current_gate
+    expected = ["AC-01"] if started or stopped else []
+    assert comparison.criteria_requiring_decision_review == expected
+    restored = ReviewComparison.model_validate_json(export_comparison_json(comparison))
+    report = export_comparison_markdown(restored)
+    assert report.count("Finding started citing this candidate") == started
+    assert report.count("Finding stopped citing this candidate") == stopped
+    assert (r"AC\-01 · Finding citations changed" in report) == bool(started or stopped)
+    assert (previous.model_dump_json(), current.model_dump_json()) == before
+
+
+def note_citation_pair(comment="Checked EV-AC-01-01.", *, swap=True):
+    previous, current = citation_pair(current_ids=("A", "B"), comment=comment)
+    for bundle, numbers in ((previous, (1, 2)), (current, (2, 1) if swap else (3, 2))):
+        ids = [f"EV-AC-01-{number:02d}" for number in numbers]
+        for item, eid in zip(bundle.evidence, ids, strict=True):
+            item.evidence_id = eid
+        bundle.findings[0].evidence_ids = sorted(ids)
+    return previous, current
+
+
+@pytest.mark.parametrize("swap,detail", [
+    (True, "now points to another candidate"), (False, "is absent from current findings"),
+])
+def test_prior_note_citations_follow_ids_without_changing_candidate_pairing(swap, detail):
+    previous, current = note_citation_pair("Checked EV-AC-01-01 twice. EV-AC-01-01.", swap=swap)
+    before = previous.model_dump_json(), current.model_dump_json()
+    comparison = compare_reviews(previous, current)
+    assert comparison.evidence_change_counts.unchanged == 2
+    assert not comparison.citation_recheck_ids()
+    assert comparison.criteria_requiring_decision_review == ["AC-01"]
+    reason = f"Prior note · EV-AC-01-01 {detail}"
+    restored = ReviewComparison.model_validate_json(export_comparison_json(comparison))
+    assert restored.decision_recheck_reasons() == {"AC-01": (reason,)}
+    assert rf"AC\-01 · {reason}" in export_comparison_markdown(restored)
+    assert previous.gate == current.gate
+    assert (previous.model_dump_json(), current.model_dump_json()) == before
+
+    legacy = restored.model_dump(mode="json")
+    legacy["criteria_requiring_decision_review"] = []
+    earlier = ReviewComparison.model_validate(legacy)
+    assert earlier.decision_recheck_reasons() == {"AC-01": (reason,)}
+    legacy.pop("decision_context_comparison")
+    legacy.pop("final_acceptance_comparison")
+    assert not ReviewComparison.model_validate(legacy).decision_recheck_reasons()
+
+
+@pytest.mark.parametrize("comment", [
+    "Checked both lines.", "https://example.test/EV-AC-01-01", "EV-AC-01-01-extra",
+    "Checked EV-AC-01-03.", "Checked ev-ac-01-01.",
+])
+def test_renumbering_without_a_previous_explicit_citation_needs_no_recheck(comment):
+    old, new = note_citation_pair(comment)
+    assert not compare_reviews(old, new).decision_recheck_reasons()
+    assert not compare_reviews(old, old).decision_recheck_reasons()
+
+
+def test_unpaired_duplicate_lines_do_not_prove_a_note_id_was_reassigned():
+    old, _ = note_citation_pair()
+    old.evidence[1] = old.evidence[0].model_copy(update={"evidence_id": "EV-AC-01-02"})
+    pair = compare_reviews(old, old)
+    assert pair.evidence_change_counts.removed == 2
+    assert pair.decision_recheck_reasons()["AC-01"] == ("Candidate references changed",)
+
+
+@pytest.mark.parametrize("problem", ["ambiguous", "foreign"])
+def test_scope_citation_identity_must_be_unambiguous_at_export(problem):
+    pair = compare_reviews(*citation_pair())
+    if problem == "ambiguous":
+        pair.evidence_changes.append(pair.evidence_changes[-1].model_copy(deep=True))
+    else:
+        row = pair.evidence_changes[-1]
+        row.criterion_id = row.previous.criterion_id = row.current.criterion_id = "AC-02"
+        pair.file_scope.previous.finding_evidence_ids["AC-01"] = ["A"]
+    with pytest.raises(ValidationError, match="scope candidate"):
+        export_comparison_json(pair)
+
+
+@pytest.mark.parametrize("old,new,kind", [
+    ("    export_csv()", "export_csv()", EvidenceChangeKind.MODIFIED),
+    ("if allowed:\n\texport_csv()", "if allowed:\nexport_csv()", EvidenceChangeKind.MODIFIED),
+    ("if allowed:\r\n    export_csv()", "if allowed:\n    export_csv()",
+     EvidenceChangeKind.UNCHANGED),
+])
+def test_excerpt_only_comparison_preserves_recorded_whitespace(old, new, kind):
+    previous, current = citation_pair(("A",), ("A",))
+    previous.evidence[0].excerpt, current.evidence[0].excerpt = old, new
+    pair = compare_reviews(previous, current)
+    change, = [row for row in pair.evidence_changes if row.previous.evidence_id == "A"]
+    assert change.kind is kind
+    assert change.previous.excerpt == old and change.current.excerpt == new
+    assert bool(pair.criteria_requiring_decision_review) == (kind is EvidenceChangeKind.MODIFIED)
+    assert pair.previous_gate == pair.current_gate
+
+
+@pytest.mark.parametrize(("before", "after", "label"), [
+    (("A", "B"), ("A",), "E2 → E1"),
+    (("A",), ("B",), "E1 → E2"),
+    (("B",), (), "E2 → E0"),
+    ((), ("B",), "E0 → E2"),
+    (("B",), ("A", "B"), ""),
+])
+def test_cited_levels_follow_only_finding_links_across_saved_comparisons(before, after, label):
+    sha = "a" * 40
+    first = bundle_with(
+        evidence("A", sha=sha),
+        evidence("B", sha=sha, evidence_type=EvidenceType.TEST, path="tests/test_export.py"),
+        head_sha=sha,
+    )
+    second = first.model_copy(deep=True)
+    for bundle, ids in ((first, before), (second, after)):
+        finding = bundle.findings[0]
+        finding.evidence_ids = list(ids)
+        finding.evidence_level = max(
+            (e.evidence_level for e in bundle.evidence if e.evidence_id in ids),
+            key=lambda level: level.rank, default=EvidenceLevel.E0,
+        )
+        finding.status = FindingStatus.PARTIAL
+        finding.missing_evidence = ["External verification is still missing"]
+        bundle.gate = evaluate_gate(
+            bundle.review, bundle.criteria, bundle.findings, [], bundle.evidence,
+        )
+    original = first.model_dump_json(), second.model_dump_json()
+    pair = compare_reviews(first, second)
+    assert pair.evidence_change_counts.unchanged == 2
+    assert not pair.changed_finding_statuses and not pair.decision_recheck_reasons()
+    restored = ReviewComparison.model_validate_json(export_comparison_json(pair))
+    assert restored.cited_level_changes() == ({"AC-01": label} if label else {})
+    report = export_comparison_markdown(restored)
+    if label:
+        assert rf"AC\-01 · Cited static evidence · {label}" in report
+        assert "E2 is test source" in report and "does not establish execution" in report
+    else:
+        assert "Cited static evidence ·" not in report
+    assert (first.model_dump_json(), second.model_dump_json()) == original

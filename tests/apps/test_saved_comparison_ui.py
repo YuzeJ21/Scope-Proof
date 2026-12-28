@@ -288,6 +288,106 @@ def test_changed_saved_record_invalidates_applied_comparison(change: str) -> Non
     assert before == {p.name: p.read_bytes() for p in store.directory.glob("*.json")}
 
 
+@pytest.mark.parametrize("change", ["before", "during", "draft", "note", "baseline"])
+def test_reanalysis_downloads_revalidate_and_expire_together(monkeypatch, change):
+    from scopeproof_core.reporting.exporters import export_comparison_markdown
+    from scopeproof_core.reviews.comparison import compare_reviews
+
+    app, store = reopened_comparison_app(final_acceptance_context=change == "note")
+    current = app.session_state["review_state"]
+    previous_id, = set(store.list_review_ids()) - {current.review.review_id}
+    baseline = store.load(previous_id).bundle
+    app.session_state["comparison_base_bundle"] = baseline
+    original = st.download_button
+    callbacks = {}
+
+    def capture(label, data, *args, **kwargs):
+        if kwargs.get("key", "").startswith("download_comparison_"):
+            callbacks[label] = data
+        return original(label, data, *args, **kwargs)
+
+    monkeypatch.setattr(st, "download_button", capture)
+    app.run()
+    assert not app.exception
+    markdown = callbacks["Download comparison Markdown"]
+    json_download = callbacks["Download comparison JSON"]
+    expected = compare_reviews(baseline, current.bundle)
+    assert callable(markdown) and callable(json_download)
+    assert markdown() == export_comparison_markdown(expected)
+    assert json_download() == export_comparison_json(expected)
+    persisted = {p.name: p.read_bytes() for p in store.directory.glob("*.json")}
+    if change in ("draft", "note"):
+        if change == "draft":
+            app.text_area(key="resolution_note").set_value("Check the change").run()
+        else:
+            app.button(key="add_final_acceptance_note").click().run()
+        assert not app.exception and not comparison_downloads(app)
+        if change == "draft":
+            app.text_area(key="resolution_note").set_value("").run()
+        else:
+            app.button(key="clear_final_acceptance_note").click().run()
+        assert not app.exception and len(comparison_downloads(app)) == 2
+        assert callbacks["Download comparison JSON"]() == export_comparison_json(expected)
+    elif change == "baseline":
+        app = apply_other_baseline(app)
+        assert not app.exception and len(comparison_downloads(app)) == 2
+    else:
+        modified = append_resolution(current, ResolutionEvent(
+            criterion_id="AC-01", decision=HumanDecision.REJECTED_FINDING,
+            comment="Concurrent update", reviewer="Second reviewer",
+        ))
+        reads = [modified] if change == "before" else [current, modified]
+        with (
+            patch.object(JsonReviewStore, "load", side_effect=reads) as load,
+            pytest.raises(DeferredExportUnavailable),
+        ):
+            json_download()
+        assert load.call_count == len(reads)
+    for callback in (markdown, json_download):
+        with pytest.raises(DeferredExportUnavailable):
+            callback()
+    assert persisted == {p.name: p.read_bytes() for p in store.directory.glob("*.json")}
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_storage_conflict_hides_reload_comparison_without_discarding_the_draft(monkeypatch, late):
+    app, store = reopened_comparison_app()
+    app.session_state["comparison_base_bundle"] = saved_comparison_states()[1].bundle
+    app.run()
+    assert len(comparison_downloads(app)) == 2 and "#review-ac-01" in rendered(app)
+    draft = "Recheck the current export"
+    app.text_area(key="resolution_note").set_value(draft)
+    after = {}
+
+    def external_update():
+        store.mutate(CURRENT_REVIEW_ID, lambda state: append_resolution(
+            state, ResolutionEvent(
+                criterion_id="AC-01", decision=HumanDecision.REJECTED_FINDING,
+                comment="Constructed external change", reviewer="Second reviewer",
+            ),
+        ))
+        after.update({p.name: p.read_bytes() for p in store.directory.glob("*.json")})
+
+    if late:
+        original = st.markdown
+
+        def update_at_comparison(body, *args, **kwargs):
+            if body == "### Re-review comparison" and not after:
+                external_update()
+            return original(body, *args, **kwargs)
+
+        monkeypatch.setattr(st, "markdown", update_at_comparison)
+    else:
+        external_update()
+    app.run()
+    assert not app.exception and after and app.session_state["review_save_conflict"]
+    assert not comparison_downloads(app)
+    assert "### Re-review comparison" not in rendered(app)
+    assert "#review-ac-01" not in rendered(app)
+    assert app.text_area(key="resolution_note").value == draft
+    assert after == {p.name: p.read_bytes() for p in store.directory.glob("*.json")}
+
+
 def test_pending_requirements_disable_saved_comparison_and_invalidate_lease() -> None:
     app, store = reopened_comparison_app()
     app = apply_other_baseline(app)
@@ -669,3 +769,81 @@ def test_discard_scope_draft_preserves_inspection_after_neutral_saved_update() -
     assert app.selectbox(key=scope_key(app, "scope_file_path")).value == "notes.md"
     assert app.text_area(key=scope_key(app, "scope_note")).value == ""
     assert {path.name: path.read_bytes() for path in store.directory.glob("*.json")} == saved
+
+
+def test_saved_comparison_surfaces_dropped_citation_outside_unchanged_candidates():
+    from tests.saved_comparison_fixture import _constructed_state
+
+    previous = _constructed_state(PREVIOUS_REVIEW_ID, CURRENT_HEAD, added_path=False)
+    current = _constructed_state(CURRENT_REVIEW_ID, CURRENT_HEAD, added_path=False)
+    for state in (previous, current):
+        state.bundle.retrieval_diagnostics = []
+        item = state.bundle.evidence[0]
+        state.bundle.evidence.append(item.model_copy(update={
+            "evidence_id": "second-line", "line_start": 2, "line_end": 2,
+            "excerpt": "print(rows)", "permalink": item.permalink.split("#")[0] + "#L2-L2",
+        }))
+    previous.bundle.findings[0].evidence_ids.append("second-line")
+    previous = append_resolution(previous, ResolutionEvent(
+        criterion_id="AC-01", decision=HumanDecision.ACCEPTED,
+        reviewer="Fixture reviewer", comment="Reviewed both lines.",
+    ))
+    store = JsonReviewStore(default_local_review_directory())
+    paths = store.save(previous), store.save(current)
+    before = [path.read_bytes() for path in paths]
+    app = new_app()
+    app = app.selectbox(key="saved_reopen_review_id").set_value(CURRENT_REVIEW_ID).run()
+    app = apply_other_baseline(app.button(key="reopen_review").click().run())
+    assert not app.exception
+    assert "Finding stopped citing this candidate" in rendered(app)
+    assert "Unchanged candidates (1)" in [section.label for section in app.expander]
+    assert "Prior decisions must be revisited for: AC-01" in rendered(app)
+    assert [path.read_bytes() for path in paths] == before
+
+
+def test_saved_excerpt_without_context_preserves_leading_spaces():
+    from tests.saved_comparison_fixture import _constructed_state
+
+    previous = _constructed_state(PREVIOUS_REVIEW_ID, CURRENT_HEAD, added_path=False)
+    current = _constructed_state(CURRENT_REVIEW_ID, CURRENT_HEAD, added_path=False)
+    previous.bundle.evidence[0].context_excerpt = current.bundle.evidence[0].context_excerpt = None
+    excerpt = current.bundle.evidence[0].excerpt
+    previous.bundle.evidence[0].excerpt = "    " + excerpt
+    store = JsonReviewStore(default_local_review_directory())
+    store.save(previous)
+    store.save(current)
+    app = new_app()
+    app = app.selectbox(key="saved_reopen_review_id").set_value(CURRENT_REVIEW_ID).run()
+    app = apply_other_baseline(app.button(key="reopen_review").click().run())
+    assert not app.exception
+    assert "Modified: 1" in rendered(app)
+    assert "    " + excerpt in [item.value for item in app.code]
+
+
+def test_reopened_comparison_explains_lost_static_citations():
+    from apps.web.review_queue import queue_entries
+    from scopeproof_core.reviews.comparison import compare_reviews
+    from scopeproof_core.schemas.models import EvidenceLevel
+    from tests.saved_comparison_fixture import _constructed_state
+
+    previous = _constructed_state(PREVIOUS_REVIEW_ID, CURRENT_HEAD, added_path=False)
+    current = _constructed_state(CURRENT_REVIEW_ID, CURRENT_HEAD, added_path=False)
+    previous = append_resolution(previous, ResolutionEvent(
+        criterion_id="AC-01", decision=HumanDecision.ACCEPTED,
+        reviewer="Fixture reviewer", comment="Read the implementation.",
+    ))
+    current.bundle.findings[0].evidence_ids = []
+    current.bundle.findings[0].evidence_level = EvidenceLevel.E0
+    store = JsonReviewStore(default_local_review_directory())
+    paths = store.save(previous), store.save(current)
+    before = [path.read_bytes() for path in paths]
+    pair = compare_reviews(previous.bundle, current.bundle)
+    entry, = queue_entries(current.bundle, comparison=pair)
+    assert "Cited static evidence · E1 → E0" in entry.changes
+    app = new_app()
+    app = app.selectbox(key="saved_reopen_review_id").set_value(CURRENT_REVIEW_ID).run()
+    app = apply_other_baseline(app.button(key="reopen_review").click().run())
+    assert not app.exception
+    assert "AC-01 · Cited static evidence · E1 → E0" in rendered(app)
+    assert "E0 means no cited candidate" in rendered(app)
+    assert [path.read_bytes() for path in paths] == before

@@ -328,6 +328,8 @@ def append_resolution(state: ReviewState, event: ResolutionEvent) -> ReviewState
         raise ValueError("resolution event ID must be unique")
     if state.bundle is None:
         raise ValueError("Run a confirmed analysis before recording a resolution")
+    if event.change_observation_id is not None:
+        raise ValueError("Use append_runtime_change_request to record a new observation.")
     if event.decision is HumanDecision.MANUALLY_VERIFIED:
         raise ValueError(
             "manual verification must be recorded with append_external_verification"
@@ -491,6 +493,28 @@ def append_junit_evidence_import(
     ):
         raise ValueError("JUnit import must not alter deterministic or human review truth")
     return updated
+
+
+def append_runtime_change_request(
+    state: ReviewState, evidence: RuntimeEvidence, *, comment: str,
+) -> ReviewState:
+    """Record a failed external check and a blocking decision in one transition."""
+    evidence = RuntimeEvidence.model_validate(evidence.model_dump())
+    if evidence.evidence_level is not EvidenceLevel.E3:
+        raise ValueError("Use E3 to record an observation and request changes.")
+    if state.review.final_acceptance:
+        raise ValueError(REVOKE_BEFORE_CRITERION_WRITE)
+    observed = append_runtime_evidence(state, evidence)
+    event = ResolutionEvent(
+        criterion_id=evidence.criterion_id, decision=HumanDecision.CHANGE_REQUIRED,
+        reviewer=evidence.reviewer, comment=comment,
+        change_observation_id=evidence.runtime_evidence_id,
+        criteria_revision_number=observed.criteria_revision.number,
+    )
+    updated = observed.model_copy(
+        update={"resolution_events": [*observed.resolution_events, event]},
+    )
+    return validated_review_state(_recalculate(updated))
 
 
 def append_external_verification(

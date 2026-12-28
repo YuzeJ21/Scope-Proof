@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from threading import Event
 from typing import TypeVar
 
-from scopeproof_core.reviews.comparison import ReviewComparison
+from scopeproof_core.reviews.comparison import ReviewComparison, compare_reviews
 from scopeproof_core.reviews.criteria_comparison import (
     CriteriaComparisonSelection,
     CriteriaRevisionComparison,
@@ -67,8 +67,36 @@ def deferred_ci_export(
         check(bundle)
         return result
 
-    prepared = prepare_download(render)
+    return _leased_download(prepare_download(render), lease, message)
 
+
+def deferred_reanalysis_export(
+    prepare_download: Callable[[ExportRenderer], Callable[[], str]],
+    previous: ReviewBundle,
+    renderer: Callable[[ReviewComparison], str],
+    *,
+    lease: Event,
+) -> Callable[[], str]:
+    """Rebuild the comparison against the checked current review and its displayed baseline."""
+    baseline = previous.model_copy(deep=True)
+    message = "This comparison expired. Reopen the current review and check the baseline."
+
+    def render(source: ExportSource) -> str:
+        current = source.bundle if isinstance(source, ReviewState) else source
+        if current is None:
+            raise DeferredExportUnavailable(message)
+        try:
+            return renderer(compare_reviews(baseline, current))
+        except ValueError:
+            raise DeferredExportUnavailable(message) from None
+
+    return _leased_download(prepare_download(render), lease, message)
+
+
+def _leased_download(
+    prepared: Callable[[], str], lease: Event, message: str,
+) -> Callable[[], str]:
+    """Retire all sibling formats after a failed check, even if the input later returns."""
     def download() -> str:
         if lease.is_set():
             raise DeferredExportUnavailable(message)

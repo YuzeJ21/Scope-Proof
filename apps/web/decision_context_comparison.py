@@ -39,7 +39,7 @@ def _render_row(row: CriterionDecisionContext, distinction: str) -> None:
         else:
             st.caption("Not recorded")
         st.caption("Decision runtime ID")
-        st.code(resolution.runtime_evidence_id or "Not recorded", language=None, wrap_lines=True)
+        st.code(resolution.observation_id or "Not recorded", language=None, wrap_lines=True)
     st.caption("Runtime relationship")
     st.text({
         "linked": "Explicit runtime ID link",
@@ -100,7 +100,7 @@ def render_decision_context_comparison(context: DecisionContextComparison | None
         f"{sum(r.kind == 'identical_recorded_context' for r in changes)}"
     )
     for change in changes:
-        for note in change.runtime_differences():
+        for note in change.context_differences():
             line = f"{change.criterion_id} · {note}"
             if len(line) > 120:
                 st.code(line, language=None, wrap_lines=True)

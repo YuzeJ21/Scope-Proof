@@ -139,6 +139,36 @@ def test_incomplete_initial_pull_identity_stops_before_related_requests(field: s
     assert [request.url.path for request in requests] == ["/repos/acme/widget/pulls/42"]
 
 
+@pytest.mark.parametrize("body", ["Fixes #23\n- [ ] Include totals", "", None])
+def test_pull_snapshot_uses_final_requirements_on_an_unchanged_commit(body):
+    from scopeproof_core.criteria.confirmation import pr_description_revision
+    from scopeproof_core.github.discovery import issue_references
+
+    first = dict(_pull_payload(), body="Closes #9")
+    last = dict(first, title="Updated requirements", body=body)
+    transport, requests = pagination_transport(pull_payloads=[first, last])
+    snapshot = GitHubClient(transport=transport).fetch_pull_request(PR_URL)
+    assert snapshot.description == (body or "")
+    assert snapshot.title == last["title"]
+    assert issue_references(snapshot) == ((23,) if body else ())
+    assert pr_description_revision(snapshot.description) != pr_description_revision(first["body"])
+    assert sum(r.url.path == "/repos/acme/widget/pulls/42" for r in requests) == 2
+
+
+@pytest.mark.parametrize("field", ["missing", "body", "title"])
+def test_final_pull_metadata_cannot_silently_restore_old_requirements(field):
+    first = dict(_pull_payload(), body="Closes #9")
+    last = dict(first)
+    if field == "missing":
+        del last["body"]
+    else:
+        last[field] = ["discarded private content"]
+    transport, _ = pagination_transport(pull_payloads=[first, last])
+    with pytest.raises(GitHubIngestionError, match="pull request metadata") as error:
+        GitHubClient(transport=transport).fetch_pull_request(PR_URL)
+    assert "private" not in str(error.value)
+
+
 def test_pull_snapshot_uses_canonical_url_for_the_requested_pr() -> None:
     payload = _pull_payload()
     payload["html_url"] = "https://github.com/acme/widget/pull/43"

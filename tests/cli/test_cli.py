@@ -368,6 +368,73 @@ def test_live_review_pagination_failure_preserves_storage_and_report(
     assert not report.exists()
 
 
+@pytest.mark.parametrize("body", ["Updated private terms", ""])
+def test_public_cli_review_refuses_stale_pr_body_before_retrieving_or_saving(
+    tmp_path, monkeypatch, capsys, body,
+):
+    from scopeproof_core.criteria.confirmation import pr_description_revision
+    from tests.github.test_actions_discovery import public_snapshot
+
+    snapshot = public_snapshot().model_copy(update={"description": body})
+    url = f"https://github.com/{snapshot.repository}/pull/{snapshot.pr_number}"
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("Export CSV")
+    confirmation = write_requirements_confirmation(
+        requirements, source_uri=url, source_revision=pr_description_revision("Original terms"),
+    )
+    target = tmp_path / "review.html"
+    storage = tmp_path / "reviews"
+    before = confirmation.read_bytes()
+    monkeypatch.setattr(
+        "scopeproof_core.cli.GitHubClient.fetch_pull_request", lambda self, pr: snapshot,
+    )
+    monkeypatch.setattr(
+        "scopeproof_core.cli.retrieve_evidence_with_diagnostics",
+        lambda *args, **kwargs: pytest.fail("Stale PR requirements reached retrieval"),
+    )
+    with pytest.raises(SystemExit) as error:
+        main([
+            "review", "--pr", url, "--requirements", str(requirements),
+            "--confirmation", str(confirmation), "--storage-dir", str(storage),
+            "--report", str(target),
+        ])
+    result = capsys.readouterr()
+    assert error.value.code == 2 and "PR description changed" in result.err
+    assert not result.out and "private" not in result.err and "Original terms" not in result.err
+    assert not target.exists() and not list(storage.glob("*.json"))
+    assert confirmation.read_bytes() == before
+
+
+@pytest.mark.parametrize("kind", ["matching", "issue", "manual"])
+def test_live_cli_review_distinguishes_source_revision_from_prepared_text(
+    tmp_path, monkeypatch, capsys, kind,
+):
+    from scopeproof_core.criteria.confirmation import pr_description_revision
+    from tests.github.test_actions_discovery import public_snapshot
+
+    snapshot = public_snapshot()
+    url = f"https://github.com/{snapshot.repository}/pull/{snapshot.pr_number}"
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("Export CSV")
+    source = url if kind != "issue" else f"https://github.com/{snapshot.repository}/issues/12"
+    revision = pr_description_revision(snapshot.description if kind == "matching" else "Other")
+    confirmation = write_requirements_confirmation(
+        requirements, source_uri=source,
+        source_revision="Manual v3" if kind == "manual" else revision,
+    )
+    monkeypatch.setattr(
+        "scopeproof_core.cli.GitHubClient.fetch_pull_request", lambda self, pr: snapshot,
+    )
+    storage = tmp_path / "reviews"
+    assert main([
+        "review", "--pr", url, "--requirements", str(requirements),
+        "--confirmation", str(confirmation), "--storage-dir", str(storage),
+    ]) == 0
+    state = JsonReviewStore(storage).load(json.loads(capsys.readouterr().out)["review_id"])
+    assert state.bundle.source_text == "Export CSV"
+    assert not state.review.final_acceptance
+
+
 def test_live_review_persists_verified_public_snapshot_provenance(
     tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1642,6 +1709,29 @@ def _save_final_acceptance_ready_review(tmp_path: Path) -> tuple[Path, str]:
     return storage, state.review.review_id
 
 
+@pytest.mark.parametrize("previously_accepted", [False, True])
+def test_final_acceptance_command_requires_active_acceptance_to_revoke(
+    tmp_path: Path, capsys, previously_accepted: bool,
+) -> None:
+    storage, review_id = _save_final_acceptance_ready_review(tmp_path)
+    command = [
+        "final-acceptance", review_id, "--reviewer", "Final reviewer",
+        "--storage-dir", str(storage),
+    ]
+    if previously_accepted:
+        assert main([*command, "--accept"]) == 0
+        assert main([*command, "--revoke"]) == 0
+        capsys.readouterr()
+    record = storage / f"{review_id}.json"
+    before = record.read_bytes()
+    with pytest.raises(SystemExit) as error:
+        main([*command, "--revoke"])
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out and "no active final acceptance" in output.err
+    assert record.read_bytes() == before
+
+
 def test_final_acceptance_command_accepts_and_revokes_through_lifecycle(
     tmp_path: Path, capsys
 ) -> None:
@@ -2735,6 +2825,76 @@ def test_requirements_confirmation_command_rejects_blank_confirmer(
     captured = capsys.readouterr()
     assert "confirmed_by must contain non-whitespace text" in captured.err
     assert captured.out == ""
+
+
+def test_confirm_pr_description_file_binds_original_and_edited_text_separately(
+    tmp_path, monkeypatch, capsys,
+):
+    from tests.github.test_actions_discovery import public_snapshot
+
+    url = "https://github.com/sample/project/pull/44"
+    body = tmp_path / "description.md"
+    raw = b"## Requirements\r\n- Export CSV\r\n## Private draft note\r\n"
+    body.write_bytes(raw)
+    requirements = tmp_path / "criteria.txt"
+    requirements.write_bytes(b"Export CSV")
+    output = tmp_path / "confirmation.json"
+    with monkeypatch.context() as offline:
+        offline.setattr("scopeproof_core.cli.GitHubClient", lambda **kw: pytest.fail("network"))
+        assert main([
+            "prepare-requirements-confirmation", "--requirements", str(requirements),
+            "--source-uri", url + "/", "--pr-description-file", str(body),
+            "--confirmed-by", "Test owner", "--output", str(output),
+        ]) == 0
+    confirmation = json.loads(output.read_text())
+    assert confirmation["source_uri"] == url
+    assert confirmation["source_revision"] == f"PR description SHA-256 {sha256(raw).hexdigest()}"
+    assert confirmation["source_text_sha256"] == sha256(requirements.read_bytes()).hexdigest()
+    assert "Private draft note" not in capsys.readouterr().out + output.read_text()
+    snapshot = public_snapshot().model_copy(update={"description": raw.decode()})
+    monkeypatch.setattr(
+        "scopeproof_core.cli.GitHubClient.fetch_pull_request", lambda self, pr: snapshot,
+    )
+    storage = tmp_path / "reviews"
+    review = [
+        "review", "--pr", url, "--requirements", str(requirements),
+        "--confirmation", str(output), "--storage-dir", str(storage),
+    ]
+    assert main(review) == 0
+    created = json.loads(capsys.readouterr().out)["review_id"]
+    snapshot = snapshot.model_copy(update={"description": body.read_text()})
+    with pytest.raises(SystemExit) as refused:
+        main(review)
+    assert refused.value.code == 2 and "PR description changed" in capsys.readouterr().err
+    assert JsonReviewStore(storage).list_review_ids() == [created]
+    assert body.read_bytes() == raw
+
+
+@pytest.mark.parametrize("case", ["issue", "manual", "empty", "encoding", "oversized", "owner"])
+def test_description_confirmation_requires_one_pr_revision_and_human_review(
+    tmp_path, capsys, case,
+):
+    url = "https://github.com/acme/widget/" + ("issues/12" if case == "issue" else "pull/44")
+    requirements = tmp_path / "criteria.txt"
+    requirements.write_text("Export CSV")
+    body = tmp_path / "description.md"
+    body.write_bytes({
+        "empty": b"  ", "encoding": b"private\xff", "oversized": b"x" * (2**20 + 1),
+    }.get(case, b"private"))
+    output = tmp_path / "confirmation.json"
+    command = [
+        "prepare-requirements-confirmation", "--requirements", str(requirements),
+        "--source-uri", url, "--pr-description-file", str(body), "--output", str(output),
+    ]
+    if case != "owner":
+        command += ["--confirmed-by", "Test owner"]
+    if case == "manual":
+        command += ["--source-revision", "revision-2"]
+    with pytest.raises(SystemExit) as refused:
+        main(command)
+    result = capsys.readouterr()
+    assert refused.value.code == 2 and not output.exists() and not result.out
+    assert "unrecognized arguments" not in result.err and "private" not in result.err
 
 
 def test_prepare_requirements_confirmation_hashes_exact_bytes(

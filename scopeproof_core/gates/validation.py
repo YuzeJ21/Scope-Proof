@@ -5,6 +5,7 @@ from scopeproof_core.resolution_events import current_resolutions, final_accepta
 from scopeproof_core.review_policy import acceptance_requires_comment
 from scopeproof_core.schemas.models import (
     CheckState,
+    EvidenceLevel,
     HumanDecision,
     IngestionState,
     ResolutionEvent,
@@ -166,6 +167,7 @@ def _require_event_history_integrity(state: ReviewState) -> None:
             if (
                 has_unknown_history
                 and revision_number < state.criteria_revision.number
+                and not any(event.change_observation_id for event in events)
             ):
                 continue
             raise ValueError(
@@ -176,10 +178,22 @@ def _require_event_history_integrity(state: ReviewState) -> None:
             for item in bundle.runtime_evidence
             if item.runtime_evidence_id is not None
         }
+        verified_ids = {event.runtime_evidence_id for event in events if event.runtime_evidence_id}
+        change_ids = set()
         decisions: dict[str, HumanDecision] = {}
         final_acceptance_recorded = False
         for event in events:
             if event.criterion_id is not None and event.decision is not None:
+                if link := event.change_observation_id:
+                    item = runtime_by_id.get(link)
+                    if (
+                        final_acceptance_recorded or link in verified_ids or link in change_ids
+                        or item is None or item.evidence_level is not EvidenceLevel.E3
+                        or item.criterion_id != event.criterion_id
+                        or item.reviewer != event.reviewer
+                    ):
+                        raise ValueError("Change requests require a distinct E3 observation.")
+                    change_ids.add(link)
                 if (
                     final_acceptance_recorded
                     and decisions.get(event.criterion_id)

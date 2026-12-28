@@ -131,6 +131,103 @@ def test_changed_mapping_and_audit_are_both_projected_without_rewriting_original
     assert current.model_dump(mode="json") == before
 
 
+def test_mapping_changes_keep_zero_assertion_passes_separate_from_other_passes():
+    base = correction_state(
+        b'<testsuite><testcase name="privateCase" assertions="0"/><testcase name="other"/>'
+        b'</testsuite>'
+    )
+    previous = correct(base, mappings(("AC-02", [CASE1, CASE2])))
+    current = correct(previous, mappings(("AC-03", [CASE1, CASE2])))
+    before = previous.model_dump_json(), current.model_dump_json()
+    pair = compare_reviews(previous.bundle, current.bundle)
+    saved = export_comparison_json(pair)
+    restored = ReviewComparison.model_validate_json(saved)
+    change, = restored.junit_import_changes
+    links = change.active_mapping_changes()
+    assert len(links) == 2
+    labels = {row.case_ids: row.result_label() for row in links}
+    assert labels[(CASE1,)] == "Reported result · passed · zero assertions reported"
+    assert labels[(CASE2,)] == "Reported result · passed"
+    assert change.current.zero_assertion_case_ids == (CASE1,)
+    for cid, side in (("AC-02", "No longer linked"), ("AC-03", "Newly linked")):
+        assert set(restored.junit_link_summaries()[cid]) == {
+            f"{side} · JUnit pass (1)", f"{side} · JUnit pass · zero assertions reported (1)",
+        }
+    markdown = export_comparison_markdown(restored)
+    assert f"A passing case reports zero assertions · {CASE1}" in markdown
+    assert "privateCase" not in saved + markdown
+    assert restored.matches_current_junit(current.bundle)
+    data = json.loads(saved)
+    for side in ("previous", "current"):
+        data["junit_import_changes"][0][side].pop("zero_assertion_case_ids")
+    legacy = ReviewComparison.model_validate(data)
+    assert not legacy.matches_current_junit(current.bundle)
+    old, = legacy.junit_import_changes[0].active_mapping_changes()
+    assert "case unknown" in old.result_label() and old.case_ids == (CASE1, CASE2)
+    assert before == (previous.model_dump_json(), current.model_dump_json())
+
+
+def test_zero_assertion_positions_require_matching_report_context():
+    state = correction_state(
+        b'<testsuite><testcase name="one" assertions="0"/>'
+        b'<testcase name="two"><failure/></testcase></testsuite>'
+    )
+    data = compare_reviews(state.bundle, state.bundle).model_dump(mode="json")
+    current = data["junit_import_changes"][0]["current"]
+    for ids in ([CASE1, CASE1], [CASE2], [CASE3, CASE1], ["suite-0001-case-9999"]):
+        with pytest.raises(ValidationError):
+            JUnitImportReference.model_validate({**current, "zero_assertion_case_ids": ids})
+    for invalid in ({"warning_codes": []}, {"case_statuses": None}):
+        with pytest.raises(ValidationError):
+            JUnitImportReference.model_validate({**current, **invalid})
+    current["zero_assertion_case_ids"] = [CASE3]
+    with pytest.raises(ValidationError, match="Identical JUnit contexts"):
+        ReviewComparison.model_validate(data)
+
+
+def test_moved_cases_keep_their_own_reported_results_in_a_handoff():
+    base = correction_state()
+    previous = correct(base, mappings(("AC-02", [CASE1, CASE2])))
+    current = correct(previous, mappings(("AC-03", [CASE1, CASE2])))
+    before = previous.model_dump_json(), current.model_dump_json()
+    pair = compare_reviews(previous.bundle, current.bundle)
+    saved = export_comparison_json(pair)
+    restored = ReviewComparison.model_validate_json(saved)
+    change, = restored.junit_import_changes
+    assert change.current.case_statuses == {CASE1: "passed", CASE2: "failure", CASE3: "passed"}
+    section = export_comparison_markdown(restored).split("Active JUnit mapping changes")[1]
+    section = section.split("Previous import")[0]
+    for case_id, status in ((CASE1, "passed"), (CASE2, "failure")):
+        line, = (line for line in section.splitlines() if case_id in line)
+        assert "AC-02" in line and "AC-03" in line and f"Reported result · {status}" in line
+    assert CASE3 not in section
+    assert "CONSTRUCTED failure" not in saved + section
+    assert previous.bundle.gate == current.bundle.gate
+    assert before == (previous.model_dump_json(), current.model_dump_json())
+
+
+def test_reported_results_require_a_complete_matching_catalog_and_support_old_comparisons():
+    original = correction_state()
+    pair = compare_reviews(original.bundle, original.bundle)
+    data = pair.model_dump(mode="json")
+    results = data["junit_import_changes"][0]["current"]["case_statuses"]
+    results[CASE2] = "passed"
+    with pytest.raises(ValidationError, match="Identical JUnit contexts"):
+        ReviewComparison.model_validate(data)
+    current = moved(original)
+    data = compare_reviews(original.bundle, current.bundle).model_dump(mode="json")
+    for side in ("previous", "current"):
+        ref = data["junit_import_changes"][0][side]
+        results = ref.pop("case_statuses")
+        for invalid in ({CASE1: "passed"}, {**results, "other": "passed"},
+                        {**results, CASE1: "verified"}):
+            with pytest.raises(ValidationError):
+                JUnitImportReference.model_validate({**ref, "case_statuses": invalid})
+    legacy = ReviewComparison.model_validate(data)
+    assert "Reported result · unavailable" in export_comparison_markdown(legacy)
+    assert not legacy.matches_current_junit(current.bundle)
+
+
 def test_active_links_show_moves_and_new_assignments_without_repeating_retained_tests():
     original = correction_state()
     current = moved(original)

@@ -236,7 +236,7 @@ def render_saved_comparison_selector(
     saved_review_ids: list[str],
     current_is_saved: bool,
     discovery_entries: dict[str, SavedReviewDiscoveryEntry] | None = None,
-) -> tuple[ReviewComparison | None, SavedComparisonSelection | None]:
+) -> tuple[ReviewComparison | None, SavedComparisonSelection | None, RecordedCriteriaDiff | None]:
     """Read selected saved truth on each rerun; return no stale or unapplied comparison."""
     if "saved_comparison_export_lease" not in st.session_state:
         st.session_state["saved_comparison_export_lease"] = SavedComparisonExportLease()
@@ -256,7 +256,7 @@ def render_saved_comparison_selector(
         clear_saved_comparison_selection()
         st.session_state["saved_comparison_context"] = context
     if current is None:
-        return None, None
+        return None, None, None
 
     entries = discovery_entries or {}
     sources: dict[str, tuple[str, int | None, str]] = {
@@ -277,6 +277,7 @@ def render_saved_comparison_selector(
         clear_saved_comparison_selection()
 
     comparison = None
+    requirements = None
     with st.expander("Compare saved analyses", expanded=candidate is not None):
         st.text(
             f"Current saved review: {current.review.review_id}\n"
@@ -396,6 +397,7 @@ def render_saved_comparison_selector(
                         mime="text/markdown",
                         key="download_saved_requirements_markdown", on_click="ignore",
                     )
+                requirements = diff
             except (OSError, ValueError):
                 clear_saved_comparison_selection(clear_choice=False)
                 st.warning("Saved requirements changed or became unavailable. Select again.")
@@ -424,4 +426,4 @@ def render_saved_comparison_selector(
                     f"Criteria revision: {previous.criteria_revision_number}"
                 )
         st.session_state["saved_comparison_export_lease"].selection = selection
-    return comparison, selection
+    return comparison, selection, requirements

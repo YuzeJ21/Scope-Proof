@@ -23,7 +23,11 @@ from scopeproof_core.schemas.models import ReviewBundle, ReviewState
 from tests.storage.test_released_v026_upgrade import CORE_SHA256, _native_store
 
 Renderer = Callable[[ReviewBundle | ReviewState], str]
-RENDERERS = [pytest.param(export_csv, id="csv"), pytest.param(export_html, id="html")]
+RENDERERS = [
+    pytest.param(export_csv, id="csv"),
+    pytest.param(export_html, id="html"),
+    pytest.param(export_markdown, id="markdown"),
+]
 ANALYSIS_ONLY_BOUNDARY = "Full resolution history is unavailable for this analysis-only report."
 
 
@@ -33,6 +37,9 @@ def _assert_revision(render: Renderer, value: ReviewBundle | ReviewState, expect
         rows = list(csv.DictReader(io.StringIO(rendered)))
         assert rows
         assert {row["criteria_revision"] for row in rows} == {expected}
+    elif render is export_markdown:
+        header, _, _ = rendered.partition("## Criteria Source")
+        assert f"**Criteria revision: {expected}**" in header.splitlines()
     else:
         label = re.search(r"\bCriteria revision ([^<]+)</p>", rendered)
         assert label is not None
@@ -59,9 +66,15 @@ def test_retained_native_revision_is_not_replaced_by_first_or_pending_revision(
     assert selected.review.analysis_source_identity is not None
     assert selected.review.analysis_source_identity.sha256 == CORE_SHA256
     assert "0.2.6" in rendered and CORE_SHA256 in rendered
-    if render is export_html:
+    if render in (export_html, export_markdown):
         assert ANALYSIS_ONLY_BOUNDARY in rendered
         assert "Active criteria revision:" not in rendered
+        assert rendered.count("Required evidence · ") == len(selected.criteria)
+    else:
+        rows = csv.DictReader(io.StringIO(rendered))
+        assert {row["criterion_id"]: row["required_evidence_level"] for row in rows} == {
+            c.criterion_id: c.required_evidence_level.value for c in selected.criteria
+        }
     # JSON remains the exact selected analysis, rather than a fabricated current state.
     assert json.loads(export_json(selected)) == before["analysis_history"][1]
     assert state.model_dump(mode="json") == before
@@ -77,7 +90,7 @@ def test_bare_legacy_default_revision_stays_unknown(render: Renderer) -> None:
 
     rendered = _assert_revision(render, bundle, "unknown")
 
-    if render is export_html:
+    if render in (export_html, export_markdown):
         assert ANALYSIS_ONLY_BOUNDARY in rendered
     assert json.loads(export_json(bundle))["criteria_revision_number"] == "unknown"
     assert bundle.model_dump(mode="json") == before
@@ -93,7 +106,7 @@ def test_explicit_native_first_revision_remains_first(tmp_path: Path, render: Re
 
     rendered = _assert_revision(render, selected, "1")
 
-    if render is export_html:
+    if render in (export_html, export_markdown):
         assert ANALYSIS_ONLY_BOUNDARY in rendered
     assert state.model_dump(mode="json") == before
     assert copied.read_bytes() == original
@@ -112,7 +125,7 @@ def test_complete_native_state_keeps_current_revision_and_history(
 
     rendered = _assert_revision(render, state, "2")
 
-    if render is export_html:
+    if render in (export_html, export_markdown):
         assert "Active criteria revision: 2" in rendered
         assert ANALYSIS_ONLY_BOUNDARY not in rendered
     assert state.model_dump(mode="json") == before

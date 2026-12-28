@@ -100,7 +100,7 @@ def test_presentation_separates_candidate_status_from_human_decision() -> None:
     assert row.candidate_count == 1
 
 
-def test_manual_verification_changes_presentation_without_rewriting_static_finding() -> None:
+def test_unlinked_manual_verification_keeps_the_decision_without_implying_credit() -> None:
     resolution = HumanResolution(
         criterion_id="AC-01",
         decision=HumanDecision.MANUALLY_VERIFIED,
@@ -112,8 +112,28 @@ def test_manual_verification_changes_presentation_without_rewriting_static_findi
     row = criterion_coverage_rows(bundle)[0]
 
     assert bundle.findings[0].status is FindingStatus.EVIDENCE_FOUND
-    assert row.evidence_status is EvidenceStatus.REVIEWER_VERIFIED
+    assert row.evidence_status.value == "verification_needs_review"
     assert row.reviewer_decision == "Manually verified"
+
+
+def test_below_required_verification_stays_flagged_in_readable_reports() -> None:
+    import csv
+    from io import StringIO
+
+    from scopeproof_core.reporting.exporters import export_csv, export_html, export_markdown
+    from tests.reviews.test_runtime_evidence_level import _previous_policy_record
+
+    state = _previous_policy_record(accepted=True)
+    before = state.model_dump_json()
+    row, = criterion_coverage_rows(state.bundle)
+    assert row.reviewer_decision == "Manually verified"
+    assert row.evidence_status.value == "verification_needs_review"
+    for report in (export_html(state), export_markdown(state)):
+        assert "Verification needs review" in report and "Reviewer verified" not in report
+    item, = csv.DictReader(StringIO(export_csv(state)))
+    assert item["evidence_status"] == "Verification needs review"
+    assert item["recorded_final_acceptance"] == "true"
+    assert state.model_dump_json() == before
 
 
 def test_rejected_finding_is_a_separate_presentation_status() -> None:

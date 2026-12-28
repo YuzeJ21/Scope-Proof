@@ -14,6 +14,8 @@ from scopeproof_core.reviews.comparison import ReviewComparison, compare_reviews
 from scopeproof_core.schemas.models import (
     ChangedFileScope,
     FileScopeDecision,
+    HumanDecision,
+    HumanResolution,
     IngestionState,
     ReviewBundle,
 )
@@ -53,6 +55,62 @@ def decide(bundle: ReviewBundle, path: str, disposition: str) -> ReviewBundle:
         note="Constructed scope note", reviewer="Constructed reviewer",
     ))
     return revalidated(bundle)
+
+
+def accepted_scope() -> ReviewBundle:
+    previous = decide(scoped_bundle(OLD, "extra.py"), "extra.py", "outside_confirmed_criteria")
+    previous.resolutions.append(HumanResolution(
+        criterion_id="AC-01", decision=HumanDecision.ACCEPTED,
+    ))
+    return revalidated(previous)
+
+
+def test_same_commit_file_links_prompt_only_affected_prior_decisions():
+    previous = accepted_scope()
+    current = decide(previous.model_copy(deep=True), "extra.py", "within_confirmed_criteria")
+    before = previous.model_dump_json(), current.model_dump_json()
+    pair = compare_reviews(previous, current)
+    assert pair.criteria_requiring_decision_review == ["AC-01"]
+    assert pair.decision_recheck_reasons() == {"AC-01": ("File scope links added · 1",)}
+    section = export_comparison_markdown(pair).split("## Prior Decisions Requiring Review")[1]
+    assert "File scope links added · 1" in section and "<code>extra.py</code>" in section
+    payload = json.loads(export_comparison_json(pair))
+    payload["criteria_requiring_decision_review"] = []  # Earlier comparisons lack this reminder.
+    older = ReviewComparison.model_validate(payload)
+    assert older.decision_recheck_reasons() == pair.decision_recheck_reasons()
+    assert not older.criteria_requiring_decision_review
+    assert (previous.model_dump_json(), current.model_dump_json()) == before
+
+    revised = decide(current.model_copy(deep=True), "extra.py", "within_confirmed_criteria")
+    revised.file_scope_decisions[-1].note = "More detail, same requirement"
+    assert not compare_reviews(current, revised).decision_recheck_reasons()
+    previous.resolutions.clear()
+    assert not compare_reviews(revalidated(previous), current).decision_recheck_reasons()
+
+
+def test_file_reassignment_distinguishes_an_absent_link_from_unknown_inventory():
+    initial = bundle_with(
+        evidence("a", sha=OLD), evidence("b", sha=OLD, criterion_id="AC-02"),
+        evidence("c", sha=OLD, criterion_id="AC-03"), head_sha=OLD,
+    )
+    initial.review.changed_file_inventory.files.append(
+        ChangedFileScope(path="extra.py", status="added")
+    )
+    initial.resolutions = [
+        HumanResolution(criterion_id=c.criterion_id, decision=HumanDecision.ACCEPTED)
+        for c in initial.criteria
+    ]
+    previous = decide(initial, "extra.py", "within_confirmed_criteria")
+    current = decide(previous.model_copy(deep=True), "extra.py", "within_confirmed_criteria")
+    current.file_scope_decisions[-1].criterion_id = "AC-02"
+    pair = compare_reviews(previous, revalidated(current))
+    assert pair.decision_recheck_reasons() == {
+        "AC-01": ("File scope links no longer recorded · 1",),
+        "AC-02": ("File scope links added · 1",),
+    }
+    current.file_scope_decisions.clear()
+    current.review.changed_file_inventory = None
+    assert not compare_reviews(previous, revalidated(current)).decision_recheck_reasons()
 
 
 def test_added_uncited_file_changes_report_when_candidate_counts_and_gate_do_not() -> None:

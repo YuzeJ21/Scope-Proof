@@ -1,12 +1,18 @@
 """No hand-written manifests in the two-attempt review workflow."""
 
 import json
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 from scopeproof_core.importers.ci_attempt import parse_ci_attempt
+from scopeproof_core.reporting.ci_comparison import export_ci_comparison_html
+from scopeproof_core.reporting.ci_snapshot import (
+    build_ci_status_snapshot,
+    export_ci_status_snapshot_html,
+)
 from scopeproof_core.reviews.ci_comparison import compare_ci_status
 from scopeproof_core.reviews.ci_continuation import export_ci_continuation, load_ci_continuation
 from scopeproof_core.reviews.ci_preparation import (
@@ -27,6 +33,118 @@ TARGETED = SuppliedAttempt(payload=(INPUTS / "B-targeted-ci.json").read_bytes())
 @pytest.fixture
 def review():
     return ci_comparison_inputs()[0].bundle
+
+
+def test_job_summary_accepts_only_the_bound_example_fields(review):
+    from scopeproof_core.reviews.ci_preparation import (
+        parse_junit_job_summary,
+        read_junit_job_summary,
+    )
+
+    repo = review.review.repository
+    head = review.review.head_sha
+    url = f"https://github.com/{repo}/actions/runs/77/attempts/2"
+    digest = "a1" * 32
+
+    def parse(text):
+        return parse_junit_job_summary(
+            text, repository=repo, head_sha=head, archive_sha256=digest,
+        )
+
+    fields = [f"PR head tested · {head}", f"Attempt · {url}", f"ZIP SHA-256 · {digest}"]
+    # Use the actual output lines of the inactive example without running the workflow.
+    example = Path("examples/github-actions/junit-report.yml").read_text(encoding="utf-8")
+    block = example.split('echo "### ScopeProof inputs"', 1)[1].split("} >>", 1)[0]
+    emitted = [line.strip().removeprefix('echo "- ').removesuffix('"')
+               for line in block.splitlines() if line.strip()]
+    assert emitted == [
+        "PR head tested · $TESTED",
+        "Attempt · $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/"
+        "$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT",
+        "ZIP SHA-256 · $DIGEST",
+        "Artifact ID · $ARTIFACT_ID",
+        "JUnit XML SHA-256 · $XML_DIGEST",
+    ]
+    body = "\n".join(fields)
+    artifact = "\nArtifact ID · 17810382930"
+    assert parse(body + artifact) == parse(body)
+    xml = "cd" * 32
+    line = "\nJUnit XML SHA-256 · " + xml.upper()
+    full = body + artifact + line
+    kwargs = dict(repository=repo, head_sha=head, archive_sha256=digest)
+    with pytest.raises(ValueError, match="selected XML"):
+        parse(full)
+    checked = read_junit_job_summary(full, xml_sha256=xml, **kwargs)
+    assert checked.xml_sha256 == xml and checked.artifact_id == 17810382930
+    assert parse_junit_job_summary(full, xml_sha256=xml, **kwargs) == parse(body)
+    for invalid in (full + line, body + line, full[:-1], full + "?private-value"):
+        with pytest.raises(ValueError) as exc:
+            read_junit_job_summary(invalid, xml_sha256=xml, **kwargs)
+        assert "private-value" not in str(exc.value)
+    with pytest.raises(ValueError, match="selected XML"):
+        read_junit_job_summary(full, xml_sha256=digest, **kwargs)
+    for extra, expected in (("", None), (artifact, 17810382930)):
+        summary = read_junit_job_summary(
+            "### ScopeProof inputs\n- " + (body + extra).replace("\n", "\n- "),
+            repository=repo, head_sha=head, archive_sha256=digest, job_url=url + "/job/42",
+        )
+        assert summary.artifact_id == expected
+        assert summary.reference.source_url == url + "/job/42" and summary.attempt_number == 2
+    for text in (
+        body, "### ScopeProof inputs\n- " + "\n- ".join(fields),
+        "ScopeProof inputs\r\n\r\n• " + "\r\n• ".join(fields),
+        body.replace(digest, "sha256:" + digest.upper()),
+    ):
+        reference, number = parse(text)
+        assert number == 2
+        assert reference == CIStatusRunReference(run_id="77", source_url=url, head_sha=head)
+
+    for malformed in (
+        body.replace(head, "f" * 40), body.replace(digest, "b" * 64),
+        body.replace(repo, "other/project"), body.replace("github.com", "github.com.example"),
+        body.replace("/attempts/2", "/job/42"), body.replace("/attempts/2", "/attempts/0"),
+        body.replace("/attempts/2", "/attempts/1000000"), body.replace("PR head tested", "Merge"),
+        body.replace(url, url + "?private-value"), body + "\n" + fields[0],
+        body + "\nprivate-value", " " * 3000 + body, "\n".join(fields[:2]),
+        body + artifact + artifact, body + artifact + "?private-value",
+        *(body + "\nArtifact ID · " + value for value in (
+            "0", "001", "\uff11\uff12", "12/3", "-4", str(2**63), "1" * 20,
+        )),
+    ):
+        with pytest.raises(ValueError) as exc:
+            parse(malformed)
+        assert "private-value" not in str(exc.value)
+
+
+def test_job_summary_checks_optional_job_against_the_reported_attempt(review):
+    from scopeproof_core.reviews.ci_preparation import parse_junit_job_summary
+
+    repo = review.review.repository
+    head = review.review.head_sha
+    attempt = f"https://github.com/{repo}/actions/runs/77/attempts/2"
+    digest = "ab" * 32
+    summary = f"PR head tested · {head}\nAttempt · {attempt}\nZIP SHA-256 · {digest}"
+    job = attempt + "/job/42"
+
+    def parse(url, text=summary):
+        return parse_junit_job_summary(
+            text, repository=repo, head_sha=head, archive_sha256=digest, job_url=url,
+        )
+
+    reference, number = parse(job)
+    assert reference == CIStatusRunReference(run_id="77", source_url=job, head_sha=head)
+    assert number == 2
+    for wrong in (
+        attempt, job.replace(repo, "other/project"), job.replace("77/", "78/"),
+        job.replace("attempts/2/", ""), job.replace("attempts/2", "attempts/1"),
+        job + "?private-value", job.replace("github.com", "github.com.example"),
+    ):
+        with pytest.raises(ValueError, match="numbered job link") as error:
+            parse(wrong)
+        assert "private-value" not in str(error.value)
+    for value in (head, digest):
+        with pytest.raises(ValueError):
+            parse(job, summary.replace(value, "c" * len(value)))
 
 
 def test_combine_separate_raw_records_without_editing_json(review):
@@ -79,6 +197,28 @@ def test_wrong_identity_never_becomes_preview(review, field, value):
                           expected_tests=doc["expected_tests"])
 
 
+def test_related_parameters_need_matching_report_suite_class_and_file():
+    from scopeproof_core.reviews.ci_preparation import parameter_case_groups
+
+    def attempt(value, *, root="ci", suite="orders", package="pkg", cls="export", path="file"):
+        return parse_ci_attempt((
+            f'<testsuites name="{root}"><testsuite name="{suite}" package="{package}">'
+            f'<testcase classname="{cls}" file="{path}" name="test_csv[{value}]"/>'
+            '</testsuite></testsuites>'
+        ).encode())
+
+    guest, staff = attempt("guest"), attempt("staff")
+    others = [
+        attempt("other", **{key: "another"}) for key in ("root", "suite", "package", "cls", "path")
+    ]
+    assert not parameter_case_groups([guest, guest, *others])
+    expected = (tuple(sorted(guest.outcomes.keys() | staff.outcomes.keys())),)
+    for uploads in ([guest, *others, staff], [staff, guest, *reversed(others), staff]):
+        assert parameter_case_groups(uploads) == expected
+    # Once exported, lossy manifest labels alone cannot recover parameter families.
+    assert not parameter_case_groups([guest, staff.model_copy(update={"junit_variants": {}})])
+
+
 def test_junit_conflicting_and_missing_results_have_distinct_attempt_sources(review):
     def upload(number, tests):
         return SuppliedAttempt(
@@ -120,6 +260,112 @@ def test_remapping_does_not_disguise_invalid_source_criteria(review):
         prepare_ci_inputs(
             review, attempt, None, expected_tests=ci_comparison_inputs()[1].expected_tests,
         )
+
+
+def test_changed_links_keep_each_original_assignment_and_outcome_separate(review):
+    _, _, _, baseline, _ = ci_comparison_inputs()
+    original = review.model_dump_json()
+    chosen = {
+        "AC-01": ["csv_header"], "AC-02": ["row_entitlement", "csv_header"],
+        "AC-03": ["category_filter"],
+    }
+    prepared = prepare_ci_inputs(
+        review, INITIAL, TARGETED, expected_tests=chosen, mapping_source=baseline,
+    )
+    changes = [item for item in prepared.mapping_changes if item.test_id == "category_filter"]
+    assert [(c.run_id, c.outcome) for c in changes] == [
+        ("B", "failed"), ("B-targeted", "skipped"), (None, None),
+    ]
+    assert all(c.declared == ("AC-01",) and c.selected == ("AC-03",) for c in changes)
+    assert len(prepared.mapping_changes) == 6
+    assert all(
+        c.selected == ("AC-01", "AC-02") for c in prepared.mapping_changes
+        if c.test_id == "csv_header"
+    )
+    manifest = load_ci_status_manifest(prepared.combined)
+    assert manifest.expected_tests == chosen
+    assert manifest.runs[0].outcomes["category_filter"] == "failed"
+    assert review.model_dump_json() == original
+
+
+def test_mapping_audit_preserves_supplied_links_in_offline_reports(review):
+    before = review.model_dump_json()
+    links = {"AC-01": ["csv_header"], "AC-02": ["row_entitlement"], "AC-03": ["category_filter"]}
+    single = prepare_ci_inputs(review, INITIAL, None, expected_tests=links)
+    snapshot = build_ci_status_snapshot(
+        review, load_ci_status_manifest(single.combined),
+        manifest_payload=single.combined, source="manual-upload",
+    )
+    plain = export_ci_status_snapshot_html(snapshot)
+    assert "Changed test links" not in plain
+    html = export_ci_status_snapshot_html(snapshot, mapping_audit=single.mapping_audit)
+    failed = "<td>category_filter</td><td>Failed</td><td>AC-01</td><td>AC-03</td>"
+    assert failed in html and sha256(INITIAL.payload).hexdigest() in html
+    assert "synthetic SQLite" not in html and "Expected [" not in html
+    assert 'href="#changed-links"' in html and 'id="changed-links"' in html
+    template = ci_comparison_inputs()[3]
+    pair = prepare_ci_inputs(
+        review, INITIAL, TARGETED, expected_tests=links, mapping_source=template,
+    )
+    comparison = compare_ci_status(review, pair.initial, pair.combined)
+    for grouped in (False, True):
+        html = export_ci_comparison_html(
+            comparison, group_by_requirement=grouped, mapping_audit=pair.mapping_audit,
+        )
+        assert html.count("Changed test links") == 1 and html.count(failed) == 1
+        assert failed.replace("Failed", "Explicitly skipped") in html
+        assert failed.replace("Failed", "Mappings only") in html
+        assert all(sha256(data).hexdigest() in html for data in (
+            INITIAL.payload, TARGETED.payload, template,
+        ))
+        assert ("Unlinked failed test · category_filter" in html) == grouped
+    with pytest.raises(ValueError, match="manifest"):
+        export_ci_comparison_html(comparison, mapping_audit=single.mapping_audit)
+    assert review.model_dump_json() == before
+
+
+def test_mapping_audit_rechecks_links_outcomes_and_origins_at_export(review):
+    links = {"AC-01": ["csv_header"], "AC-02": ["row_entitlement"], "AC-03": ["category_filter"]}
+    pair = prepare_ci_inputs(review, INITIAL, TARGETED, expected_tests=links)
+    comparison = compare_ci_status(review, pair.initial, pair.combined)
+    audit = pair.mapping_audit
+    first, *rest = audit.changes
+    reports = pair.report_fingerprints
+    swapped = tuple(row.model_copy(update={"sha256": "a" * 64}) for row in reports.reports)
+    with pytest.raises(ValueError, match="fingerprints"):
+        export_ci_comparison_html(
+            comparison, mapping_audit=audit,
+            report_fingerprints=reports.model_copy(update={"reports": swapped}),
+        )
+    for edit in (
+        {"run_id": "unknown"}, {"outcome": "passed"}, {"selected": ("AC-02",)},
+        {"declared": ("AC-99",)}, {"declared": first.selected}, {"source_sha256": "invalid"},
+    ):
+        changes = (first.model_copy(update=edit), *rest)
+        with pytest.raises(ValueError):
+            export_ci_comparison_html(
+                comparison, mapping_audit=audit.model_copy(update={"changes": changes}),
+            )
+
+
+def test_changed_links_ignore_declaration_order_and_missing_targeted_assignments(review):
+    baseline = ci_comparison_inputs()[1]
+    baseline.runs = baseline.runs[-1:]
+    baseline.expected_tests["AC-03"].append("category_filter")
+    selected = dict(reversed(baseline.expected_tests.items()))
+    first = SuppliedAttempt(payload=baseline.model_dump_json().encode())
+    partial = baseline.model_copy(deep=True)
+    partial.expected_tests = {"AC-02": ["row_entitlement"]}
+    partial.runs[0].run_id = "second"
+    partial.runs[0].source_url = "https://ci.example.org/second"
+    partial.runs[0].outcomes = {"row_entitlement": "failed"}
+    second = SuppliedAttempt(payload=partial.model_dump_json().encode())
+    result = prepare_ci_inputs(review, first, second, expected_tests=selected)
+    assert not result.mapping_changes
+    selected = {**selected, "AC-03": ["csv_header"]}
+    result = prepare_ci_inputs(review, first, second, expected_tests=selected)
+    change, = result.mapping_changes
+    assert change.declared == ("AC-01", "AC-03") and change.selected == ("AC-01",)
 
 
 def test_reused_mappings_reconfirm_and_never_import_earlier_outcomes(review):
@@ -192,6 +438,30 @@ def test_skipped_browser_does_not_inherit_a_pass_from_another_junit_report(revie
     }
 
 
+@pytest.mark.parametrize(("host", "suffix", "accepted"), [
+    ("github.com.", "job/42", False),
+    ("www.github.com.", "attempts/3", False),
+    ("github.com:8443", "attempts/2", False),
+    ("github.com.:8443", "attempts/2", False),
+    ("github.com:443", "attempts/2", True),
+    ("www.github.com.", "attempts/2", True),
+    ("ci.example.org:8443", "job/42", True),
+])
+def test_manual_junit_requires_a_direct_public_actions_origin(review, host, suffix, accepted):
+    source = f"https://{host}/{review.review.repository}/actions/runs/785/{suffix}"
+    attempt = SuppliedAttempt(
+        payload=b'<testsuite name="s"><testcase name="one"/></testsuite>',
+        reference=CIStatusRunReference(
+            run_id="785", head_sha=review.review.head_sha, source_url=source,
+        ), attempt_number=2,
+    )
+    if accepted:
+        assert attempt.bind(review)[1].source_url == source
+    else:
+        with pytest.raises(ValueError, match="exact GitHub Actions attempt URL"):
+            attempt.bind(review)
+
+
 def _junit_attempt(review, number, cases, *, run="77"):
     return SuppliedAttempt(
         payload=f'<testsuite name="auth">{cases}</testsuite>'.encode(),
@@ -249,6 +519,228 @@ def test_nonadjacent_duplicate_or_reversed_attempt_is_rejected(review, number, m
         )
 
 
+@pytest.mark.parametrize("append", [True, False])
+def test_zero_assertions_follow_only_checked_passes_and_confirmed_links(review, append):
+    from scopeproof_core.reporting.ci_comparison import requirement_reviews
+    from scopeproof_core.reviews.ci_report_check import check_ci_report
+    from tests.reporting.test_ci_comparison import _accept_header
+
+    _accept_header(review)
+    before = review.model_dump_json()
+    cases = '<testcase name="a" assertions="00"/><testcase name="b" assertions="3"/>'
+    first = _junit_attempt(review, 1, cases)
+    retry = _junit_attempt(review, 2, cases.replace("00", "1"))
+    flagged, clean = parse_ci_attempt(first.payload).outcomes
+    links = {"AC-01": [clean, flagged], "AC-02": [clean], "AC-03": [flagged]}
+    if append:
+        base = prepare_ci_inputs(review, first, None, expected_tests=links)
+        pair = append_ci_attempt(
+            review, base.combined, retry, expected_tests=links,
+            baseline_reports=base.report_fingerprints,
+        )
+    else:
+        pair = prepare_ci_inputs(review, first, retry, expected_tests=links)
+    assert b"assertion" not in pair.combined
+    comparison = compare_ci_status(review, pair.initial, pair.combined)
+    snapshot = comparison.current_snapshot
+    reports = pair.report_fingerprints
+    assert flagged not in reports.model_dump_json()
+    checked = check_ci_report(review, snapshot.manifest, "77/attempts/1", first.payload)
+    assert checked.fingerprint() == reports.reports[0]
+    assert "zero assertions" not in export_ci_comparison_html(comparison)
+    assert "zero assertions" not in export_ci_status_snapshot_html(snapshot)
+    kwargs = {"report_fingerprints": reports}
+    rows = {r.criterion_id: r for r in requirement_reviews(comparison, **kwargs)}
+    assert rows["AC-03"].recheck and rows["AC-03"].reported_ci == "Passed"
+    assert rows["AC-01"].outstanding_verification is None
+    assert "77/attempts/1 · AC-01 #2" in rows["AC-01"].next_action
+    assert "77/attempts/2" not in rows["AC-01"].next_action
+    assert "zero assertions" not in rows["AC-02"].next_action
+    for page in (
+        export_ci_comparison_html(comparison, **kwargs),
+        export_ci_comparison_html(comparison, group_by_requirement=True, **kwargs),
+        export_ci_status_snapshot_html(snapshot, **kwargs),
+    ):
+        assert "zero assertions" in page and "All mapped" not in page
+        assert "77/attempts/1 · AC-03 #1" in page
+        assert "77/attempts/1 · AC-01 #2" in page
+        assert "77/attempts/1 · AC-02" not in page
+        assert "77/attempts/2 · AC-" not in page
+    assert review.model_dump_json() == before
+
+
+def test_worksheet_attempts_require_matching_inputs_and_one_reviewed_commit(review):
+    from scopeproof_core.reporting.ci_comparison import WorksheetReports, worksheet_ci_rechecks
+
+    first = _junit_attempt(review, 1, '<testcase name="a"/>')
+    retry = _junit_attempt(review, 2, '<testcase name="a"><skipped/></testcase>')
+    pair = prepare_ci_inputs(review, first, retry, expected_tests=_all_mappings(first))
+    comparison = compare_ci_status(review, pair.initial, pair.combined)
+    before, after = comparison.previous_snapshot, comparison.current_snapshot
+    inputs = ((after.manifest_sha256, after.criteria),)
+    attempts = WorksheetReports.from_snapshots(before)
+    with pytest.raises(ValueError, match="exact worksheet inputs"):
+        worksheet_ci_rechecks("AC-01", inputs, attempts=attempts)
+    changed = "1" * 40 if after.reviewed_head_sha != "1" * 40 else "2" * 40
+    with pytest.raises(ValueError, match="same reviewed commit"):
+        WorksheetReports.from_snapshots(
+            before, after.model_copy(update={"reviewed_head_sha": changed}),
+        )
+    with pytest.raises(ValueError) as error:
+        WorksheetReports(
+            reviewed_head_sha=after.reviewed_head_sha,
+            reports={after.manifest_sha256: ((changed, {"a": "untrusted text"}),)},
+        )
+    assert "untrusted text" not in str(error.value)
+
+
+def test_worksheet_scopes_local_warnings_to_the_current_test_and_requirement(review):
+    from scopeproof_core.reporting.ci_comparison import (
+        WorksheetCautions,
+        worksheet_ci_rechecks,
+    )
+
+    cases = '<testcase name="private_a"/><testcase name="private_b"/>'
+    first = _junit_attempt(review, 1, cases)
+    retry = _junit_attempt(review, 2, cases)
+    marked, other = parse_ci_attempt(first.payload).outcomes
+    links = {"AC-01": [marked, other], "AC-02": [marked]}
+    pair = prepare_ci_inputs(review, first, retry, expected_tests=links)
+    comparison = compare_ci_status(review, pair.initial, pair.combined)
+    inputs = tuple(
+        (snap.manifest_sha256, snap.criteria)
+        for snap in (comparison.previous_snapshot, comparison.current_snapshot)
+    )
+    cautions = WorksheetCautions(
+        manifest_sha256=comparison.current_sha256,
+        wording=frozenset({("AC-01", other)}), markers=frozenset({("AC-01", marked)}),
+    )
+    text = worksheet_ci_rechecks("AC-01", inputs, cautions=cautions)
+    assert "Current · AC-01 #1 · Passed · Check test markers" in text
+    assert "Current · AC-01 #2 · Passed · Check JUnit wording" in text
+    assert text.count("Check test markers") == text.count("Check JUnit wording") == 1
+    assert "private_" not in text
+    assert worksheet_ci_rechecks("AC-02", inputs, cautions=cautions) == worksheet_ci_rechecks(
+        "AC-02", inputs,
+    )
+    with pytest.raises(ValueError, match="current input"):
+        worksheet_ci_rechecks("AC-01", inputs[:1], cautions=cautions)
+
+
+def test_worksheet_flags_only_checked_passes_on_the_current_side(review):
+    from scopeproof_core.reporting.ci_comparison import worksheet_ci_rechecks
+
+    cases = '<testcase name="a" assertions="0"/><testcase name="b" assertions="2"/>'
+    first = _junit_attempt(review, 1, cases)
+    retry = _junit_attempt(review, 2, '<testcase name="a"><failure/></testcase>')
+    flagged, clean = parse_ci_attempt(first.payload).outcomes
+    links = {"AC-01": [flagged, clean], "AC-02": [clean]}
+    pair = prepare_ci_inputs(review, first, retry, expected_tests=links)
+    comparison = compare_ci_status(review, pair.initial, pair.combined)
+    inputs = tuple(
+        (snap.manifest_sha256, snap.criteria)
+        for snap in (comparison.previous_snapshot, comparison.current_snapshot)
+    )
+    reports = pair.report_fingerprints
+    assert "zero assertions" not in worksheet_ci_rechecks("AC-01", inputs)
+    checked = worksheet_ci_rechecks("AC-01", inputs, report_fingerprints=reports)
+    warning, = [line for line in checked.splitlines() if "zero assertions" in line]
+    assert warning.startswith("Current · AC-01 #1 · Unknown")
+    assert "Conflicting results" in warning
+    assert "zero assertions" not in worksheet_ci_rechecks(
+        "AC-02", inputs, report_fingerprints=reports,
+    )
+    with pytest.raises(ValueError, match="current input"):
+        worksheet_ci_rechecks("AC-01", inputs[:1], report_fingerprints=reports)
+    replacement = _junit_attempt(review, 1, cases.replace('assertions="0"', 'assertions="2"'))
+    clean_pair = prepare_ci_inputs(review, replacement, retry, expected_tests=links)
+    assert clean_pair.combined == pair.combined
+    assert "zero assertions" not in worksheet_ci_rechecks(
+        "AC-01", inputs, report_fingerprints=clean_pair.report_fingerprints,
+    )
+
+
+def test_zero_assertion_fingerprints_reject_unrelated_or_invalid_results(review):
+    first = _junit_attempt(
+        review, 1, '<testcase name="a" assertions="0"/><testcase name="b"><skipped/></testcase>',
+    )
+    pair = prepare_ci_inputs(review, first, None, expected_tests=_all_mappings(first))
+    manifest = load_ci_status_manifest(pair.combined)
+    reports = pair.report_fingerprints
+    row, = reports.reports
+    _, skipped = manifest.runs[0].outcomes
+    for invalid in (
+        {"junit": False}, {"zero_assertion_digests": ("0" * 64,)},
+        {"zero_assertion_digests": row.zero_assertion_digests * 2},
+        {"zero_assertion_digests": (sha256(skipped.encode()).hexdigest(),)},
+    ):
+        bad = reports.model_copy(update={"reports": (row.model_copy(update=invalid),)})
+        with pytest.raises(ValueError, match="fingerprints"):
+            bad.checked_digests(manifest, reports.manifest_sha256)
+
+
+def test_checked_handoffs_locate_current_mapping_positions_without_exporting_advice(review):
+    first = _junit_attempt(review, 1, '<testcase name="without_category_filter"/>')
+    other = _junit_attempt(
+        review, 2, '<testcase name="without_category_filter"/><testcase name="other"/>',
+    )
+    shared, second = parse_ci_attempt(other.payload).outcomes
+    prepared = prepare_ci_inputs(
+        review, first, other, expected_tests={"AC-01": [second, shared], "AC-02": [shared]},
+    )
+    pair = compare_ci_status(review, prepared.initial, prepared.combined)
+    kwargs = {"report_fingerprints": prepared.report_fingerprints}
+    single = export_ci_status_snapshot_html(pair.current_snapshot, **kwargs)
+    assert f"AC-01 #2</small><br><code>{shared}</code>" in single
+    assert f"AC-01 #1</small><br><code>{second}</code>" in single
+    assert f"AC-02 #1</small><br><code>{shared}</code>" in single
+    assert "--check-junit-wording" in single
+    for grouped in (False, True):
+        html = export_ci_comparison_html(pair, group_by_requirement=grouped, **kwargs)
+        row = html.split(f'data-test-id="{shared}"', 1)[1].split("</tr>", 1)[0]
+        assert "<td>AC-01 #2, AC-02 #1</td>" in row
+        assert "--check-junit-wording" in html
+        assert "Check negation" not in html and "Check negation" not in single
+        assert "current manifest" in html
+    assert "--check-junit-wording" not in export_ci_comparison_html(pair)
+    json_pair = prepare_ci_inputs(
+        review, INITIAL, TARGETED,
+        expected_tests={"AC-01": ["csv_header", "category_filter", "row_entitlement"]},
+    )
+    json_comparison = compare_ci_status(review, json_pair.initial, json_pair.combined)
+    json_html = export_ci_comparison_html(
+        json_comparison, report_fingerprints=json_pair.report_fingerprints,
+    )
+    assert "--check-junit-wording" not in json_html
+    assert "AC-01 #2" in json_html
+
+
+def test_report_hashes_follow_uploaded_runs_without_disclosing_xml(review):
+    body = '<testcase name="x"><system-out>private-log</system-out></testcase>'
+    first, second = (_junit_attempt(review, number, body) for number in (1, 2))
+    prepared = prepare_ci_inputs(review, first, second, expected_tests=_all_mappings(first))
+    comparison = compare_ci_status(review, prepared.initial, prepared.combined)
+    fingerprint = sha256(first.payload).hexdigest()
+    assert fingerprint not in export_ci_comparison_html(comparison)
+    evidence = prepared.report_fingerprints
+    for grouped in (True, False):
+        report = export_ci_comparison_html(
+            comparison, group_by_requirement=grouped, report_fingerprints=evidence,
+        )
+        assert "Report fingerprints" in report and report.count(fingerprint) == 2
+        assert "77/attempts/1, 77/attempts/2 have identical bytes" in report
+        assert "private-log" not in report
+    with pytest.raises(ValueError, match="manifest"):
+        export_ci_status_snapshot_html(comparison.previous_snapshot, report_fingerprints=evidence)
+    row = evidence.reports[0]
+    for reports in ((row, row), (row.model_copy(update={"run_id": "absent"}),),
+                    (row.model_copy(update={"sha256": "bad"}),)):
+        with pytest.raises(ValueError):
+            export_ci_comparison_html(
+                comparison, report_fingerprints=evidence.model_copy(update={"reports": reports}),
+            )
+
+
 def test_missing_attempts_are_reported_for_the_correct_run_only(review):
     first = _junit_attempt(review, 1, '<testcase name="x"/>')
     other = _junit_attempt(review, 1, '<testcase name="x"><skipped/></testcase>', run="88")
@@ -257,7 +749,9 @@ def test_missing_attempts_are_reported_for_the_correct_run_only(review):
         review, first, other, additional_reruns=(last,), expected_tests=_all_mappings(first),
     )
     assert any("77/attempts/3 has missing earlier" in warning for warning in preview.warnings)
-    assert any("identical bytes" in warning for warning in preview.warnings)
+    duplicate, = [warning for warning in preview.warnings if "identical bytes" in warning]
+    assert "77/attempts/1" in duplicate and "77/attempts/3" in duplicate
+    assert "88/attempts/1" not in duplicate
     assert not any("88/attempts/1 has missing" in warning for warning in preview.warnings)
 
 
@@ -410,6 +904,37 @@ def test_append_new_manifest_suggestions_require_mapping_and_preserve_reviewer_c
     prepared = append()
     assert load_ci_status_manifest(prepared.combined).expected_tests == chosen
     assert any("differ from the supplied suggestions" in note for note in prepared.warnings)
+    change, = prepared.mapping_changes
+    assert (change.run_id, change.test_id, change.outcome) == ("retry", "download", "failed")
+    assert change.declared == ("AC-01",) and change.selected == ("AC-03",)
+
+
+def test_append_binds_link_history_to_exact_baseline_and_keeps_new_declarations(review):
+    from scopeproof_core.reviews.ci_preparation import compare_supplied_links
+
+    chosen = {"AC-01": ["csv_header"], "AC-02": ["row_entitlement"], "AC-03": ["category_filter"]}
+    saved = prepare_ci_inputs(review, INITIAL, TARGETED, expected_tests=chosen)
+    doc = json.loads(saved.initial)
+    doc["runs"][0].update(
+        run_id="retry", source_url="https://ci.example.org/retry", outcomes={"download": "failed"},
+    )
+    doc["expected_tests"] = {"AC-01": ["download"]}
+    run = SuppliedAttempt(payload=json.dumps(doc).encode())
+    assigned = {**chosen, "AC-03": ["category_filter", "download"]}
+    extended = append_ci_attempt(
+        review, saved.combined, run, expected_tests=assigned, baseline_links=saved.mapping_audit,
+    )
+    assert extended.mapping_changes[:-1] == saved.mapping_changes
+    assert extended.mapping_changes[-1].declared == ("AC-01",)
+    assert extended.mapping_changes[-1].selected == ("AC-03",)
+    assert extended.mapping_audit == compare_supplied_links(
+        review, extended.combined, (run.payload, TARGETED.payload, INITIAL.payload),
+    )
+    with pytest.raises(ValueError, match="manifest"):
+        append_ci_attempt(
+            review, saved.combined + b" ", run, expected_tests=assigned,
+            baseline_links=saved.mapping_audit,
+        )
 
 
 def test_append_requires_cumulative_unchanged_current_commit_results(review):
@@ -466,7 +991,199 @@ def test_mapping_differences_use_all_attempts_without_carrying_outcomes_forward(
     assert changes["row_entitlement"].assignments == (("AC-02",), ())
 
 
-def test_guided_manifest_attempts_follow_explicit_actions_numbers(review):
+def _actions_job(attempt, job, outcome, *, suffix=None):
+    source = ci_comparison_inputs()[1]
+    path = f"/attempts/{attempt}/job/{job}" if suffix is None else suffix
+    source.runs = [source.runs[-1].model_copy(update={
+        "run_id": f"job-{job}",
+        "source_url": f"https://github.com/{source.repository}/actions/runs/91{path}",
+        "outcomes": {"csv_header": outcome},
+    })]
+    return SuppliedAttempt(payload=source.model_dump_json().encode())
+
+
+def test_guided_history_needs_a_direct_actions_link(review):
+    one = _actions_job(1, 41, "passed")
+    artifact = _actions_job(2, 42, "passed", suffix="/attempts/2/artifacts/123")
+    before = review.model_dump_json()
+    with pytest.raises(ValueError, match="direct GitHub Actions run, attempt or job link"):
+        prepare_ci_inputs(
+            review, one, artifact, expected_tests=ci_comparison_inputs()[1].expected_tests,
+        )
+    assert review.model_dump_json() == before
+
+
+def test_parallel_actions_jobs_share_one_attempt_without_erasing_a_failure(review):
+    before = review.model_dump_json()
+    first, other = _actions_job(1, 41, "failed"), _actions_job(1, 42, "passed")
+    mapping = ci_comparison_inputs()[1].expected_tests
+    direct = prepare_ci_inputs(review, first, other, expected_tests=mapping)
+    saved = prepare_ci_inputs(review, first, None, expected_tests=mapping)
+    combined = append_ci_attempt(review, saved.combined, other, expected_tests=mapping)
+    assert direct.combined == combined.combined
+    for preview in (direct, combined):
+        assert "Run 91 attempt 1 includes separate GitHub Actions jobs 41, 42." in preview.warnings
+        pair = compare_ci_status(review, preview.initial, preview.combined)
+        assert not append_blocker(pair)
+        header = next(t.current for t in pair.test_changes() if t.test_id == "csv_header")
+        assert header.status == "unknown" and header.run_ids == ("job-41", "job-42")
+    extended = append_ci_attempt(
+        review, direct.combined, _actions_job(3, 44, "passed"), expected_tests=mapping,
+    )
+    assert "Run 91 is missing attempt 2 for this commit." in extended.warnings
+    with pytest.raises(ValueError, match="earlier attempt first"):
+        append_ci_attempt(review, extended.combined, _actions_job(1, 43, "passed"),
+                          expected_tests=mapping)
+    opaque = json.loads(_actions_job(1, 45, "passed", suffix="/job/45").payload)
+    opaque["runs"][0]["run_id"] = "91/attempts/1"
+    job_from_label = SuppliedAttempt(payload=json.dumps(opaque).encode())
+    assert prepare_ci_inputs(review, first, job_from_label, expected_tests=mapping).combined
+    whole = _actions_job(1, 45, "passed", suffix="/attempts/1")
+    for left, right in ((first, whole), (whole, first)):
+        with pytest.raises(ValueError, match="distinct GitHub Actions jobs"):
+            prepare_ci_inputs(review, left, right, expected_tests=mapping)
+    assert review.model_dump_json() == before
+
+
+def test_parallel_junit_reports_keep_numbered_actions_jobs_separate(review):
+    original = review.model_dump_json()
+    root = f"https://github.com/{review.review.repository}/actions/runs/77/attempts/1"
+
+    def report(url, outcome=""):
+        raw = _junit_attempt(review, 1, f'<testcase name="csv">{outcome}</testcase>')
+        return raw.model_copy(update={
+            "reference": raw.reference.model_copy(update={"source_url": url}),
+        })
+
+    first = report(root + "/job/41", "<failure/>")
+    second = report(root + "/job/42")
+    mapping = _all_mappings(first, second)
+    prepared = prepare_ci_inputs(review, first, second, expected_tests=mapping)
+    assert "Run 77 attempt 1 includes separate GitHub Actions jobs 41, 42." in prepared.warnings
+    pair = compare_ci_status(review, prepared.initial, prepared.combined)
+    resumed = load_ci_continuation(review, export_ci_continuation(pair).encode())
+    assert not append_blocker(resumed)
+    test, = resumed.current_snapshot.criteria[0].tests
+    assert test.status == "unknown"
+    assert test.run_ids == ("77/attempts/1/job/41", "77/attempts/1/job/42")
+    appended = append_ci_attempt(review, prepared.initial, second, expected_tests=mapping)
+    assert appended.combined == prepared.combined
+    for bad in (
+        root + "/job/0", root + "/job/42/x", root + "/job/42?x=1",
+        root.replace("/77/", "/78/") + "/job/42",
+        root.replace("/attempts/1", "") + "/job/42",
+        root.replace("/attempts/1", "/attempts/2") + "/job/42",
+        root.replace(review.review.repository, "another/project") + "/job/42",
+        root.replace("github.com", "github.com:8443") + "/job/42",
+    ):
+        with pytest.raises(ValueError, match="exact GitHub Actions attempt URL"):
+            report(bad).bind(review)
+    with pytest.raises(ValueError, match="distinct run attempts"):
+        prepare_ci_inputs(review, first, report(root + "/job/41"), expected_tests=mapping)
+    with pytest.raises(ValueError, match="distinct GitHub Actions jobs"):
+        prepare_ci_inputs(review, first, report(root), expected_tests=mapping)
+    assert review.model_dump_json() == original
+
+
+@pytest.mark.parametrize("replacement", [
+    "https://github.com/constructed/export/issues/42",
+    "https://www.github.com/constructed/export/pull/77",
+])
+def test_numbered_attempt_cannot_use_an_unrelated_github_page(review, replacement):
+    from scopeproof_core.reviews.ci_history import numbered_attempt, source_link_warning
+
+    raw = _junit_attempt(review, 1, '<testcase name="csv"/>')
+    raw.reference.source_url = "https://github.com/constructed/export/actions/runs/77/attempts/1"
+    original = prepare_ci_inputs(review, raw, None, expected_tests=_all_mappings(raw)).combined
+    manifest = load_ci_status_manifest(original)
+    run, = manifest.runs
+    assert run.run_id == "77/attempts/1"
+    run.source_url = replacement
+    edited = manifest.model_dump_json().encode()
+    saved = export_ci_continuation(compare_ci_status(review, original, edited)).encode()
+    resumed = load_ci_continuation(review, saved)
+    warning = "Use a direct GitHub Actions run, attempt or job link for 77/attempts/1"
+    assert numbered_attempt(run) is None
+    assert warning in append_blocker(resumed)
+    for html in (export_ci_status_snapshot_html(resumed.current_snapshot),
+                 export_ci_comparison_html(resumed, group_by_requirement=True)):
+        assert warning in html and "All mapped" not in html
+    with pytest.raises(ValueError, match=warning):
+        prepare_ci_inputs(
+            review, SuppliedAttempt(payload=edited), None, expected_tests=manifest.expected_tests,
+        )
+    assert export_ci_continuation(resumed).encode() == saved
+    run.source_url = "https://ci.example.org/reports/1"
+    assert numbered_attempt(run) == (("ci.example.org:443", "77"), 1)
+    run.run_id, run.source_url = "notes", replacement
+    assert not source_link_warning(run) and not numbered_attempt(run)
+
+
+def prepared_job_report(review):
+    raw = _junit_attempt(review, 1, '<testcase name="csv"/>')
+    url = f"https://github.com/{review.review.repository}/actions/runs/77/attempts/1/job/42"
+    raw.reference.source_url = url
+    return prepare_ci_inputs(review, raw, None, expected_tests=_all_mappings(raw)).combined
+
+
+@pytest.mark.parametrize("url", [
+    "https://github.com/constructed/export/issues/42",
+    "https://ci.example.org/actions/runs/77/attempts/1/job/42",
+])
+def test_prepared_job_requires_its_actions_url_after_reimport(review, url):
+    from scopeproof_core.reporting.ci_comparison import export_ci_comparison_html
+    from scopeproof_core.reporting.ci_snapshot import export_ci_status_snapshot_html
+
+    before = review.model_dump_json()
+    original = prepared_job_report(review)
+    manifest = load_ci_status_manifest(original)
+    job, = manifest.runs
+    assert job.run_id == "77/attempts/1/job/42"
+    job.source_url = url
+    edited = manifest.model_dump_json().encode()
+    pair = compare_ci_status(review, original, edited)
+    saved = export_ci_continuation(pair).encode()
+    resumed = load_ci_continuation(review, saved)
+    notice = "Use the numbered GitHub Actions job link for 77/attempts/1/job/42"
+    assert "All mapped CI tests reported a pass" in export_ci_status_snapshot_html(
+        resumed.previous_snapshot,
+    )
+    for html in (export_ci_status_snapshot_html(resumed.current_snapshot),
+                 export_ci_comparison_html(resumed, group_by_requirement=True)):
+        assert notice in html
+        assert "All mapped" not in html
+    assert notice in append_blocker(resumed)
+    assert export_ci_continuation(resumed).encode() == saved
+    with pytest.raises(ValueError, match=notice):
+        prepare_ci_inputs(
+            review, SuppliedAttempt(payload=edited), None, expected_tests=manifest.expected_tests,
+        )
+
+    job.run_id = "build-77/attempts/1/job/42"
+    assert prepare_ci_inputs(
+        review, SuppliedAttempt(payload=manifest.model_dump_json().encode()), None,
+        expected_tests=manifest.expected_tests,
+    ).combined
+    assert review.model_dump_json() == before
+
+
+def test_same_actions_job_cannot_supply_a_second_guided_attempt(review):
+    manifest = ci_comparison_inputs()[1]
+    manifest.runs = manifest.runs[-1:]
+    base = f"https://github.com/{manifest.repository}/actions/runs/91"
+
+    def attempt(number):
+        run = manifest.runs[0]
+        run.run_id = f"opaque-{number}"
+        run.source_url = f"{base}/attempts/{number}/job/42"
+        return SuppliedAttempt(payload=manifest.model_dump_json().encode())
+
+    with pytest.raises(ValueError, match="GitHub Actions job 42"):
+        prepare_ci_inputs(review, attempt(1), attempt(2), expected_tests=manifest.expected_tests)
+
+
+@pytest.mark.parametrize("suffix", ["", "/job/{workflow}{number}"])
+def test_guided_manifest_attempts_follow_explicit_actions_numbers(review, suffix):
     manifest = ci_comparison_inputs()[1]
     manifest.runs = manifest.runs[-1:]
 
@@ -475,6 +1192,7 @@ def test_guided_manifest_attempts_follow_explicit_actions_numbers(review):
         run.run_id = f"opaque-{workflow}-{number}"
         run.source_url = (
             f"https://github.com/{manifest.repository}/actions/runs/{workflow}/attempts/{number}"
+            + suffix.format(workflow=workflow, number=number)
         )
         return SuppliedAttempt(payload=manifest.model_dump_json().encode())
 
@@ -514,15 +1232,48 @@ def test_append_requires_every_saved_link_for_a_redeclared_shared_test(review):
     assert independent.initial == baseline
 
 
-def test_guided_junit_rejects_reused_link_even_for_nonadjacent_attempts(review):
+@pytest.mark.parametrize("first_url, retry_url", [
+    ("https://ci.example.com/job", "https://ci.example.com/job"),
+    ("https://ci.example.com/job", "https://CI.EXAMPLE.COM:443/job"),
+    ("https://ci.example.com/", "https://ci.example.com"),
+])
+def test_guided_junit_rejects_reused_link_even_for_nonadjacent_attempts(
+    review, first_url, retry_url,
+):
     first = _junit_attempt(review, 1, '<testcase name="x"><failure/></testcase>')
     other = _junit_attempt(review, 1, '<testcase name="x"/>', run="88")
     retry = _junit_attempt(review, 2, '<testcase name="x"/>')
-    retry.reference.source_url = first.reference.source_url
+    first.reference.source_url = first_url
+    retry.reference.source_url = retry_url
     with pytest.raises(ValueError, match="distinct source"):
         prepare_ci_inputs(
             review, first, other, additional_reruns=(retry,), expected_tests=_all_mappings(first),
         )
+
+
+@pytest.mark.parametrize("suffix", [":8443/job", "/Job", "/job?attempt=2", "/job#attempt-2"])
+def test_guided_junit_preserves_distinct_source_details(review, suffix):
+    first = _junit_attempt(review, 1, '<testcase name="x"/>')
+    retry = _junit_attempt(review, 2, '<testcase name="x"/>')
+    first.reference.source_url = "https://CI.example.com:443/job"
+    retry.reference.source_url = "https://ci.example.com" + suffix
+    result = prepare_ci_inputs(review, first, retry, expected_tests=_all_mappings(first))
+    assert [r.source_url for r in load_ci_status_manifest(result.combined).runs] == [
+        first.reference.source_url, retry.reference.source_url,
+    ]
+
+
+def test_preparation_requires_direct_citations_to_fill_a_missing_attempt(review):
+    one, two, three = (_junit_attempt(review, n, '<testcase name="x"/>') for n in (1, 2, 3))
+    mapping = _all_mappings(one)
+    baseline = prepare_ci_inputs(review, one, three, expected_tests=mapping).combined
+    for suffix in ("/../1", "/%2E%2e/1", "/./job"):
+        bad = two.model_copy(deep=True)
+        bad.reference.source_url += suffix
+        with pytest.raises(ValueError, match="direct source link"):
+            append_ci_attempt(review, baseline, bad, expected_tests=mapping, fill_gap=True)
+    two.reference.source_url += "?file=../log#step:3"
+    assert append_ci_attempt(review, baseline, two, expected_tests=mapping, fill_gap=True)
 
 
 def test_fill_only_a_missing_number_preserves_interleaved_runs_and_conflicts(review):
@@ -547,10 +1298,12 @@ def test_fill_only_a_missing_number_preserves_interleaved_runs_and_conflicts(rev
                     _junit_attempt(review, 2, '<testcase name="x"/>', run="88"), INITIAL):
         with pytest.raises(ValueError):
             fill(invalid)
-    foreign = two.model_copy(deep=True)
-    foreign.reference.source_url = "https://another.example.org/run/77/attempts/2"
-    with pytest.raises(ValueError, match="missing"):
-        fill(foreign)
+    for host in ("another.example.org", "ci.example.com:8443"):
+        foreign = two.model_copy(deep=True)
+        foreign.reference.source_url = f"https://{host}/run/77/attempts/2"
+        with pytest.raises(ValueError, match="missing"):
+            fill(foreign)
+    two.reference.source_url = "https://CI.EXAMPLE.COM:443/run/77/attempts/2"
     stale = two.model_copy(deep=True)
     stale.reference.head_sha = "b" * 40
     with pytest.raises(ValueError, match="tested commit"):
@@ -567,3 +1320,100 @@ def test_fill_only_a_missing_number_preserves_interleaved_runs_and_conflicts(rev
     assert pair.test_changes()[0].current.status == "unknown"
     assert append_blocker(pair) is None
     assert review.model_dump_json() == original
+
+
+def test_fingerprint_formats_follow_checked_files_instead_of_test_id_spelling(review):
+    from scopeproof_core.importers.ci_attempt import prepare_junit_report
+    from scopeproof_core.reviews.ci_status import ReportFingerprint
+
+    raw = _junit_attempt(review, 1, '<testcase name="private/path"/>')
+    xml = prepare_junit_report(raw.payload, opaque_ids=True).encode()
+    original = raw.model_copy(update={"payload": xml})
+    mappings = _all_mappings(original)
+    first = prepare_ci_inputs(review, original, None, expected_tests=mappings)
+    retry = load_ci_status_manifest(first.combined)
+    retry.runs[0].run_id = "77/attempts/2"
+    retry.runs[0].source_url = "https://ci.example.com/run/77/attempts/2"
+    data = retry.model_dump_json().encode()
+    pair = append_ci_attempt(
+        review, first.combined, SuppliedAttempt(payload=data), expected_tests=mappings,
+        baseline_reports=first.report_fingerprints,
+    )
+    compared = compare_ci_status(review, pair.initial, pair.combined)
+    evidence = pair.report_fingerprints
+    for page in (
+        export_ci_comparison_html(compared, report_fingerprints=evidence),
+        export_ci_comparison_html(
+            compared, group_by_requirement=True, report_fingerprints=evidence,
+        ),
+        export_ci_status_snapshot_html(compared.current_snapshot, report_fingerprints=evidence),
+    ):
+        section = page.split("Report fingerprints", 1)[1].split("</section>", 1)[0]
+        assert f"JUnit XML with opaque IDs</td><td><code>{sha256(xml).hexdigest()}" in section
+        assert f"JSON</td><td><code>{sha256(data).hexdigest()}" in section
+        assert "--opaque-ids" in section and "private" not in section
+    assert b"opaque-ids" not in pair.combined
+    legacy = ReportFingerprint(run_id="77/attempts/1", sha256=sha256(xml).hexdigest())
+    unknown = evidence.model_copy(update={"reports": (legacy,)})
+    page = export_ci_comparison_html(compared, report_fingerprints=unknown)
+    assert "Format unknown" in page and "Saved manifest only" in page
+    assert "--opaque-ids" not in page
+    with pytest.raises(ValidationError):
+        ReportFingerprint.model_validate({**legacy.model_dump(), "junit": "true"})
+
+
+def test_labels_cannot_join_unnumbered_jobs_from_distinct_actions_runs(review):
+    from scopeproof_core.reviews.ci_history import comparison_history, numbered_attempt
+
+    before = review.model_dump_json()
+    baseline = ci_comparison_inputs()[1]
+    template = baseline.runs[-1]
+    root = f"https://github.com/{baseline.repository}/actions/runs"
+
+    def job(workflow, attempt):
+        return template.model_copy(update={
+            "run_id": f"build/attempts/{attempt}",
+            "source_url": f"{root}/{workflow}/job/{40 + attempt}",
+            "outcomes": {"csv_header": "passed"},
+        })
+
+    first, second, third = job(77, 1), job(88, 2), job(77, 3)
+    baseline.runs = [first, third]
+    initial = baseline.model_dump_json().encode()
+    current = baseline.model_copy(update={"runs": [first, second, third]})
+    incoming = baseline.model_copy(update={"runs": [second]})
+    notice = "Use a numbered attempt link for GitHub Actions run 77"
+    with pytest.raises(ValueError, match=notice):
+        append_ci_attempt(
+            review, initial, SuppliedAttempt(payload=incoming.model_dump_json().encode()),
+            expected_tests=baseline.expected_tests, fill_gap=True,
+        )
+    assert numbered_attempt(first) is None
+    history = comparison_history(baseline, current, review.review.head_sha)
+    assert history.recovery is None
+    pair = compare_ci_status(review, initial, current.model_dump_json().encode())
+    saved = export_ci_continuation(pair).encode()
+    resumed = load_ci_continuation(review, saved)
+    assert notice in append_blocker(resumed)
+    assert notice in export_ci_comparison_html(resumed, group_by_requirement=True)
+    assert export_ci_continuation(resumed).encode() == saved
+    assert review.model_dump_json() == before
+
+
+def test_attempt_identity_preserves_direct_sources_and_generic_providers():
+    from scopeproof_core.reviews.ci_history import numbered_attempt, source_link_warning
+
+    run = ci_comparison_inputs()[1].runs[-1]
+    root = "https://github.com/constructed/export/actions/runs/77"
+    run.source_url = root + "/job/42"
+    run.run_id = "opaque"
+    assert not source_link_warning(run) and numbered_attempt(run) is None
+    run.run_id = "77/attempts/2"
+    assert numbered_attempt(run) == (("github.com:443/actions", "77"), 2)
+    run.run_id = "build/attempts/2"
+    run.source_url = root
+    assert source_link_warning(run) and numbered_attempt(run) is None
+    run.source_url = root + "/attempts/2/job/42"
+    assert numbered_attempt(run) == (("github.com:443/actions", "77"), 2)
+    run.source_url = "https://ci.example.org/report/42"
+    assert numbered_attempt(run) == (("ci.example.org:443", "build"), 2)

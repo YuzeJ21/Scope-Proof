@@ -8,11 +8,20 @@ import streamlit as st
 
 from scopeproof_core.reporting.references import render_artifact_reference_markdown
 from scopeproof_core.reviews.reference_audit import (
+    active_references,
     correct_reviewer_selected_reference,
     reference_status,
     withdraw_reviewer_selected_reference,
 )
-from scopeproof_core.reviews.related_source import find_related_source
+from scopeproof_core.reviews.related_source import (
+    automatic_implementation_gaps,
+    automatic_test_gaps,
+    find_related_source,
+    related_source_types,
+    test_definition_identifiers,
+    test_source_suffixes,
+    uncited_identifiers,
+)
 from scopeproof_core.reviews.selected_references import (
     MAX_REFERENCE_LINE_BYTES,
     MAX_REFERENCE_PAGE_LINES,
@@ -35,6 +44,7 @@ from scopeproof_core.schemas.models import (
     SelectableReferenceLine,
 )
 from scopeproof_core.storage.json_store import JsonReviewStore
+from scopeproof_core.verification.plan import VerificationPlan
 
 _DRAFT_KEYS = (
     "selected_reference_target",
@@ -88,17 +98,19 @@ def _target_changed() -> None:
     st.session_state["selected_reference_reason"] = ""
 
 
-def _source_changed() -> None:
-    st.session_state["selected_reference_page"] = (
-        0 if st.session_state.get("selected_reference_source") else None
+def _source_changed(prefix: str) -> None:
+    st.session_state[prefix + "selected_reference_page"] = (
+        0 if st.session_state.get(prefix + "selected_reference_source") else None
     )
-    st.session_state["selected_reference_line"] = None
-    st.session_state["selected_reference_query"] = ""
+    st.session_state[prefix + "selected_reference_query"] = ""
+    if not prefix:
+        _page_changed()
 
 
-def _query_changed() -> None:
-    st.session_state["selected_reference_page"] = 0
-    st.session_state["selected_reference_line"] = None
+def _query_changed(prefix: str) -> None:
+    st.session_state[prefix + "selected_reference_page"] = 0
+    if not prefix:
+        _page_changed()
 
 
 def _page_changed() -> None:
@@ -113,6 +125,56 @@ def _source_label(value: str) -> str:
     scope, path = value.split(":", 1)
     label = "Changed file" if scope == "changed_file" else "Unchanged file"
     return f"{label} · {path}"
+
+
+def render_decision_markers(plan: VerificationPlan) -> None:
+    """Show the current plan's marker warnings even when the plan is collapsed."""
+    marked = [
+        f"{origin} · {lead.label()}\n" + " ".join(lead.cautions)
+        for origin, leads in (
+            ("Automatic candidate", plan.leads), ("Reviewer-selected context", plan.selected),
+        )
+        for lead in leads if lead.cautions
+    ]
+    if not marked:
+        return
+    st.warning(f"Check which tests ran for {plan.criterion_id} before deciding.")
+    for line in marked[:2]:
+        st.text(line)
+    if len(marked) > 2:
+        with st.expander(f"More marked test sources · {len(marked) - 2}"):
+            for line in marked[2:]:
+                st.text(line)
+
+
+def render_plan_sources(bundle: ReviewBundle, plan: VerificationPlan, context: str) -> None:
+    """Inspect saved excerpts without another form submission or a live source lookup."""
+    if not plan.leads and not plan.selected:
+        return
+    candidates = {
+        item.evidence_id: item for item in bundle.evidence if item.criterion_id == plan.criterion_id
+    }
+    selected = {
+        item.reference_id: item for item in active_references(bundle)
+        if item.criterion_id == plan.criterion_id
+    }
+    with st.popover("Inspect saved lines", key=f"plan_lines_{context}_{plan.criterion_id}"):
+        st.caption("Static source only. These lines cannot establish execution or acceptance.")
+        st.text(f"Reviewed commit · {plan.head_sha}")
+        for lead in plan.leads:
+            item = candidates[lead.locator_id]
+            st.text(f"Automatic candidate · {lead.label()}")
+            for caution in lead.cautions:
+                st.warning(caution)
+            st.code(item.excerpt, language=None, wrap_lines=True)
+            for limitation in item.limitations:
+                st.text(limitation)
+        for lead in plan.selected:
+            reference = selected[lead.locator_id]
+            st.text(f"Reviewer-selected context · {lead.label()}")
+            for caution in lead.cautions:
+                st.warning(caution)
+            st.code(reference.excerpt, language=None, wrap_lines=True)
 
 
 def render_selected_reference_records(bundle: ReviewBundle, criterion_id: str) -> None:
@@ -175,33 +237,131 @@ def _render_related_source(
     snapshot: PullRequestSnapshot,
     criterion_id: str,
     unchanged_files: list[RetrievedFile] | None,
+    prefix: str,
 ) -> None:
-    if state.bundle is None or any(e.criterion_id == criterion_id for e in state.bundle.evidence):
+    if state.bundle is None:
+        return
+    missing = uncited_identifiers(state.bundle, criterion_id)
+    test_names = test_definition_identifiers(state.bundle, criterion_id)
+    code_gaps = automatic_implementation_gaps(state.bundle, criterion_id)
+    implementation_names = code_gaps.targets
+    targets = tuple(dict.fromkeys(missing + implementation_names + test_names))
+    both = set(implementation_names).intersection(test_names)
+    kinds = () if targets else related_source_types(state.bundle, criterion_id)
+    if not targets and not kinds:
         return
     if not st.toggle(
-        "Find related code and test definitions", key=f"related_source_{criterion_id}",
-        help="Look across eligible loaded files for a criterion without automatic candidates.",
+        "Find related code and test definitions", key=f"{prefix}related_source_{criterion_id}",
+        help="Search eligible loaded files for gaps in the automatic candidate lines.",
     ):
         return
+    if code_gaps.support_matches:
+        st.caption(
+            "Suggestions skip support files such as fixtures, mocks and dependencies. "
+            "You can still inspect them in the file picker."
+        )
+    for kind in kinds:
+        if kind is EvidenceType.IMPLEMENTATION and code_gaps.support_matches:
+            continue
+        if any(
+            e.criterion_id == criterion_id and e.evidence_type is kind
+            for e in state.bundle.evidence
+        ):
+            if kind is EvidenceType.TEST and automatic_test_gaps(
+                state.bundle, criterion_id,
+            ).test_declarations:
+                st.caption(
+                    "Check test titles or disabled declarations. Look for an assertion "
+                    "and verify execution separately."
+                )
+            else:
+                st.caption(
+                    f"Automatic {kind.value} lines matched only in comments. Check the source."
+                )
+        elif len(kinds) == 1:
+            st.caption(
+                f"No automatic {kind.value} line was cited. Searching {kind.value} files only."
+            )
+    identifier = None
+    if targets:
+        mixed = sum(bool(group) for group in (missing, implementation_names, test_names)) > 1
+        suffixes = test_source_suffixes(state.bundle, criterion_id)
+        test_label = "Python test" if suffixes == {".py"} else "Test"
+
+        def lookup_label(name: str) -> str:
+            if not mixed:
+                return name
+            if name in both:
+                return f"Implementation and test · {name}"
+            if name in implementation_names:
+                return f"Implementation · {name}"
+            kind = test_label if name in test_names else "Uncited identifier"
+            return f"{kind} · {name}"
+
+        if mixed:
+            label = "Choose an identifier and source type to inspect"
+        elif implementation_names:
+            label = "Identifier to look for in implementation files"
+        elif test_names:
+            label = "Identifier to look for in tests"
+        else:
+            label = "Identifier missing from automatic candidates"
+        identifier = targets[0] if len(targets) == 1 else st.selectbox(
+            label, targets, key=f"{prefix}related_identifier_{criterion_id}",
+            format_func=lookup_label,
+        )
+        if identifier in both:
+            st.text(f"Looking for {identifier} in implementation and test files.")
+            st.caption(
+                "Check the implementation and assertion separately. "
+                "A test title or disabled declaration cannot show that the test ran."
+            )
+        elif identifier in implementation_names:
+            st.text(f"Looking for {identifier} in implementation files (whole name, any case).")
+            st.caption(
+                "If the exact name is missing, check possible camelCase calls and PascalCase "
+                "classes in implementation files. JavaScript and TypeScript hints also "
+                "include named functions and components. Go suggestions require the "
+                "function or method body to start on the same line."
+            )
+        else:
+            where = " in test files" if identifier in test_names else ""
+            fallback = f" or a Python test named test_{identifier}" if ".py" in suffixes else ""
+            st.text(
+                f"Looking for the whole identifier {identifier}{where}{fallback} "
+                "(case-insensitive)."
+            )
+            if suffixes:
+                st.caption(
+                    "If exact test references are missing, look for a possible camelCase "
+                    "spelling in test source. Check the meaning before selecting a line."
+                )
     try:
-        result = find_related_source(state, snapshot, criterion_id, unchanged_files)
+        result = find_related_source(
+            state, snapshot, criterion_id, unchanged_files, identifier=identifier,
+        )
     except ValueError:
         st.warning("Refresh this review and its matching source before looking for related lines.")
         return
     st.caption(
         f"Checked {result.examined:,} eligible code and test lines. "
-        f"Excluded {result.weak_matches:,} weak matches. "
-        "Compound identifiers must match in order. Other text needs two distinct words, "
-        "including one on the line itself. A nearby Python declaration or file name can "
-        "supply the second word."
+        f"Excluded {result.weak_matches:,} weak matches."
     )
+    if not targets:
+        st.caption(
+            "Compound identifiers must match in order. Other text needs two distinct words, "
+            "including one on the line itself. A nearby Python declaration or file name can "
+            "supply the second word. A possible singular or plural match, such as "
+            "category and categories, needs a separate exact word on the same line."
+        )
     if not result.suggestions:
         st.caption("No related lines found. Choose a file below to search it directly.")
         return
     st.caption(
         "Up to one location per type. These are reading suggestions only. Test files "
-        "show test intent. Opening a page clears the line selection and leaves evidence, "
-        "execution status and acceptance unchanged."
+        "show test intent. Opening a page leaves evidence, execution status and "
+        "acceptance unchanged."
+        + ("" if prefix else " Opening a page clears the line selection.")
     )
     if result.shared_names:
         st.text("Shared identifier after normalization · " + ", ".join(result.shared_names))
@@ -213,12 +373,12 @@ def _render_related_source(
             st.text(f"{label.title()} · {location} · line {line.line_number}")
             st.code(line.excerpt, language=None, wrap_lines=True)
             st.text(hint.explanation)
-            if st.button(f"Inspect {label} page", key=f"inspect_related_{label}"):
-                st.session_state["selected_reference_source"] = _source_key(
+            if st.button(f"Inspect {label} page", key=f"{prefix}inspect_related_{label}"):
+                st.session_state[prefix + "selected_reference_source"] = _source_key(
                     line.source_scope, line.file_path,
                 )
-                _source_changed()
-                st.session_state["selected_reference_page"] = hint.page_index
+                _source_changed(prefix)
+                st.session_state[prefix + "selected_reference_page"] = hint.page_index
 
 
 def _render_source_selection(
@@ -226,7 +386,10 @@ def _render_source_selection(
     snapshot: PullRequestSnapshot,
     criterion_id: str,
     unchanged_files: list[RetrievedFile] | None,
+    *,
+    prefix: str = "",
 ) -> SelectableReferenceLine | None:
+    # Read-only inspection must never populate an editable reference draft.
     try:
         catalog = selectable_reference_sources(state, snapshot, unchanged_files=unchanged_files)
     except ValueError:
@@ -242,21 +405,21 @@ def _render_source_selection(
     )
     st.text(f"Criterion {criterion_id} · revision {state.criteria_revision.number}")
     st.code(state.review.head_sha, language=None)
-    _render_related_source(state, snapshot, criterion_id, unchanged_files)
+    _render_related_source(state, snapshot, criterion_id, unchanged_files, prefix)
     sources = {_source_key(item.source_scope, item.file_path): item for item in catalog}
     source = st.selectbox(
         "Reference source",
         list(sources),
         index=None,
-        key="selected_reference_source",
+        key=prefix + "selected_reference_source",
         format_func=_source_label,
-        on_change=_source_changed,
+        on_change=_source_changed, args=(prefix,),
     )
     selected_source = sources.get(source)
     query = st.text_input(
         "Find text in this file (literal, case-insensitive)",
-        key="selected_reference_query", max_chars=MAX_REFERENCE_QUERY_CHARS,
-        disabled=selected_source is None, on_change=_query_changed,
+        key=prefix + "selected_reference_query", max_chars=MAX_REFERENCE_QUERY_CHARS,
+        disabled=selected_source is None, on_change=_query_changed, args=(prefix,),
     )
     st.caption(
         "Search covers eligible, already-loaded lines in the selected file only. "
@@ -282,15 +445,15 @@ def _render_source_selection(
         )
     page_count = first_page.page_count if first_page is not None else 0
     if not page_count:
-        st.session_state["selected_reference_page"] = None
+        st.session_state[prefix + "selected_reference_page"] = None
     page_index = st.selectbox(
         "Reference page",
         list(range(page_count)),
         index=0 if page_count else None,
-        key="selected_reference_page",
+        key=prefix + "selected_reference_page",
         format_func=lambda index: f"Page {index + 1} of {page_count}",
         disabled=not page_count,
-        on_change=_page_changed,
+        on_change=None if prefix else _page_changed,
     )
     source_lines = []
     if first_page is not None and page_index is not None:
@@ -315,7 +478,7 @@ def _render_source_selection(
             f"{page.matching_line_count:,} {line_kind} in this file. "
             "Reference line values are physical Git line numbers."
         )
-        with st.container(key="selected_reference_source_preview"):
+        with st.container(key=prefix + "selected_reference_source_preview"):
             st.caption("Source lines on this page (physical Git line numbers)")
             st.code(
                 "\n".join(f"{line.line_number}: {line.excerpt}" for line in source_lines),
@@ -323,6 +486,8 @@ def _render_source_selection(
             )
     elif first_page is not None:
         st.info("No eligible source lines match this literal text in the selected file.")
+    if prefix:
+        return None
     number = st.selectbox(
         "Reference line",
         [line.line_number for line in source_lines],
@@ -346,6 +511,8 @@ def render_selected_references(
     unchanged_files: list[RetrievedFile] | None = None,
     *,
     blocked: bool = False,
+    source_conflict: bool = False,
+    note_pending: bool = False,
 ) -> ReviewState | None:
     """Return a core-validated transition only after explicit source/line/save input."""
     source_bytes = "" if snapshot is None else snapshot.model_dump_json()
@@ -375,7 +542,9 @@ def render_selected_references(
     save_notice = st.session_state.pop("selected_reference_save_notice", None)
     if save_notice:
         st.success(save_notice)
-    with st.expander("Select a source reference", expanded=selected_reference_draft_pending()):
+    read_only = state.review.final_acceptance or note_pending
+    title = "Inspect source" if read_only else "Select a source reference"
+    with st.expander(title, expanded=selected_reference_draft_pending()):
         st.caption(REVIEWER_SELECTED_REFERENCE_BOUNDARY)
         active_count = len(state.bundle.active_reviewer_selected_reference_ids)
         retained_count = len(state.bundle.reviewer_selected_references)
@@ -385,6 +554,28 @@ def render_selected_references(
             f"{retained_count} of {MAX_SELECTED_REFERENCE_RECORDS} retained references · "
             f"{event_count} of {MAX_SELECTED_REFERENCE_EVENTS} audit events"
         )
+        if read_only:
+            if state.review.final_acceptance:
+                st.caption("Revoke final acceptance before changing a source reference.")
+            else:
+                st.caption(
+                    "You can inspect source while drafting. Clear the pending acceptance "
+                    "note before changing a source reference."
+                )
+            if source_conflict:
+                st.caption("Resolve the review or source conflict before inspecting source.")
+            elif snapshot is None:
+                st.caption("Load matching source to inspect the reviewed commit.")
+            else:
+                identity = (
+                    context, JsonReviewStore.state_fingerprint(state),
+                    st.session_state.get("decision_reviewer", "Local reviewer").strip(),
+                )
+                _render_source_selection(
+                    state, snapshot, criterion_id, unchanged_files,
+                    prefix=f"inspect_{sha256(repr(identity).encode()).hexdigest()}_",
+                )
+            return None
         history_full = retained_count >= MAX_SELECTED_REFERENCE_RECORDS
         events_full = event_count >= MAX_SELECTED_REFERENCE_EVENTS
         if history_full:
@@ -400,9 +591,6 @@ def render_selected_references(
             key="selected_reference_action",
             on_change=_action_changed,
         )
-        if state.review.final_acceptance:
-            st.caption("Revoke final acceptance before changing a source reference.")
-            return None
         target = None
         if action != "Add":
             active_ids = set(state.bundle.active_reviewer_selected_reference_ids)

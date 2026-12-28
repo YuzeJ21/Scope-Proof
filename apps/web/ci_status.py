@@ -6,6 +6,8 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import replace
 from io import BytesIO
 from os import getenv
 from pathlib import Path
@@ -15,21 +17,29 @@ import streamlit as st
 
 from apps.web.ci_comparison import (
     CIStatusView,
+    PreviousInputError,
+    read_ci_comparison,
     render_ci_comparison,
+    render_unchecked_comparison,
     retire_ci_comparison_download,
 )
+from apps.web.ci_links import CheckedArchives, PendingSources, ReattachedLinks, render_link_sources
 from apps.web.ci_preparation import render_ci_preparation
-from apps.web.ci_resume import render_ci_continuation
+from apps.web.ci_resume import render_ci_continuation, render_manifest_rerun
+from apps.web.ci_source import attempt_source_columns, render_attempt_source_context
 from apps.web.deferred_exports import ExportRenderer, deferred_ci_export
 from apps.web.launcher import CI_MANIFEST_DIR_ENV, is_ci_loopback_host
 from scopeproof_core.reporting.ci_snapshot import (
+    attempts_to_inspect,
     build_ci_status_snapshot,
     ci_run_label,
+    ci_test_reason,
     export_ci_status_snapshot_html,
+    reported_skips,
 )
 from scopeproof_core.reporting.references import render_artifact_reference_markdown
 from scopeproof_core.reviews.ci_handoff import load_exact_ci_manifest_with_payload
-from scopeproof_core.reviews.ci_history import AttemptHistory
+from scopeproof_core.reviews.ci_history import github_actions_link_label
 from scopeproof_core.reviews.ci_status import (
     CI_STATUS_LABELS,
     EXACT_HEAD_PATTERN,
@@ -61,6 +71,7 @@ def retire_ci_snapshot_download() -> None:
 
 def _current_manifest_guard(
     payload: bytes, uploaded: BytesIO | None, handoff_directory: Path | None,
+    links: ReattachedLinks | None,
 ) -> Callable[[ReviewBundle], None]:
     """A change to the current input retires both its snapshot and its comparisons."""
     expired = Event()
@@ -75,6 +86,9 @@ def _current_manifest_guard(
                 _, current = load_exact_ci_manifest_with_payload(handoff_directory, bundle)
             else:
                 raise ValueError(_SNAPSHOT_EXPIRED)
+            if links is None:
+                raise ValueError(_SNAPSHOT_EXPIRED)
+            links.require_current()
             if current != payload or expired.is_set():
                 raise ValueError(_SNAPSHOT_EXPIRED)
         except (OSError, ValueError):
@@ -89,6 +103,7 @@ def _render_snapshot_download(
     manifest: CIStatusManifest,
     *,
     manifest_payload: bytes,
+    links: ReattachedLinks,
     manual_upload: bool,
     require_current_manifest: Callable[[ReviewBundle], None],
     prepare_download: Callable[[ExportRenderer], Callable[[], str]],
@@ -101,10 +116,18 @@ def _render_snapshot_download(
     lease = Event()
     st.session_state["ci_snapshot_download_expired"] = lease
 
+    def render(_: ReviewBundle) -> str:
+        if links.audit or links.fingerprints:
+            return export_ci_status_snapshot_html(
+                snapshot, mapping_audit=links.audit, report_fingerprints=links.fingerprints,
+                zip_warnings=links.archives.export,
+            )
+        return export_ci_status_snapshot_html(snapshot)
+
     st.download_button(
         "Download CI snapshot",
         data=deferred_ci_export(
-            prepare_download, lambda _: export_ci_status_snapshot_html(snapshot),
+            prepare_download, render,
             require_inputs=require_current_manifest, lease=lease, message=_SNAPSHOT_EXPIRED,
         ),
         file_name=(
@@ -123,8 +146,14 @@ def _run_labels(test: CITestStatus, runs: dict[str, CIStatusRun]) -> str:
 
 def _render_ci_follow_up(
     follow_up: CIFollowUpSummary, view: CIStatusView, runs: dict[str, CIStatusRun],
+    skips: dict[str, int],
 ) -> None:
     st.subheader("CI follow-up")
+    advisory = view.mapping_advisory
+    if advisory:
+        st.warning(advisory)
+    if view.previous_warning:
+        st.warning(view.previous_warning + " Replace the previous file to compare results.")
     if follow_up.tests:
         st.table(
             [
@@ -132,7 +161,7 @@ def _render_ci_follow_up(
                     "Expected test": test.test_id,
                     "Mapped criteria": ", ".join(test.criterion_ids),
                     "CI status": CI_STATUS_LABELS[test.status],
-                    "Why": test.reason,
+                    "Why": ci_test_reason(test, skips),
                     "CI runs": _run_labels(test, runs),
                 }
                 for test in follow_up.tests
@@ -143,7 +172,14 @@ def _render_ci_follow_up(
         st.warning("The current file reports passes. Check the earlier failures below.")
     elif view.mapping_warning:
         st.warning("The current file reports passes. Check the removed test mappings below.")
-    elif not view.history.needs_review:
+    elif view.mapping_changes:
+        st.warning("Check changed test links before relying on the remaining passes.")
+    elif view.source_check_pending:
+        st.warning("The manifest reports passes. Resolve the source check before relying on them.")
+    elif not (
+        advisory or view.history.needs_review or view.previous_warning
+        or view.report_warnings or view.archive_warnings
+    ):
         st.caption("All mapped CI tests reported a pass for this commit.")
     if follow_up.unmapped_criterion_ids:
         criteria = ", ".join(follow_up.unmapped_criterion_ids)
@@ -153,10 +189,13 @@ def _render_ci_follow_up(
 def render_criterion_ci_status(
     bundle: ReviewBundle, *, available: bool,
     prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None = None,
-    review_saved: bool = False,
+    review_saved: bool = False, before_note: AbstractContextManager | None = None,
+    draft_context: tuple[str, str] | None = None,
 ) -> CIStatusView | None:
     """Display a session upload scoped to the confirmed criteria and reviewed commit."""
     review = bundle.review
+    st.session_state.pop("ci_note_origin", None)
+    draft = st.session_state.pop("ci_junit_mapping_draft", None)
     with st.expander(
         "CI status by criterion", key="criterion_ci_status_panel", on_change="rerun",
     ):
@@ -186,17 +225,32 @@ def render_criterion_ci_status(
             key=f"ci_resume_mode_{widget_suffix}",
             on_change=retire_ci_snapshot_download,
         ):
+            st.session_state["ci_note_origin"] = "saved"
+            prior = st.session_state.get("ci_note_snapshot")
+            # A comparison opened before this draft stays frozen with no uploader.
+            draft_key = None
+            if draft_context and (prior is None or prior.origin != "saved"):
+                draft_key = hashlib.sha256(json.dumps(draft_context).encode()).hexdigest()
             return render_ci_continuation(
                 bundle, widget_suffix=widget_suffix, prepare_download=prepare_download,
-                review_saved=review_saved,
+                review_saved=review_saved, before_note=before_note, draft_key=draft_key,
             )
         if st.toggle(
             "Prepare CI results from individual attempts",
             key=f"ci_prepare_mode_{widget_suffix}", on_change=retire_ci_snapshot_download,
         ):
+            if st.checkbox(
+                "Start from a prepared manifest", key=f"ci_baseline_{widget_suffix}",
+                help="Add a rerun or fill a gap without uploading the original reports again.",
+                on_change=retire_ci_snapshot_download,
+            ):
+                return render_manifest_rerun(
+                    bundle, widget_suffix=widget_suffix, prepare_download=prepare_download,
+                    review_saved=review_saved,
+                )
             return render_ci_preparation(
                 bundle, widget_suffix=widget_suffix, prepare_download=prepare_download,
-                review_saved=review_saved,
+                review_saved=review_saved, draft=draft,
             )
 
         configured_directory = (
@@ -235,6 +289,7 @@ def render_criterion_ci_status(
             except FileNotFoundError:
                 st.caption("No local CI manifest was found for this exact review.")
             except (OSError, ValueError):
+                st.session_state["ci_note_origin"] = "rejected-local"
                 st.error("The local CI manifest could not be loaded for this exact review.")
             else:
                 st.caption("CI source: configured local manifest.")
@@ -257,31 +312,63 @@ def render_criterion_ci_status(
             hide_index=True,
         )
         if manifest is None:
+            if uploaded is not None or manifest_payload is not None:
+                st.session_state["ci_note_origin"] = (
+                    "rejected-upload" if uploaded is not None else "rejected-local"
+                )
             st.caption("Upload a matching CI manifest to see exact-commit results.")
             return
         if not statuses:
             return
+        assert manifest_payload is not None
+        st.session_state["ci_note_origin"] = "manual" if uploaded is not None else "local"
         follow_up = summarize_ci_follow_up(statuses)
         follow_up_panel = st.container()
+        previous_rejected = False
         view = None
+        links = ReattachedLinks()
+        pending = None
         if any(run.head_sha == review.head_sha for run in manifest.runs):
             assert manifest_payload is not None
-            require_current_manifest = _current_manifest_guard(
-                manifest_payload, uploaded, handoff_directory,
+            try:
+                inputs = read_ci_comparison(
+                    bundle, current_payload=manifest_payload, widget_suffix=widget_suffix,
+                )
+            except PreviousInputError as error:
+                st.error(str(error))
+                previous_rejected = True
+                inputs = None
+            selection = render_link_sources(
+                bundle, manifest_payload, key=widget_suffix,
+                comparison=inputs[0] if inputs is not None else None,
             )
-            if prepare_download is not None:
+            if isinstance(selection, PendingSources):
+                pending, links = selection, None
+            else:
+                links = selection
+            if inputs is not None and links is not None and links.uploads:
+                # A snapshot issued during report inspection also depends on the earlier input.
+                comparison, previous_upload = inputs
+                links = replace(
+                    links, uploads=(*links.uploads, (previous_upload, comparison.previous_payload)),
+                )
+            require_current_manifest = _current_manifest_guard(
+                manifest_payload, uploaded, handoff_directory, links,
+            )
+            if prepare_download is not None and links is not None:
                 _render_snapshot_download(
                     bundle, manifest, manifest_payload=manifest_payload,
-                    manual_upload=uploaded is not None,
+                    manual_upload=uploaded is not None, links=links,
                     require_current_manifest=require_current_manifest,
                     prepare_download=prepare_download,
                 )
-            view = render_ci_comparison(
-                bundle, current_payload=manifest_payload,
-                require_current_manifest=require_current_manifest,
-                widget_suffix=widget_suffix, prepare_download=prepare_download,
-                review_saved=review_saved,
-            )
+            if inputs is not None and pending is not None:
+                view = render_unchecked_comparison(inputs[0], pending)
+            elif inputs is not None and links is not None:
+                view = render_ci_comparison(
+                    *inputs, require_current_manifest=require_current_manifest,
+                    prepare_download=prepare_download, review_saved=review_saved, links=links,
+                )
         else:
             st.caption(
                 "The current manifest has no run for the exact reviewed commit. "
@@ -289,24 +376,47 @@ def render_criterion_ci_status(
             )
 
         runs = {run.run_id: run for run in manifest.runs}
+        skips = reported_skips(manifest, review.head_sha)
         with follow_up_panel:
             if view is None:
-                view = CIStatusView(
-                    statuses,
-                    history=AttemptHistory.for_manifest(manifest, review.head_sha),
+                view = CIStatusView.from_manifest(
+                    bundle, manifest, statuses, hashlib.sha256(manifest_payload).hexdigest(),
+                    previous_rejected=previous_rejected,
+                    mapping_changes=links.changes if links else (),
+                    report_fingerprints=links.fingerprints if links else None,
+                    uploaded_cases=links.uploaded_cases if links else (),
+                    archives=links.archives if links else CheckedArchives(),
                 )
+                if pending is not None:
+                    view = view.awaiting_sources(pending)
                 for note in view.history.source_warnings:
                     st.warning(f"Repeated source · {note}")
                 for note in view.history.gaps:
                     st.warning(f"Incomplete attempt history · {note}")
                 if view.history.guidance:
                     st.text(view.history.guidance)
-            _render_ci_follow_up(follow_up, view, runs)
+            _render_ci_follow_up(follow_up, view, runs, skips)
+            attempts = attempts_to_inspect(manifest, bundle.review.head_sha)
+            if attempts:
+                st.caption("Attempts to inspect · Current input · Reported tests and requirements")
+                st.dataframe([
+                    {"Attempt": item.run_id, "Reported tests": "\n".join(item.observations),
+                     "Check": item.warning}
+                    for item in attempts
+                ], hide_index=True)
         by_criterion = {item.criterion_id: item for item in statuses}
         criterion_id = st.selectbox(
             "Inspect CI criterion", list(by_criterion), key=f"criterion_ci_inspect_{widget_suffix}",
         )
         tests = by_criterion[criterion_id].tests
+        # Keep skipped reports available for inspection, outside the effective result citations.
+        other_skips = {
+            test.test_id: [
+                run.run_id for run in manifest.runs if run.head_sha == review.head_sha
+                and run.outcomes.get(test.test_id) == "skipped"
+            ]
+            for test in tests if test.test_id in skips
+        }
         if any(criterion_id in item.criterion_ids for item in view.disagreements):
             st.warning(
                 f"Conflicting reports affect {criterion_id}. The table shows the current input. "
@@ -315,21 +425,30 @@ def render_criterion_ci_status(
         if not tests:
             st.caption("The manifest does not identify expected tests for this criterion.")
         else:
+            sources = render_attempt_source_context(bundle, view.uploaded_cases)
             st.dataframe(
                 [
                     {
+                        "Mapping position": f"{criterion_id} #{position}",
                         "Expected test": test.test_id,
                         "CI status": CI_STATUS_LABELS[test.status],
-                        "Why": test.reason,
+                        "Why": ci_test_reason(test, skips),
                         "CI runs": _run_labels(test, runs),
+                        **({"Other skipped reports": ", ".join(other_skips.get(test.test_id, ()))}
+                           if other_skips else {}),
+                        **attempt_source_columns(sources, test.test_id, criterion_id),
                     }
-                    for test in tests
+                    for position, test in enumerate(tests, 1)
                 ],
                 hide_index=True,
             )
         run_ids = {run_id for test in (*follow_up.tests, *tests) for run_id in test.run_ids}
+        run_ids.update(item.run_id for item in attempts)
+        run_ids.update(run_id for ids in other_skips.values() for run_id in ids)
         for run in manifest.runs:
             if run.run_id in run_ids:
                 st.text(f"CI run {run.run_id} · {run.head_sha}")
+                if label := github_actions_link_label(run.source_url):
+                    st.text(f"GitHub Actions link · {label}")
                 st.markdown(render_artifact_reference_markdown(run.source_url))
         return view

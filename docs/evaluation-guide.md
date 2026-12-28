@@ -96,6 +96,644 @@ Reopen the review ID from the receipt. In **CI status by criterion**, upload
 These commands use the installed release and the constructed ZIP inputs. The original
 snapshot provenance is recorded in the [walkthrough guide](examples/ci-handoff/README.md).
 
+### Work through the reviewer queue in development
+
+After analysis, open **Reviewer queue** on the dashboard. Blocking requirements
+come first. Use **Show first** to bring evidence gaps or verification changes to
+the top while keeping every follow-up accessible. Each requirement appears once.
+When there are several CI issues, choose **Verification** and **Prioritize a CI issue**
+to move the affected requirements first. The count refers to the current queue.
+Switching reviewers or changing the CI inputs clears this choice.
+A requested change still needs attention even though it counts as a recorded decision.
+
+Choose **Compare saved requirements** for another saved review of the same PR.
+The queue identifies current definitions that differ from the baseline, including
+requirements with a recorded exception. Matching IDs alone cannot establish
+that prior evidence supports the current wording. Switching baselines clears the comparison.
+
+For an earlier revision in the same review, open **Inspect retained analysis**,
+choose the revision, then select **Inspect selected historical analysis** and
+**Compare with saved current criteria**. The queue labels the earlier decision
+as historical when available. It never counts toward the current decision total.
+
+If a final note cites CI inputs, choose its event under **Check historical CI
+fingerprints**. Attach the original manifest, both manifests in their original
+order or the saved comparison. If you have just one file of a pair, attach it
+in either slot under **Original manifests**. ScopeProof checks the retained
+revision and commit, then identifies which input fingerprint the file matches.
+The CLI gives the same hint with the single manifest as its file argument.
+The pair remains incomplete until both originals match in order.
+A changed links fingerprint also requires the
+reports or mapping template that supplied those links. Inspect any conflicting
+results even when the fingerprints match. These files stay separate from the
+current review and its downloads.
+
+Under **Criterion Review**, open **Plan this check** for an unresolved requirement
+on a fully loaded, confirmed commit. Copy the proposed check and inspect the
+supplied CI attempts alongside it. When comparing definitions, **What changed
+for this check** shows earlier wording, changed fields and any retained decision
+for the selected requirement. This history stays out of the copyable plan and
+the assistant request. **Inspect saved lines** shows each cited
+test line with any visible skip or expected-failure warning. For an open
+check, **Criterion resolution** also shows marked sources before you decide,
+even with the plan closed. Check the actual assertions and which cases ran. Current HTML and Markdown review exports
+include the same guidance under **Proposed check**. With one explicit count
+such as “above 10 items”, the plan can suggest inputs of 9, 10 and 11. For
+“between 2 and 10 files”, check 1, 2, 3, 9, 10 and 11 files. Confirm which
+endpoints count and what should happen at each input. Other combinations of
+numbers, rates and unqualified counts get no examples. Keep CI files separately.
+For saved JUnit failures, errors or skips, the plan shows the first affected
+case in each active import and the counts mapped to this requirement. It also
+flags a mapped pass when the same label has different results. Check these
+links separately from any newly supplied CI. Corrected links follow their
+current assignment and withdrawn imports stay in history.
+The plan leaves observations, mappings and decisions for you to record.
+If a reviewer, decision or note changes during **Save resolution**, check
+the displayed requirement and draft before submitting again. A delayed
+click from a cleared form cannot add a decision.
+
+To retrieve one check offline, run
+`scopeproof plan-check REVIEW_ID --criterion AC-01 --storage-dir ./reviews`.
+Add `--expected-state-fingerprint SHA256` with the `state_fingerprint` from
+`scopeproof history` to refuse a changed record. The command reads only the
+current saved analysis. It cannot run a test or record a decision.
+
+Add `--saved-comparison ./handoff/pair.json` to inspect reported attempts
+alongside this check. You can also use `--manifest ./current.json`, with
+`--previous-manifest ./previous.json` when you have both original inputs.
+The CLI shows mapped test identifiers and run IDs
+locally. Compare the input hashes, reported commits and run rows before
+relying on a result. A passing test moved to another requirement leaves
+the original link missing. If you use test ideas, supply the same comparison
+for the request and reply. The request always omits CI details.
+
+Keep that same fingerprint for the next `resolve`, `verify-runtime`,
+`scope-file`, `import-junit` or `final-acceptance` command. Pass it with
+`--expected-state-fingerprint` alongside any required `--criteria-revision`.
+This catches another reviewer's save even within the same revision. If it
+fails, inspect the new decision and evidence before preparing a fresh action.
+Each successful change invalidates the old fingerprint. Without the option,
+the revision check alone cannot detect changes within that revision.
+
+After acceptance, an exception or manual verification, **Test markers on
+current sources** keeps skip and expected-failure warnings visible at final
+review and in HTML and Markdown. Each warning cites a current source location.
+An isolated decorator cannot identify which case ran. Review the original
+report even when no CI files are attached to this session.
+
+To check a changed requirement, compare a retained revision or saved baseline
+with the current review. In **Plan this check**, choose **Prepare a change
+worksheet** when the two confirmed versions differ by one supported count
+limit, rate, condition or explicit negation. For a change from “Guests can
+edit” to “Guests cannot edit”, plan a positive control and check the same
+action against each version. Decide what counts as a change and how long
+to observe it. If only the rate window changed, replay one synthetic
+sequence around each window boundary. If only the scope changed, vary one
+identity at a time. Set expectations for both versions before testing. Each
+case leaves room for the actual commit, observation and evidence reference.
+When only the required evidence level changes, use the same control to
+reassess the unchanged wording. For E1 or E2, cite the source and describe
+what it shows. For E3 or E4, record the tested commit, environment and
+actual result. E4 also requires explicit human acceptance. Earlier decisions
+stay with their original review.
+The comparison stays local and earlier wording stays out of assistant requests.
+
+For a retained revision, use the history position and state fingerprint
+from `scopeproof history`. Replace the example position and criterion with
+your selections. This command prints the same worksheet without saving a decision.
+
+```sh
+scopeproof export-criteria-changes "$REVIEW_ID" --history-position 1 \
+  --expected-state-fingerprint "$STATE_FINGERPRINT" --worksheet AC-01
+```
+
+For a blank worksheet, open **Plan this check** and **Choose a worksheet focus**.
+Select **Repeat** to compare one action with a second attempt, or **Boundary**
+to check the limits in the confirmed wording. For analytics, choose **Event**
+to compare the trigger, a repeat and a related action outside the trigger.
+Define the observation window, expected counts and field names first. Keep
+raw payloads out of the worksheet. Use the same questions offline
+with `scopeproof plan-check REVIEW_ID --criterion AC-01 --focus repeat`.
+When separate sentences specify different count limits, **Choose a limit to
+check** prepares cases for one sentence. Offline, use `--focus boundary`
+to see the numbered choices and add `--limit-number 2` to select the second.
+For a rate such as “Allow at most 3 requests per minute per user”, choose
+**Rate** and **Choose a rate to check**. Use a simulated clock and synthetic
+counters. Plan independent counts of 2, 3 and 4 in one window, then compare
+a window change and a second user. Record how retries count and whether the
+window is fixed or rolling. ScopeProof leaves expectations and outcomes blank.
+Offline, `--focus rate` lists supported sentences. Add `--sentence-number N`
+to choose one. An assistant rate question requires that whole sentence,
+including any scope. If the count or window is ambiguous, use the generic
+worksheet and define the limits yourself.
+
+For “Guests cannot delete invoices”, choose **Prohibition** and select
+the sentence, or use `--focus prohibition --sentence-number N`. Plan a
+positive control with a safe synthetic example to show the observation
+method can detect a change. Reset the setup and check the restricted action
+over a defined window, including delayed effects. If the control fails or
+the window is incomplete, an empty result is inconclusive.
+
+For a condition such as “Save unless locked”, choose **Condition** and
+**Choose a condition to check**. Offline, `--focus condition` lists eligible
+sentences. Add `--sentence-number 3` to select sentence 3 in the original
+wording. Define which condition varies and which stay fixed. If a rule
+contains multiple conditions, use the blank fields to define the check.
+Keep `--expected-state-fingerprint` on both commands to pin the same review.
+The worksheet keeps the full requirement visible. No assistant or reply is needed.
+Both manual and assistant worksheets flag gaps, contradictions, test markers
+and saved JUnit checks by count. Inspect the details in the plan. The counts
+stay out of the assistant request.
+It leaves the observation and reviewer decision unchanged.
+
+If a check reveals a problem, open **Record optional external verification (E3/E4)**,
+enter what you actually observed, and select E3. Choose **Save observation and
+request changes** to link the result to a blocking decision, even when the
+requirement calls for E4. Offline, use `verify-runtime` with `--request-changes
+--level E3` and the observation fields. A later successful verification keeps
+the original observation in history.
+
+To repeat the check on this commit, choose **Reuse scenario and environment**
+in an empty verification form. Confirm both fields before recording a new
+artifact, observation, reviewer and any limitations. The earlier result remains
+visible while you work. Preparing a recheck never changes a decision.
+
+Offline, review the failed check in the current report. For the same setup,
+replace `--scenario` and `--environment` in `verify-runtime` with
+`--reuse-setup --expected-state-fingerprint FINGERPRINT` using the
+`state_fingerprint` from `scopeproof history REVIEW_ID`. Supply a fresh result,
+artifact reference, reviewer, level, note and any limitations. Include
+`--request-changes --level E3` if the problem persists. Reuse stops if the
+review changes or the criterion no longer has a linked open failure.
+
+If the artifact reference matches the earlier one, check whether it points
+to a separate execution. If the scenario or environment changed, confirm
+that the original failure is still covered. The workbench flags these
+differences as you edit. The CLI prints cautions separately from its JSON
+after saving. The readable decision history retains the comparison.
+
+For another perspective, turn on **Explore test ideas with a local AI assistant**.
+Inspect the request before copying it to a local assistant with tools disabled.
+Only the selected requirement and an opaque context value accompany the instructions.
+Skip this step if the wording contains sensitive details. ScopeProof makes no model call.
+
+Paste the JSON in **Assistant reply (JSON)**. The assistant can pair up to three
+exact phrases with topics such as permissions or retries. ScopeProof supplies
+the questions. Compare each one with the full wording, especially exceptions
+and negative conditions. A matching phrase only locates text. It establishes
+no coverage. Keep negative instructions with the actions they qualify,
+including intervening words such as “must not automatically export”.
+Quote the whole sentence for a list such as “Guests cannot edit or delete
+invoices”. A negative condition such as “If the token is not valid, show a
+warning” still needs review. It does not trigger a prohibition shortcut.
+The preview points to sentences with recognized conditions, negative
+instructions or numeric limits outside the selected quotes. Each worksheet repeats this
+check for its own question. Review the full requirement even when no
+reminder appears. Changing reviewer, requirement or CI context clears the panel.
+Under **Prepare a test worksheet**, select one question to copy proposed
+cases with the exact requirement, revision and reviewed commit. A **Manual**
+option beside a sentence number opens a separate check for a recognized
+condition, prohibition, count limit or rate outside the assistant’s quotes. The CLI
+preview lists equivalent flags. Use them in place of `--idea-reply FILE`
+and keep the same review fingerprint. For other cases, select
+**Choose my own focus**. The reply stays open
+while you prepare a worksheet from the full requirement. A valid reply
+with no ideas opens the focus selector directly. Check that each
+case applies before using it. For a boundary question, select the phrase
+containing the limit. ScopeProof checks the full sentence and proposes a case
+for each distinct count around the selected endpoints. If the quote omits
+the numbers or the sentence has competing limits, the cases stay generic.
+Confirm which endpoints are included. Write down the expected result first, then
+record observations and artifact references separately after a real check.
+Changing the reply clears this choice. The worksheet leaves the verification
+form untouched. Requests and replies stay out of saved reviews and review exports.
+
+For a local checklist of reported results, select **Include CI rechecks in
+worksheet** after choosing a question. Resolve a pending source check or
+rerun first. Offline, add `--include-ci-rechecks` with `--focus` or
+`--worksheet` and supply a manifest or saved comparison. Each
+test position refers to the requirement in the input identified by its hash.
+Report rows restart at 1 for each input. A pass can appear beside an
+explicit skip or a row with no result. Check those rows in the original
+reports before relying on the pass. When original JUnit reports are open
+in the workbench, the checklist flags current test positions with wording
+or source marker warnings. These session checks expire when the reports
+are removed. The checklist omits run IDs, test
+names and links. It stays out of assistant requests.
+
+For the same workflow offline, inspect the request locally before sharing
+any wording. Use the same reviewer label for both commands.
+
+```sh
+scopeproof plan-check REVIEW_ID --criterion AC-01 --reviewer QA --idea-request
+scopeproof plan-check REVIEW_ID --criterion AC-01 --reviewer QA --idea-reply ./reply.json
+```
+
+Use `--idea-reply -` to read up to 8 KiB of UTF-8 JSON from standard input.
+The CLI validates the entire reply before showing numbered questions beside
+the plan. For conditions such as “only if” or “unless”, quote the whole
+sentence so a restriction stays with its action. If it exceeds the 160-character
+quote limit, use a manual worksheet for that check.
+Add `--worksheet 2` to the reply command to print just the worksheet
+for question 2. To protect the selection against reordering, copy the
+`--worksheet N --expected-reply-sha256` options and hash from the preview,
+replacing `N` with the question number. This checks the exact reply bytes,
+including line endings. If the file or pipe changes, preview the questions again.
+A changed saved record or reviewer requires a fresh request. The workbench
+uses its own session context, so its replies stay separate.
+
+When importing JUnit, **Compare JUnit names with requirements** uses the same
+local wording model as CI preparation. Check the case ID, shared words and
+confirmed text. For a wording conflict, compare the original case ID with the conflicting
+requirement and the reason the suggestion was withheld.
+The model ignores outcomes and leaves both pickers empty. Duplicate test
+identities, redacted names, inconsistent counts or more than 512 cases can
+prevent name comparison. You can still map a valid import manually.
+
+Use **Inspect cited source by case ID** to check the saved test declarations
+for an uploaded name. Compare all listed locations, any skip or expected-failure
+markers, and the requirements that cite them. A Python function match can cover
+several parameter cases. Check the individual inputs and assertions against
+the original report before relying on a result.
+
+Choose a requirement and use **Select suggested cases** to fill an empty picker
+with available case IDs for that requirement. Cases already staged, ambiguous
+matches and cases with source warnings stay out of this selection. Review
+the selected IDs and remove any you disagree with before staging. The report
+still includes unassigned cases when you save it.
+
+When a selected suite already has some staged links, use **Select only**
+to keep just the unassigned cases in the picker. Check their IDs before
+staging. Existing links and cases outside the selection stay unchanged.
+
+To move links in one step, choose a new target and select only individual
+cases already staged for other requirements. Check the reported results,
+source and destination IDs, and any warnings. Choose **Move selected case links**
+to update the draft. Saving the import remains a separate action.
+
+To remove links from a staged suite, choose **Staged criterion to edit**. Under
+**Case links to remove**, check each case ID and outcome, then choose
+**Remove selected case links from draft**. The remaining cases keep their
+links. You can stage the removed cases for a different requirement before
+saving. Leaving the case picker empty offers removal of the whole mapping.
+
+When you select a suite or a case, the workbench checks its names against
+your chosen requirement even with suggestions off. Check any wording conflicts
+and declarations cited only for a different requirement. Compare **Mapping to
+check** with **Cited for** by case ID. Staging the mapping keeps these reminders visible
+in the session. The checks leave your explicit choices unchanged.
+
+When mapping an imported JUnit report, check the confirmed requirement text and
+the class beside each test name. **Staged JUnit mappings** groups outcomes by
+draft requirement. Check the first case listed for each group, including
+**Unassigned**. If the proposed report and an active import show different
+results under matching labels, the preview lists their case IDs and assignments
+together. The preview omits a saved import ID for proposed cases. Saving keeps those unassigned cases without creating links.
+If the same suite, class and test name have different results in one report,
+compare the case IDs with the original configurations. A matching name alone
+cannot establish a retry. The mapping preview, acceptance panel, HTML and
+Markdown show the separate outcomes. Withdrawn reports retain the links
+that applied at withdrawal in HTML and Markdown.
+
+**Saved JUnit results**, HTML and Markdown also flag different outcomes across
+active imports when the suite, class and test labels match. Check the import ID,
+case ID and active assignment together. The reports may cover different
+configurations. This comparison excludes generated suite labels and redacted
+placeholders and does not infer execution order.
+
+For a read-only local check, run
+`scopeproof junit-imports REVIEW_ID --storage-dir REVIEWS --results`.
+The versioned JSON contains current assignments, case outcomes, totals, artifact
+and review fingerprints, and the reviewed commit. A null criterion ID means
+unassigned. Compare `repeated_label_group` within one import and
+`cross_import_group` across active imports in this output only. Group numbers
+can change when reports are withdrawn. Keep the import and case IDs together.
+When `warning_codes` includes `pass_without_assertions`, look for cases with
+`zero_assertions_reported` set to `true`. If none are marked, the warning
+applies to the report without identifying a case. An absent flag cannot
+establish that assertions ran. With
+`declared_counts_differ`, the XML totals disagree with the case rows.
+ScopeProof counts the rows. Compare the original report before relying on
+a pass. A missing warning field in an older view means the warnings are
+unknown. This view omits test names, reviewer names, notes and raw uploads.
+Without `--results`, the command still returns the original audit catalog.
+
+For a saved JUnit failure, error or skip, use the import ID and first case on
+the queue card. Open the requirement and expand **Recorded imported JUnit results**
+to inspect the assignment and its history. A pass in a separate import does
+not clear this reminder. The dashboard points to unassigned failures, errors
+and skips before recommending acceptance or a download. No requirement is
+inferred for an unassigned result.
+If a mapped pass shares a label with a different outcome, use **Inspect saved
+JUnit results** on its queue card. Compare the import and case IDs to see
+which result is actually assigned. A label warning alone leaves the recorded
+decision and gate unchanged.
+
+In **Correct saved JUnit mappings**, check the confirmed wording, selected
+cases and reported results before removing or replacing a group. When
+different results share a label, compare their draft assignments, including
+cases that became unassigned. For labels shared with another active report,
+**After correction** shows the proposed assignment alongside unchanged links
+in the other imports. To retain existing links while adding cases, use
+**Keep existing cases and add**. For cases assigned elsewhere, choose the
+destination and the cases, then use **Unassign** to remove only their links
+to other requirements. The selection stays open. Stage the destination
+separately or clear both the criterion and cases to leave them unassigned.
+Check the saved and staged requirement for each changed case, then confirm
+the whole import with a reviewer and reason. Staging alone changes no saved result or decision.
+
+Use **Inspect AC-01 CI attempts** on the AC-01 card when CI is supplied. Check
+the mapped test and each numbered report row against its commit and source.
+If a disputed test moved to other requirements, **Mapped elsewhere** shows
+the conflicting report rows and their actual mapping positions. The plan,
+queue and focused decision draft keep those rows separate from this
+requirement's own results.
+If **Check test markers** appears, compare the cited declaration with the
+original JUnit case and assertion. A reported pass can reflect an expected
+failure. A name match alone cannot show whether a marker applied to this case.
+ScopeProof also flags direct `pytest.skip()` and `pytest.xfail()` calls on a
+cited line or immediately inside a cited test. Check the report for the same
+case and commit before relying on a pass. The flag leaves the result unchanged.
+Results from other commits are labelled separately. Changing the reviewer or
+inputs closes the details. Save or discard pending edits to switch requirements. Removing an input clears
+its temporary flags. Inspecting or sorting the queue leaves decisions and the gate unchanged.
+
+Under **Verification**, use **Find requirements with failed or skipped attempts,
+conflicts, missing results or changed mappings** to inspect multiple requirements at once.
+With two inputs, choose **Mappings only in this input**. Inspect **Previous**
+to find removed links or **Current** to find added links. The other input’s
+column shows where the same test remains linked. Positions count from 1 within
+a requirement. A reordered link stays out of this filter. A mapped test can
+appear even without an execution result.
+Choose **Conflicting outcomes** to compare passes and failures within the input
+or across both inputs. **No result on this commit** separates missing mappings,
+missing outcomes and results available only on another commit. Explicit skips
+appear in their own filter. Choose **Accepted or verified** to
+check prior decisions or **Skips with a pass** to find skips that an effective
+pass can obscure. Match the row numbers to the cited runs below. For a pair,
+switch inputs to inspect the earlier mappings. Only results on the reviewed
+commit count. In the missing results view, **Other commits only** lists any
+excluded observations by row number. Match them to the separate table of
+excluded runs to check the tested commit and source.
+Use **Filter by requirement or test ID** to narrow the rows by a case-sensitive
+part of an ID. Open **Test IDs for follow-up** to copy the visible IDs once each,
+in table order. Unmapped requirements have no ID to copy. Compare JUnit IDs with
+the original test cases before choosing a runner command. Changing the filter
+leaves the full comparison download and recorded decisions unchanged.
+
+### Inspect CI while writing an acceptance note in development
+
+Under **Final review acceptance**, **Saved JUnit results** shows active imports
+by artifact and current requirement assignment, even without an open CI file.
+The first case to inspect is the first failure, error or skip in that row's case
+order. Use **Inspect saved JUnit cases** to open the group by requirement and
+import. In a mixed group, clear **Only failures, errors and skips** to include
+passes. Unassigned cases have their own group. Case IDs can repeat across
+imports, so use the artifact fingerprint to distinguish them.
+**Counts differ** flags an import whose declared totals disagree with the case
+rows. Inspect the original XML even if every displayed case reports a pass.
+The queue and proposed checks identify the affected import for each current
+assignment. A discrepancy alone cannot identify a failed case.
+Corrections replace earlier links and
+withdrawn imports stay in history. HTML and Markdown handoffs show unassigned
+counts and the case IDs of failures, errors and skips under each artifact.
+A draft lists affected requirements you have yet to name, separately from
+rechecks for the supplied CI inputs. Naming a requirement leaves the check
+open. Saved results leave the gate and the CI fingerprints in your note unchanged.
+
+Open **Add final acceptance note** after reviewing the CI results. Expand
+**Inspect CI evidence from when this note opened** beside the note to check
+the confirmed requirement text, candidate locations, evidence gaps and reviewer
+checks. Each requirement appears once above the detailed test and run tables.
+Choose **Inspect a requirement in this draft** to compare its mappings across
+inputs and read its cited lines and limitations. Clear the selection to see all
+requirements again. This filter leaves rechecks, run details, any submitted test
+trace and the criterion selected for a decision unchanged.
+Compare the required level with the static candidate level and any verification
+linked to the recorded decision. A passing CI report cannot raise that recorded
+level. Source citations help you locate code. They cannot establish test execution.
+Previous and current identify the supplied inputs. Check their fingerprints and both
+sides of a dispute. The numbers beside each test refer to rows within that
+input. Use the matching row to check the run ID, source and reported commit.
+A test can retain an earlier pass even if a later attempt skipped or omitted
+it. While a rerun awaits confirmation, **Baseline** identifies the last saved
+input. Both the tables and any fingerprints you insert exclude the unconfirmed
+rerun. **Rechecks when this note opened** lists flagged decisions with their
+suggested checks. A reported pass can still need review when the linked JUnit
+title conflicts with the requirement or a test declaration carries a marker such
+as a skip. These local checks stay out of the shareable CI comparison. For two
+supplied inputs, the draft also shows how the test results or mappings differed.
+
+When a draft mentions a candidate ID such as `EV-AC-01-02`, check the
+current requirement, location and commit beside the note. IDs can be reused
+across analyses. If the last retained analysis also cited that ID in a known
+revision, the draft shows what changed in the citation or requirement.
+The workbench also lists IDs absent from current findings.
+This check works without a CI upload and leaves the decision to you.
+
+A saved JUnit case ID such as `suite-0001-case-0002` can identify different
+tests across imports. The draft shows every matching import in this revision for
+the first 20 distinct case IDs. Include the intended import ID in your note.
+Check the reported outcome and current link. Withdrawn results are historical.
+Decision history in the workbench, Markdown and HTML checks the first five distinct
+case IDs in each note against its own revision. Imports and links can change after
+a decision. Use the original report to confirm what the reviewer saw.
+
+Once applied in the note editor, edits stay in the current session when you
+inspect or replace CI inputs. Changing inputs can expire the evidence while
+leaving the text intact. Switching reviews or reviewers, clearing the note or
+closing the session discards the draft. Only an explicit acceptance or
+revocation records the note in review history.
+
+If you change the reviewer or CI evidence while submitting a decision, the
+workbench pauses the action even when you have no draft. Check the displayed
+reviewer and results before submitting again. An expired draft still checks
+newly pasted references against the current review. Its input hashes remain
+unchecked until the corresponding evidence is available.
+
+When **Add final acceptance note** is available, you can choose **Test to
+trace in the next decision draft** in the filtered attempts view. Opening the
+note shows that test across both inputs, including any removed assignment.
+The choice leaves your note blank. Changing the filter or CI inputs clears it.
+
+To switch tests, choose **Trace a test in this draft** and then **Keep
+draft in this session**. The last submitted test appears above the note with
+its linked requirements, confirmed wording, recorded decisions and suggested
+checks. Compare the numbered mapping positions across inputs even when there
+are no runs. **Not mapped** means the selected test has no link to that
+requirement in that input. Check each attempt’s result, reported commit and
+matching source citations separately. Changing the CI inputs clears the selection.
+
+**Checked report** and **Report SHA-256** identify the XML or JSON checked for
+that input. Compare the prepared XML for opaque IDs. **Manifest only** means
+the row has no checked report, even if another input lists the same run ID.
+These report hashes stay out of the generated note paragraph. A matching
+hash cannot establish that the test ran twice.
+
+With the historical CI snapshot visible, keeping your draft checks explicit
+requirement IDs such as AC-01 against the confirmed revision. It flags unknown
+IDs and lists rechecks the submitted text does not name. This is a local text
+check. Mentioning an ID leaves the recheck open. Review the suggested action
+and decide what to include in your own words.
+
+If you started the note before adding CI results, attach a matching manifest
+or prepare and confirm the reports under Verification. To inspect both inputs
+from a saved comparison, select **Resume from a saved CI comparison file**
+and choose the file. Choose **Inspect CI evidence with this draft** to see the
+results beside your text. Reruns and downloads stay locked for that comparison.
+Closing the note clears the file selection.
+
+This historical view lasts only for this note and reviewer. Changing the inputs
+or losing the reviewed source invalidates it. Downloads stay locked while the
+note is open. Only an explicit action records acceptance or revocation. The
+snapshot stays out of the saved review. You can inspect a manifest with no runs
+or only older commits, but inserting fingerprints requires a run for the reviewed
+commit in the current input. Keep your draft, attach the matching file and refresh.
+
+If the snapshot expires, check the current manifest and any previous manifest
+under Verification. For prepared reports, confirm the corrected source and test
+mappings again. For ZIPs the workbench can recheck the report against the
+same previously inspected GitHub metadata. The timestamp identifies that
+historical lookup. If the metadata is unavailable or changed, finish or clear
+the note before inspecting the artifact again. For confirmed reports or direct
+inputs covering the reviewed commit, select **Refresh CI evidence for this draft**.
+The refreshed snapshot leaves your note
+and any earlier fingerprints intact. For an unchanged paragraph inserted by
+ScopeProof in this draft, choose **Replace draft fingerprints with refreshed
+inputs** to update just that paragraph. Review the revised note before submitting
+it. Edited references, pending rerun notices and rejected input notices require
+manual review. Correct or remove a rejected comparison file before refreshing.
+
+Before attaching CI, you can keep a draft to check requirement IDs against the
+confirmed revision. For a pasted fingerprint paragraph the workbench can compare
+the commit and criteria. The input hashes remain unchecked until you attach the
+reports and inspect them in the draft.
+
+The workbench checks the fingerprint paragraph from the first inspection.
+It identifies changed commits, criteria, input files and test links, and warns
+if the paragraph is partial or repeated. If a new mismatch first appears as
+you submit, or the displayed evidence expires, the workbench pauses the decision
+and keeps your note. Review the warning before submitting again. You can retain
+older fingerprints as historical references.
+
+To identify these inputs later, select **Insert CI fingerprints into note**.
+Review or edit the added text before saving. It lists the reviewed commit,
+criteria revision and hashes of the criteria and supplied manifests. If you
+changed a supplied assignment, it includes a **Changed links SHA-256** line
+for those differences and the fingerprints of the sources that declared them.
+The same hash appears in the prepared HTML. Only the text you keep travels
+with your decision in review history and standard reports. Keep your original
+reports and any mapping template separately. To compare them later,
+reopen the review and attach the same manifest or comparison in Verification.
+For a manifest with changed links, choose **Compare supplied test links**.
+Attach the single-run JSON reports or mapping template that declared the links.
+The workbench checks each report against the current run, including its URL,
+commit and outcomes. A template supplies assignments only. Remove an invalid
+file or clear this option before downloading or checking a note.
+**Final review acceptance** compares the reviewed commit, criteria revision,
+criteria fingerprint and ordered inputs with the latest final decision note
+in this revision. It needs one intact fingerprint paragraph in that note.
+When an earlier note has fingerprints, **Compare an earlier decision note**
+shows its result alongside the latest decision. The earlier note stays superseded.
+Changing the attached inputs clears that selection.
+If a draft has a different or incomplete paragraph, insertion leaves it
+unchanged. Check for detached criteria or input hash lines too. An extra line
+outside the paragraph prevents a match. If replacement is unavailable, edit it
+or remove it before inserting the current fingerprints.
+A match compares editable text and cannot establish that a test ran.
+
+### Start with a PR description in development
+
+After loading a public PR, open **Preview requirements from this PR**. With an
+empty draft, choose **Use PR description as an unconfirmed draft**. Staging a
+PR or linked issue with an **Acceptance Criteria** heading opens a checklist
+preview. For a plain list, turn the preview on yourself. Check the proposed
+items and select **Prepare listed criteria**. Review each requirement and confirm
+the criteria yourself. A checked box in the PR supplies no test evidence.
+The preview flags crossed-out wording by item ID and line. Preparation retains
+the text. Edit or remove withdrawn requirements before confirming the set.
+The original ticket stays attached even if you revise a criterion.
+
+A ticket may include fenced examples and standalone HTML comments outside its
+**Acceptance Criteria** section. Preview keeps the original line numbers. The
+list must be flat, with one requirement per line. If a block interrupts the
+list, preview stops so you can check the missing context before preparing it.
+
+The draft uses the PR URL and a fingerprint of the original description. Editing
+the PR can change that fingerprint even when the code commit stays the same.
+Refreshing the PR preserves your draft. If the description changes or is cleared,
+confirmation and analysis pause until you update the revision or supply another
+requirements source. Re-entering your name alone cannot confirm the old revision.
+For `scopeproof review --pr`, a confirmation that names this PR and records a
+`PR description SHA-256` revision gets the same check before evidence retrieval.
+The fingerprint covers the original description, including any text omitted from
+the prepared checklist.
+
+After a human reviews the normalized criteria, the local CLI can derive this
+revision from an exact UTF-8 copy of the PR body (up to 1 MiB). Keep the original
+line endings and final newline. Supply the requirements you actually reviewed
+separately. The following command makes no network request.
+
+```sh
+scopeproof prepare-requirements-confirmation --requirements requirements.txt \
+  --source-uri https://github.com/OWNER/REPO/pull/42 --pr-description-file description.md \
+  --confirmed-by "Authorized reviewer" --output confirmation.json
+```
+
+Use your own name or role. If you edited the normalized criteria, include
+`--criteria criteria.json` here and on the review command. The confirmation
+stores the description fingerprint and leaves the original text in your file.
+For a saved review sourced from that description, **Load matching reviewed source**
+checks its fingerprint even at the same code commit. If it differs, choose
+**Check current head** to revisit the requirements. The saved decision stays intact.
+**Refresh GitHub runs** and attempt inspection also check the description before
+and after reading metadata. A changed description stops the preview and requires
+a fresh review of the source.
+Compare the new text against your draft. To replace it, confirm the discard and
+choose **Stage updated PR description**. Prepare and confirm the new list. If
+you already prepared the new wording, **Update revision only** keeps your
+criterion edits and clears the previous confirmation.
+
+When both descriptions contain readable checklists, the comparison highlights
+wording unique to either list and changes in position. Repeated wording stays
+grouped with its source lines. Compare both sides of a rewrite yourself. The
+comparison uses the draft requirements before any criterion edits and ignores
+checkbox marks. Open **What replacement will discard** to copy the current
+wording, priorities, required evidence levels and unsubmitted add or split
+inputs before starting over. Further edits clear replacement consent.
+
+For PR and linked issue checklists, **Update description and keep criterion edits**
+is available when the original items still match in order and each prepared
+criterion still points to its original line. Review the surrounding changes
+before using it. This updates the source lines and keeps local wording, priority
+and evidence levels. Confirm the revised draft before analysis. A checked box
+cannot supply a decision.
+
+### Check a linked issue for changes in development
+
+Before analysis, open **Preview requirements from a linked issue** on a public PR.
+Check the selected closing phrase against the indicated PR description line.
+The picker skips simple negations, single-line strikethroughs and recognized
+code examples. It suggests up to five local issues. A phrase alone cannot
+establish that GitHub linked the issue or that its requirements apply.
+Choose the same issue and select **Read public issue** to check its update time
+and state. For closed issues, check the closure reason before staging a draft.
+A completed issue cannot verify this PR. Reopen the preview and read the issue
+again to check for a change in status.
+Refreshing the PR alone leaves the recorded issue revision in place.
+When you stage an issue in this session, the workbench also checks for a change
+in the original description at the same timestamp. Editing your local draft
+does not trigger this warning.
+
+If the timestamp advances or the issue text changes, compare it with your draft. For
+long descriptions, use the full preview. To replace the draft, confirm the discard
+and choose **Stage updated issue description**. Prepare the new criteria and
+confirm them before analysis. When the description matches the prepared text,
+**Update revision only** keeps the criterion edits and requires fresh confirmation.
+If you pasted the new description over an earlier draft, prepare the new text first
+or discard the paste to keep the original revision. Reading the issue alone leaves
+the draft and its confirmation unchanged.
+
 ### Prepare a comparison from separate results in development
 
 Use the unpublished development checkout for this route. For the published v0.2.9
@@ -129,8 +767,10 @@ test results, use the separate Build B example below.
    Choose **Group test results by requirement in the HTML comparison** for a recipient
    who wants the current and previous checks beside each requirement. The local
    development version also shows the saved decision, gate effect and evidence
-   gap. A passing header check can still require review. Reviewer names and
-   decision notes are excluded from these added fields.
+   gap. For manual decisions, compare the recorded verification level with
+   the requirement. Only the observation linked to the current decision counts.
+   A CI pass cannot raise E3 to E4. Reviewer names, decision notes and private
+   observation details are excluded from these added fields.
 5. Download the HTML to read offline. Retain the **CI comparison file** to reopen the
    pair with the same saved review. **Download prepared manifest** keeps the selected
    history and can supply mapping suggestions for a later review of the same PR and
@@ -151,8 +791,11 @@ to its source record. The local list of candidate files stays in the workbench.
 **If an earlier failure disappears**, check **Earlier failures without a current
 result**. Locate the prior failing run and check whether the current input omitted
 the result, explicitly skipped the test, removed its mapping or only reported it
-on another commit. The dashboard counts this separately from pass/fail conflicts.
-Check the original source and obtain a result for the reviewed commit.
+on another commit. Open **Review evidence for an earlier failure** and choose
+the test. For a changed mapping, choose a requirement to see its position
+in each input, the recorded decision and any evidence gaps. Inspecting these
+details leaves the active decision form unchanged. Check the original source
+and obtain a result for the reviewed commit.
 
 **To fill a gap in a saved comparison**, reopen it and choose **Fill a missing
 attempt in this comparison**. For example, if the current input contains
@@ -161,6 +804,14 @@ and tested commit. Check the preview and confirm. The new comparison keeps
 the original input as its baseline. A newly supplied failure that contradicts
 a pass leaves the result **Unknown**. Download the new file to keep this history.
 
+**If you saved only a prepared manifest**, choose **Prepare CI results from
+individual attempts** and **Start from a prepared manifest**. Attach the JSON
+you saved and supply just the new attempt. For a missing earlier number, select
+**Fill a missing attempt in this manifest** first. Check the retained sources
+and mappings before confirming. A manifest carries the supplied runs for the
+PR and criteria. It lacks the earlier side of a comparison and any reviewer
+decisions. Use the comparison file when you have both inputs.
+
 **To add a later rerun**, choose **Resume from a saved CI comparison file**,
 upload the comparison file and select **Append a rerun to this comparison**.
 Check the retained run IDs and sources, then supply just the new result. Review
@@ -168,13 +819,26 @@ the saved assignments, map any new tests and confirm the preview. A new download
 compares the saved current results with the extended history. Keep the original
 file to reproduce the earlier comparison.
 
+If earlier test links changed, choose **Compare supplied test links** after
+opening a saved comparison or a prepared manifest. Reattach the reports or
+mapping template that declared those links. The original differences remain
+visible when you add a rerun or fill a gap. Changing the reattached reports
+requires a fresh confirmation. The new HTML retains the differences. The
+comparison JSON still contains only the two manifests and review identifiers.
+
+Opening a final acceptance or revocation note closes the resumed comparison
+and expires its downloads. An unconfirmed rerun is discarded. To keep a confirmed
+rerun or recovered attempt, choose **Download updated comparison file** beside
+**Add final acceptance note** first. Reattach that file to inspect both inputs again.
+
 Appending requires fewer than five saved attempts, all on the reviewed commit,
 with the earlier observations for that commit retained in the current input.
 A targeted rerun can omit a test. If it declares an existing test, keep all
 its saved requirement links, including links to multiple requirements.
-The workbench shows conflicting assignments side by side. When preparing a
-new comparison, select the intended links for each disputed test explicitly.
-You can assign new tests.
+When preparing a new comparison, the workbench keeps undisputed links
+selected even if a rerun omits a test. It shows conflicting assignments side
+by side. Choose the intended links for disputed tests and check the suggested
+mappings before confirming. You can assign new tests.
 If an earlier link changed or an attempt is duplicated, you can still inspect
 and download the original comparison. Prepare a separate comparison from
 the original reports with one tested commit and the intended assignments.
@@ -185,35 +849,350 @@ Cite a distinct source URL for each attempt so the saved history can accept late
 After the first rerun, increase **Additional reruns** to include up to three more
 reports. Check the columns in the preview before confirming. The report compares
 the initial submission with the combined results. For each workflow run, supply
-numbered attempts in ascending order. The preview flags gaps before confirmation,
+numbered attempts in ascending order. For separate jobs in the same GitHub
+Actions attempt, use **Include a targeted rerun** to add another report
+in the same format. Cite a distinct numbered job link for each report, such
+as `/actions/runs/91/attempts/1/job/41` and `/actions/runs/91/attempts/1/job/42`
+on the reviewed repository. For JUnit XML, **Fill from URL** copies the run and
+attempt numbers. Enter the commit tested by each job and check the mappings.
+ScopeProof keeps each job ID in its report label. For single-run JSON, give
+each report a distinct label. A job link without an explicit attempt number
+cannot fill the JUnit fields. Check the listed job IDs before confirming.
+Disagreements stay unknown.
+
+A JUnit case with embedded retries can hide earlier failures. ScopeProof
+stops at the first such case and gives its suite and case numbers, counted
+from one within the report and suite respectively. Check the original job.
+Supply separate reports only when you can identify each attempt. Do not
+strip retry markers or invent attempt numbers to make a report importable.
+
+The preview flags gaps before confirmation,
 including those identified by GitHub Actions attempt URLs. Check the original
 reports for missing attempts even if all supplied checks passed. The dashboard
 and offline report retain the warning when you reopen the comparison. In the
 grouped comparison, a requirement citing an incomplete run in the current
-input shows the missing attempt numbers. Recheck any acceptance or manual
-verification flagged there. The reported result and saved decision stay unchanged.
+input shows the missing attempt numbers. If a replacement report drops a test
+from a numbered attempt, check that attempt’s original report even when another
+run passed. Results split across jobs on the same attempt and reviewed commit
+are considered together. When checked reports have identical bytes or their
+ZIP source needs review, the affected workflow’s earlier gap stays unconfirmed.
+A saved manifest alone cannot repeat those file checks.
+Recheck any acceptance or manual verification flagged
+there. The reported result and saved decision stay unchanged.
 
 Keep browser or project names on outer JUnit reports. The importer distinguishes
 otherwise identical tests by report name and package. Recheck old mapping templates
 when using named reports. Each input is limited to 1 MiB. Each JUnit
 file can contain up to 512 uniquely identified cases. For JUnit, enter the run ID,
-attempt number, tested commit and HTTPS attempt URL. Use the commit actually checked
+attempt number, tested commit and HTTPS attempt URL. In **Find GitHub Actions attempts**,
+the first number identifies the run. A number after the workflow name, such as
+**Build #90**, is its sequence number. Inspect the trigger and workflow ID when
+available. Use the run ID from the URL and the commit actually checked
 out by the tests. A merge build may differ from the PR head. Check partial history,
 map every supplied test and confirm. Missing results remain unknown and conflicts
 require investigation. An omitted or skipped check cannot erase an earlier observation
 on the same commit.
 
+When adding another JUnit report in the same session, you can keep manual
+assignments for unchanged earlier files and sources. Check the retained links,
+assign new tests and confirm the updated preview. Earlier confirmations and
+download links expire.
+
 **When reusing mappings**, check the changes table for exact test IDs absent
 from the uploads, skipped in every reported observation, new to the template or
 assigned differently by a supplied report. Select requirements for new and
-disputed IDs. No earlier outcome is carried forward. If the test identity
-changed, verify the original suite and test attributes before reassigning it.
+disputed IDs. **Changed test links** compares your selections with each report
+and the mapping template. A template contributes links only. Confirm each affected
+requirement, especially when a failed test moves. This table stays visible in the
+decision draft. Keep the HTML snapshot or comparison with the prepared JSON.
+HTML preserves changed links and the SHA-256 of each newly selected XML or JSON
+report. Compare the report itself, even when it arrived inside a ZIP. Check the
+original jobs before counting identical files as separate executions. **Saved
+manifest only** means the earlier report bytes were unavailable. The prepared
+JSON retains the selected links and results without the original assignments or
+report fingerprints. A mapping template contributes no results. If a new JUnit ID has
+the same displayed name as a saved test, suggestions show the earlier IDs and
+requirements. Compare the suite, file and case attributes before choosing a
+requirement. The old test stays separate even if the new test passes.
 
 **To assign a group of JUnit tests**, open **Map unmapped JUnit tests together**.
 Filter by part of a test ID, inspect the list, choose a confirmed requirement and
 select **Assign**. A blank filter includes every remaining reported test. Existing
 assignments and tests absent from all supplied attempts stay out of the group.
 Check the individual assignments before confirming the preview.
+
+When outcomes differ, **Filter by reported outcome** can narrow that list.
+**Pass and failure** keeps both observations for the same test ID in view.
+**No result in a report** identifies an omission, separate from an explicit skip.
+Inspect each open report and its tested commit before interpreting a difference.
+This filter excludes saved results and leaves suggestion scoring unchanged.
+
+**Suggest requirements from test names** compares each unassigned JUnit case name
+with the confirmed wording, including when adding a rerun. It runs locally using
+word overlap weighted by how distinctive each word is across the requirements
+(TF-IDF). It ignores outcomes and failure messages. At least two meaningful words
+must match. Weak or competing matches can produce **No suggestion**.
+For two to five competing matches, compare the shared terms and confirmed
+wording in requirement ID order. Larger groups show a count. Filter by test ID
+to inspect one case at a time. No destination is preselected. When a single
+visible test has a suggestion, **Add suggested link** puts it in the draft.
+Choose a different destination to override it. Confirmation is still required.
+The matcher withholds suggestions when it detects conflicting English negation,
+explicit HTTP statuses or opposing actions such as allowing and denying an export,
+importing and exporting records, uploading and downloading files, enabling and
+disabling a feature, or including and excluding a field. It also
+flags opposing states such as public and private, active and inactive, locked
+and unlocked, or required and optional. If the test and requirement name
+different file formats, such as CSV and PDF, check which format the test
+actually exercises. The matcher recognizes CSV, TSV, JSON, XML, PDF, XLSX
+and DOCX. A shared option such as PDF in “CSV or PDF” permits a wording
+match. In HTTP or endpoint wording, different methods such as GET and
+POST can rule out a link even if both name the same status code. Inspect
+the original request and assertion. These checks apply to similar saved
+examples too. When only one requirement has enough shared wording but the
+test contradicts it, **Conflicting requirement** shows what to check against
+the original assertion. The destination stays empty. The matcher distinguishes an exact status
+such as `HTTP 200` from a threshold such as `HTTP > 200`.
+On upload, wording before a period in
+the case title can reveal a conflict. A shortened case title gets no suggestion.
+A limit such as “latency ≤ 500 ms” can rule out “latency over 500 ms.”
+The comparison distinguishes explicit count units such as 10 files versus
+10 rows, both ends of a range such as “between 2 and 10 files”, time units,
+and rates such as “at most 30 requests per minute” and
+“at most 30 requests per hour.” A matching count and window can still
+describe different scopes. For example, a per-user case conflicts with a
+per-account limit. The matcher checks each scope and time window for
+swapped minimums, maximums and counted items, even when two limits use
+the same number. This also applies to saved examples. ScopeProof makes no unit conversions.
+Check shorthand and missing scopes or windows manually.
+For simple bracketed names such as `batch[csv_header]`, the matcher scores
+only the name before the bracket. Parameter values can reveal a contradiction
+but cannot add matching words. Only recognized pytest-style names qualify
+for grouping or a Python function lookup by that prefix.
+Numbers never increase a match score.
+The matcher cannot infer which behavior the test verifies.
+Compare the shared words with the full requirement and check the actual assertion.
+A name alone cannot establish coverage. Nothing is assigned, confirmed or
+exported by viewing suggestions. Use **Filter by suggestion** to inspect one group
+or the tests without a suggestion. **Requirements without links** narrows a mixed
+list to suggestions for requirements that have no tests assigned yet.
+**Already linked** counts saved and draft links for the suggested requirement,
+regardless of results. A cleared template link no longer counts. The test ID
+filter narrows that group. When the visible set changes, choose a destination
+again before assigning it.
+
+**Wording to check** appears when an assigned JUnit name shares at least two
+meaningful words with a requirement but differs on negation, opposing actions,
+HTTP status or an explicit numeric limit. This includes signed thresholds and
+different size units such as MB and MiB. The check does not convert units.
+It also covers reused links present in the open JUnit files. **Title signs**
+lists the numeric signs in title order while the corresponding report is
+open or reattached. They stay in the session, including while you inspect
+the link in a decision draft. A negative case can be intentional.
+Read the assertion before confirming. Edit a draft link in the test picker
+or start a separate comparison to change a saved assignment. The check
+does not use results, change links or establish coverage.
+
+When reusing a template, turn on **Use saved JUnit mappings as examples** to
+compare similar names locally. If conflicting wording or limits prevent a
+suggestion, compare **Saved example to inspect** with the new case and the
+confirmed requirement. Numeric signs such as `>=` can disappear from displayed
+IDs. The workbench shows the signs in title order for open reports only.
+**Saved label only** means the original title is unavailable.
+If an edited example prevents a suggestion,
+compare **Saved links** with **Draft links**. Up to five affected examples
+appear together per test. Larger groups show a count. You can keep your edits
+and choose a destination manually. Draft links never supply training examples.
+
+Use **Choose suggested links** to select individual tests, even after filtering
+to one requirement. Check each pairing against the full requirement and apply
+the chosen links to the draft. When suggestions are on, choosing one destination
+previews any cases with a different suggestion or none. Check the wording
+warnings and source citations against your chosen destination. With suggestions
+off, the same checks appear for every case in the selection.
+To link only part of that group, select a **Destination requirement** and turn on
+**Choose specific tests**. Select the cases to stage, including any without a
+suggestion. Clearing the list leaves the assignment unavailable until you
+choose a case or switch back to the whole group.
+Changing the reviewer or editing a mapping clears the pending selection.
+You can edit the draft before confirming the tested commit and attempts.
+
+The suggestion table shows the number of matching source locations and which
+requirements cite them. Use **Filter by static source** to narrow a mixed list
+to cases with multiple locations, visible markers, parameters or no cited
+declaration. **Only cited elsewhere** flags a name suggestion when the matching
+declarations are cited exclusively for other requirements. Inspect the assertion
+before choosing a destination. Filters work together. Changing the visible set
+clears pending assignments. Missing citations do not establish that a test is absent.
+
+Use **Inspect saved test declarations** to compare a visible test with cited
+Python source, a literal JavaScript or TypeScript test title, or a simple Go
+test declaration at the reviewed commit. For Go, inspect all cited locations
+with that name in `_test.go` files. A package or subtest cannot be identified
+from a parent name. A visible `t.Skip` call warrants checking the actual result.
+During JUnit preparation, an exact title takes priority. For a
+pytest-style name such as `test_filter[guest]`, the workbench can also show a
+cited Python function with the same base name. Check that case’s parameter
+and assertion separately. Matching a function never combines the results
+or links of its cases. This lookup stays in memory.
+
+After assigning a case, use **Inspect linked test declarations** to check its
+source alongside the current requirement links, even when there are no unassigned
+tests left. A rerun lists only cases in the open report with matching saved
+declarations. The picker resets when the source, reviewer or links change.
+
+When tracing a test from the queue, a dispute or a decision draft, the workbench
+uses the original name match from a confirmed upload or a successfully rechecked
+report. It also remembers when that name had no matching declaration. With
+only a saved manifest, a normalized label may match several declarations.
+Reattach the original XML under **Check saved run reports** to compare names
+again. These source matches stay in the current session.
+
+**Mapping caution** flags conflicting wording on a specific requirement and
+test, even after you confirm a mapping or reattach a matching report. Check
+whether the assertion intentionally covers a negative case. Even when the
+test passed, the acceptance note shows which current requirement links need a
+wording check. The caution stays in the session and leaves the reported
+outcome and decision unchanged. The offline CLI can repeat this check
+locally with the original report.
+
+**Parameter group** identifies related cases in the open JUnit files. Compare
+the individual outcomes and the **Case check** column. If one parameter
+failed and a different one passed, verify the failed case separately. Reused
+mappings and saved results cannot supply a missing case result.
+
+Check disabled, focused and expected-failure markers against the original report.
+A pass for `test.failing`, `test.fails` or `test.fail` can reflect an expected
+failure. Inspect the assertion before relying on that result. For Python,
+the source view checks the line immediately above the cited test for pytest or
+unittest decorators. A one-line condition may contain calls or tuples. ScopeProof
+does not evaluate it. A marker can be conditional or outside the saved excerpt.
+It cannot change a reported outcome. A cited Playwright group such as
+`test.describe.skip` or `test.describe.only` can flag a selection restriction.
+Jest’s focused aliases `fit` and `fdescribe`, including `.each`, also prompt a
+check for tests left out of the run. For single-line `.each` and Vitest `.for`
+tables, source lookup prefers a matching assertion over the title. Table
+titles cannot identify individual cases.
+For Vitest calls to `skipIf` or `runIf`, check the environment and individual
+cases in the original run. ScopeProof leaves conditions unevaluated.
+Dynamic titles and suite names cannot identify a JUnit case.
+
+When the reviewer queue or disputed test panel uses a saved display label,
+punctuation or spacing may be missing. Treat these matches as leads. Compare
+the file, suite and case in the original report. Each location lists all
+requirements that cited it. Reading source cannot establish which test ran
+or that a requirement is covered.
+
+When adding a JUnit rerun or reusing a mapping template, turn on **Use saved
+JUnit mappings as examples** to compare against saved links. For a name with
+no wording match, a local nearest-neighbor classifier looks for two distinct
+similar names under the same JUnit name prefix in the saved assignments.
+They must share at least two words with the new test and agree on a single
+requirement. When the same test ID appears in the current XML, a conflicting
+limit or negation in the case title can block a suggestion even when the
+saved display label lost the comparison sign. Without the XML, check the
+original assertion. A saved label ending in an underscore may contain a parameter
+value. It can flag a disagreement but cannot count as an independent example.
+Distinct IDs with the same display label in the current reports receive no
+suggestion, even after filtering or mapping one. A competing close example prevents that
+suggestion, even when the wording alone would point to one requirement. The
+**Why** column explains which information supported a suggestion or why it was
+withheld. Inspect both saved IDs and the assertions before choosing a link.
+The matcher ignores outcomes and sends nothing to a model service. It saves
+no training data. Draft links never count as examples. Editing a similar
+template assignment pauses the affected suggestion and clears the destination. A new reviewer must opt in separately.
+
+**To produce a small report in GitHub Actions**, see the inactive
+[JUnit job example](../examples/github-actions/junit-report.yml) for a ScopeProof
+development checkout. It targets two pytest checks. Adapt the selection to your
+own test job. The job checks out the PR head explicitly and records the checkout,
+attempt URL, archive digest, artifact ID and XML digest in the job summary.
+A failed test still fails the job and can produce a report. The example passes
+`--pytest-exit-code` from the same pytest invocation to the preparation command.
+Exit 0 requires no JUnit failures or errors. Exit 1 requires at least one.
+Other codes, mismatches and invalid reports stop preparation before upload.
+This check cannot establish that the report covers every intended test.
+
+With the development wheel installed, prepare a report locally without a source
+checkout. Use a new destination file.
+
+```sh
+scopeproof prepare-junit-report raw-junit.xml --output results.xml
+```
+
+The command and [existing script](../scripts/prepare_junit_report.py) accept one
+JUnit file within the limits above. They strip diagnostic text and properties,
+then check that every test identity and outcome survived. When a passing case
+explicitly reports zero assertions, ordinary and opaque preparation keep that
+zero. The queue, decision draft and HTML identify the affected run and
+test position while the report is attached, even if another job reports a pass.
+Reattach the matching report when reopening a manifest. The manifest contains
+only the outcome. For a separately saved JUnit import, ScopeProof retains an
+explicit zero on the passing case. Draft citations and decision history show
+the warning after reopening the review. Older imports with only a report warning
+cannot identify which case it concerned. Inspect the original test and how its
+runner counts assertions. A missing count says nothing about what was checked. For a suite or report declaring an
+assertion total, every case must supply its count, including skips and failures.
+These counts must be nonnegative integers of up to 20 digits and add up to
+each declared total. Older preparation receipts can
+still be checked against the original input and exact earlier output digest.
+If the input uses file paths for identity, generate a fresh report without
+those attributes. For pytest,
+the example sets `-o junit_family=xunit2 -o junit_logging=no`. Check the resulting
+names and mappings before reuse. Use only public-safe test names, class names
+and suite or package names. Ordinary preparation rejects path-like or URL-like
+report names and packages, including those on the outer XML element. Choose
+`--opaque-ids` explicitly to replace every identity. The example uploads only
+`results.xml`. Keep the original logs in their existing system. The summary
+provides a source to inspect and cannot establish execution on its own.
+
+On the local workbench, if names contain paths or the identity depends on file
+attributes, choose **Prepare opaque IDs** after selecting the original XML or
+ZIP member. Preparation runs in memory. A new source or member needs a new
+selection, including when diagnostic text alone changed. To do the same in the CLI, use
+`scopeproof prepare-junit-report raw-junit.xml --opaque-ids --output results.xml`.
+This replaces **all** names with stable SHA-256 pseudonyms and retains case order
+and individual outcomes. The IDs are linkable, and someone who knows the inputs
+can recompute them. Keep original reports local. Use the same option for each
+attempt, check each case against its original and confirm the new mappings.
+For **XML case**, count test cases from 1 across all suites in each file.
+Select opaque IDs under individual requirements. Name suggestions and bulk
+assignment exclude those IDs. Reordering a rerun can change the case number
+while the ID stays the same.
+Reattach the prepared XML when checking saved results. Preparation cannot
+establish the tested commit or prove that a requirement passed.
+
+Add `--show-fingerprints` to `prepare-junit-report` for a local JSON receipt
+after the output is created. Keep the original XML digest if you need to
+distinguish files that differ only in discarded diagnostics. The workbench
+shows the original and prepared XML digests when preparing opaque IDs. The
+original digest stays out of the prepared manifest and HTML.
+
+To check a downloaded ZIP without extracting it, run
+`scopeproof inspect-ci-artifact artifact.zip`. The JSON lists the archive
+SHA-256 and candidate paths. The command checks the container only. Select
+the exact XML path, including folders. Omit `--opaque-ids` to keep ordinary IDs.
+Both commands accept `--archive-sha256` with the digest from the CI provider
+or the inspected ZIP. Using it during preparation rejects a replacement ZIP
+even when the selected filename is unchanged. A matching digest identifies
+the archive bytes and cannot establish which commit was tested.
+
+```sh
+scopeproof prepare-junit-report artifact.zip --member tests/results.xml --opaque-ids --output results.xml
+```
+
+If the job summary includes **JUnit XML SHA-256**, set `XML_SHA256` to its
+64 hexadecimal digits and `ZIP_SHA256` to the archive digest. Check both
+when selecting the report. Inspection lists every matching XML path, including
+identical copies. Choose the exact member from the job. Preparation checks the
+original bytes again before stripping diagnostics or replacing names.
+
+```sh
+scopeproof inspect-ci-artifact artifact.zip \
+  --archive-sha256 "$ZIP_SHA256" --original-xml-sha256 "$XML_SHA256"
+scopeproof prepare-junit-report artifact.zip --member results.xml \
+  --archive-sha256 "$ZIP_SHA256" --original-xml-sha256 "$XML_SHA256" --output prepared.xml
+```
 
 **For a downloaded CI artifact**, choose the original report-only ZIP under
 **Initial results** or **Rerun results**, then select one report by its path. A ZIP
@@ -225,22 +1204,95 @@ files are excluded. Choosing another report, even one with identical contents,
 requires a new confirmation. Keep the ZIP for provenance. Only normalized results
 are included in the prepared manifest.
 
+**To use the example job summary** with several reports in the ZIP, choose
+**Find initial XML by GitHub job summary** and paste all the **ScopeProof inputs**
+lines together. Check the matching paths and select the job’s report. For
+a single report or an older summary, select the XML first and choose
+**Use GitHub job summary** for that upload. The workbench checks the reported PR
+head against the review, the attempt URL against the repository and the ZIP
+digest against the uploaded bytes. The **JUnit XML SHA-256** line checks the
+selected XML inside the ZIP before any local preparation of opaque IDs.
+A mismatch stops confirmation and leaves draft test mappings available.
+If the commit, ZIP and attempt fields match, the workbench lists XML paths
+with the pasted digest. Check the path against the job before switching files.
+Older three- and four-line summaries lack the XML check. Verify the selected
+member separately, especially when several reports share an archive.
+
+The preview and decision draft show the uploaded ZIP hash separately from
+the selected report hash. A reported artifact ID comes from the pasted
+summary. A live listing for a different run in this repository that contains
+the same ID stops confirmation, as does a conflicting digest or size on the
+inspected run. Check the job and ZIP even if a different
+artifact matches. Missing or expired entries cannot confirm the ID.
+The decision draft and HTML keep that warning. If GitHub supplies no
+digest for the reported ID, check any attempt suggested by its name against
+the cited job. A name alone cannot establish which attempt produced the ZIP.
+Changing the ID keeps draft mappings and requires fresh confirmation. The pasted ID
+stays out of the manifest. Even offline, summaries that share an artifact ID
+must agree on the run and ZIP digest. They can identify separate reports
+inside that archive.
+
+For parallel jobs, paste each job’s link in the
+**numbered job URL** field beside its summary. The repository, run and attempt
+must match the summary. A job link alone cannot establish which ZIP it produced.
+Check the selected report and checkout before confirming the source and test
+mappings. These local checks make no GitHub request and cannot authenticate
+the summary or establish that a test ran. Changing the job or attempt requires
+fresh confirmation.
+
 To check a ZIP locally, open **ZIP and report fingerprints** and enter the expected
-SHA-256 from the original artifact record. A mismatch stops preparation. When
-inspected GitHub metadata contains a matching digest, the workbench identifies
+SHA-256 from the original artifact record. A mismatch stops preparation.
+Replacing the file keeps this check active for the attempt. Clear the digest
+if you intend to use a plain report instead. When inspected GitHub metadata
+contains a matching digest, the workbench identifies
 the run and matching unexpired artifacts. A match covers the archive bytes only.
-If a report cites another GitHub run, check the warning and compare both sources
-before confirming. Verify the individual attempt and tested commit independently. Replicating the file
-names or using a newly compressed ZIP does not reproduce the original archive.
+If all live digests are available and none matches, the shortcut to copy the run
+is unavailable. Citing that run manually carries a warning into your decision
+draft. Recheck the original download. Missing or incomplete listings cannot
+establish a mismatch.
+
+Check the warning if the report cites another run or attempt, or if a matching
+artifact uses the example's name pattern (such as `junit-77-attempt-1`) with
+a different run or attempt. A conflicting name pauses **Copy run** for this ZIP.
+If all matching names point to one earlier attempt in the inspected run, open
+the suggested attempt to check the original job summary. You can still enter
+the source manually. Confirm the tested commit separately. Matching names
+alone cannot establish provenance.
+
+For an open PR, inspection shows the GitHub test merge alongside the workflow
+head when GitHub reports the same distinct test merge before and after the
+lookup. A matching ZIP whose name includes that full merge SHA also pauses
+**Copy run**. The merge can change over time. Check the original job checkout
+before using any report, even if its name includes the PR head.
+
+When GitHub returns contradictory artifact metadata, **Copy run** pauses
+for ZIPs. Enter the source manually after checking the job. A ZIP citing
+that run carries a warning into the decision draft and HTML. An unavailable
+listing alone does not establish a conflict.
+
+Recompressing a report can change the ZIP digest. If the inspected metadata
+raises a ZIP source warning, keep the downloaded HTML snapshot or comparison.
+It records the warning, ZIP digest and lookup time. The manifest and comparison
+JSON omit that inspection. Rebuilding from those files alone cannot reproduce it.
 
 On a live public PR, an explicit GitHub refresh can preview up to 20 matching runs and
-up to 20 artifacts for a run. This is also available when adding a rerun or
-filling a missing attempt in a saved comparison. With a JUnit report selected, inspect the matching
+up to 20 artifacts for a run. Check the reported ZIP size and name hint before
+downloading. If several live artifacts share a ZIP digest, compare their job
+summaries before counting separate executions. When you upload that ZIP,
+the matching artifact IDs and warning follow the confirmed input into the
+decision draft and HTML handoff. The name alone cannot assign an attempt. These checks are available when adding a rerun or filling a missing
+attempt in a saved comparison. With a JUnit report selected, inspect the matching
 attempt and use **Copy run** to fill in its run ID, attempt number and URL for the
 initial results or rerun. This clears the tested commit field. Verify the checkout
 used by that attempt before entering the SHA. The attempt view does not download archives, authenticate
 the supplied files, or infer the tested commit. If GitHub is unavailable, use local
 files with their original source references. A changed PR requires a new review.
+
+For a local JUnit report, paste the exact GitHub Actions attempt URL from the
+job summary and select **Fill from URL**. This copies only the run ID and attempt
+number for the reviewed repository and clears the tested commit. Check the
+checkout SHA separately, enter it and confirm the mappings. No GitHub request
+is made by this shortcut.
 
 ### Published and development packages
 
@@ -338,6 +1390,16 @@ v0.2.9 also shows **CI follow-up** in the workbench and snapshot. It lists
 tests with a failure, explicit skip, stale result, or unknown result, along with the mapped criteria,
 reason, and cited runs. Criteria without a supplied test mapping are listed separately. Passing tests
 remain visible under their criteria.
+
+In development builds, **Attempts to inspect** lists the reports behind missing
+attempt and repeated source warnings. Each row shows the tests the report
+mentions, their outcomes and the mapped requirements. When a test has a pass
+or failure, **Why** also counts other reports that explicitly skipped that test
+on the reviewed commit. In the workbench, choose **Inspect CI criterion** and
+follow the links for **Other skipped reports** to investigate those skips.
+Only the runs supporting the effective result appear in **CI runs**.
+Empty reports identify no tests.
+
 On narrow screens, each snapshot table scrolls horizontally within the report. Focus the table
 region to scroll it with the keyboard.
 
@@ -406,6 +1468,236 @@ Omit the format flag for the standard HTML comparison. The same review ID,
 tested commit and confirmed criteria revision are required. Original manifest
 files are unnecessary when the comparison file is supplied.
 
+#### Recheck a saved run in development
+
+Open the manifest or saved comparison and select **Check saved run reports**.
+With two inputs, select **Previous input** to inspect an earlier report against
+its own outcomes and mappings. This inspection stays in the workbench. Only
+checks of **Current input** can attach report hashes to exports or decision
+notes. Switching inputs clears selected reports and expected hashes.
+Match the saved report ID, requirements, commit and job to the original results.
+The table shows which source links need correction before a report can be checked.
+Choose the runs to check, then attach XML, single-run JSON or the original
+report-only ZIP for each run. Select the exact member and enter **Prior ZIP
+SHA-256** from the CI provider if available. For a numbered GitHub attempt
+or job, **Check GitHub job summary** accepts all five **ScopeProof inputs**
+lines from the example workflow. It checks both digests and shows the reported
+artifact ID locally. Confirm the producing job separately.
+
+If you prepared the results locally and now have the original JUnit file, choose
+**Rebuild XML with original names** or **Rebuild opaque XML** according to how
+the saved tests were named. **Use JUnit preparation receipt** sets this mode
+and checks all recorded hashes from a single paste of the JSON receipt. Any
+manual hashes and GitHub summary must agree with it. Without a receipt, use
+**Prior original XML SHA-256** to check the original bytes separately.
+Leave rebuilding off when attaching an already prepared file.
+While that run stays selected, changing the file or ZIP member retains the
+expected hashes. If the original XML differs, check the matching paths shown
+for that archive. Rebuilding requires a fresh choice for each member. To
+switch to a prepared report, clear any original-file hashes you no longer
+intend to check.
+HTML includes the checked report hash. ZIP hashes, paths and original XML
+digests for rebuilt reports stay in the workbench. When checked reports come
+from the same ZIP, the workbench and HTML flag the affected report rows.
+Compare them with the original jobs before counting separate attempts.
+Copy **Report SHA-256** from the earlier HTML
+if available. A mismatch pauses CI downloads until you correct the selection
+or clear the check. After the selected files match, **Inspect saved test
+declarations** uses names from the open XML to find cited test source, including
+Python functions behind parameterized cases. The exact name hints stay in
+memory. The check cannot change saved results or test links.
+
+To find the saved run ID from the CLI, list the current input for one requirement.
+
+```sh
+scopeproof list-ci-runs REVIEW_ID --saved-comparison ./handoff/pair.json \
+  --criterion AC-01 --storage-dir ./reviews
+```
+
+Omit `--criterion` for all runs. You can also supply a current manifest and
+optionally `--previous-manifest` in place of `--saved-comparison`. Listing
+reads no report files. It identifies source problems and counts supplied tests,
+including skips. Use the exact run ID and report hash to check the file.
+
+```sh
+scopeproof check-ci-report REVIEW_ID --saved-comparison ./handoff/pair.json \
+  --run-id 88/attempts/2 --report ./results.xml \
+  --report-sha256 REPORT_DIGEST --storage-dir ./reviews
+```
+
+Add `--input previous` to **both** commands to find and check an earlier
+report. The default is `--input current`. Even if the same run ID appears in
+both inputs, the selected input supplies its own outcomes and mapping positions.
+A match with an earlier report leaves the current results and decision unchanged.
+
+A current manifest can replace `--saved-comparison ./handoff/pair.json`. Add
+`--previous-manifest previous.json` to make both inputs available. If they disagree on
+the run, attempt or tested commit for the same GitHub job, resolve that
+conflict before rechecking its report. Other jobs remain available. Without
+prior digests, only normalized test identities and outcomes are compared.
+If results differ, the CLI and workbench show the saved and attached outcomes
+side by side. **AC-01 #2** means the second test under AC-01 in the saved
+manifest. In HTML with report fingerprints, find this position beside the test
+in a snapshot or under **Current criteria** in the comparison table. Positions
+refer to that manifest only. In the workbench, use **Mapping position**
+in the preparation preview, criterion inspector, queue or acceptance draft.
+In a comparison, look at the row for the correct input. Positions can change
+between inputs. An XML case number refers to the attached file.
+Full test IDs determine the match, even after reordering. Extra cases cannot
+supply new mappings. An error and a failure both count as failed. Exit 0 means agreement, 1 means a
+difference and 2 means invalid input. Even exact agreement can include failed
+or skipped tests. Verify the job and tested commit separately. The command
+leaves the review and reports unchanged.
+
+Add `--check-junit-wording` to check readable JUnit names against the confirmed
+requirements for this run. The command lists saved mapping positions and
+reasons without printing the names. It skips this check for mismatches, JSON
+and reports without readable names. A warning does not change the exit code.
+Short or unrelated titles can leave a conflict undetected. Inspect the assertion
+and the original job even when no warnings appear.
+
+To check a report inside its original ZIP, replace the report argument with
+`--report artifact.zip --member tests/results.xml --archive-sha256 ZIP_DIGEST`.
+Supply the GitHub artifact digest with or without its `sha256:` prefix. The
+archive and selected report have separate hashes. To reproduce a local
+`prepare-junit-report` from the original XML or ZIP, add `--rebuild-report`
+for original names or `--opaque-ids` for pseudonyms. ScopeProof then
+rebuilds the prepared XML in memory and checks its hash against the prior
+report hash. To check the original bytes too, supply `--original-xml-sha256`
+with `original_xml_sha256` from the preparation receipt. Changes to discarded
+output can leave the rebuilt XML unchanged. Omit both options when supplying
+the already prepared XML.
+
+If you kept the JSON from `prepare-junit-report --show-fingerprints`, use
+`--preparation-receipt receipt.json` in place of the rebuild flags and manual
+digests. It reproduces the naming mode and compares both XML hashes. A ZIP
+receipt also requires the original ZIP and `--member`. The receipt contains
+no job or commit identity. Check these separately.
+
+For a saved GitHub attempt or numbered job, save the five **ScopeProof inputs**
+lines from the example workflow as UTF-8 text. Add `--job-summary inputs.txt`
+to the ZIP command with `--member`. This checks the repository, PR head, run
+and attempt, then compares both ZIP and original XML digests. Additional digest
+arguments must agree. When rebuilding, `--report-sha256` still refers to
+the rebuilt XML. Verify the reported artifact ID against the producing job
+yourself, especially for parallel jobs sharing one attempt.
+
+To include these fingerprints in a new HTML snapshot or comparison, add
+`--run-report 88/attempts/2 ./results.xml` to `ci-snapshot`. Repeat for up to
+five distinct runs in the current manifest. Each file must match all saved
+results for its run. HTML reports the hash of the file you supply now. Check
+it against the earlier HTML before treating it as the same file.
+
+#### Compare supplied assignments offline in development
+
+To inspect a test that may have moved, attach the JSON reports that declared
+its links. This works with a single prepared manifest, two manifests or a saved
+comparison. Reattach a mapping template separately if you used one.
+
+```sh
+scopeproof ci-snapshot REVIEW_ID --saved-comparison ./handoff/pair.json \
+  --link-report ./first.json --link-report ./rerun.json \
+  --mapping-template ./earlier-manifest.json \
+  --format grouped-html --storage-dir ./reviews --output ./handoff/links.html
+```
+
+Each of up to five reports must match a separate current run, including the
+tested commit, run ID, URL and every reported outcome. JUnit XML has no
+declared links. A template contributes only mappings. Only differences from
+sources you supply appear in HTML. The check cannot establish which files
+were originally uploaded or whether the tests actually ran. The saved review
+and JSON remain unchanged.
+
+#### Check a decision note offline in development
+
+Use `check-ci-note` to compare an exported pair against the latest acceptance
+or revocation in the saved review's current criteria revision.
+
+```sh
+scopeproof check-ci-note REVIEW_ID --saved-comparison ./handoff/pair.json --storage-dir ./reviews
+```
+
+You can also supply `./current-manifest.json` and, for two inputs,
+`--previous-manifest ./previous-manifest.json`. The command checks the reviewed
+commit, criteria revision, criteria fingerprint and original file bytes in order.
+If the note includes a changed links fingerprint, supply the same files that
+declared those links with the [link comparison options](#compare-supplied-assignments-offline-in-development).
+A matching prepared manifest alone cannot reproduce that fingerprint. Even a
+formatting change to an original report can change its hash. Earlier notes
+without changed links still work with their original manifests.
+The command prints a local comparison without copying the reviewer note or writing a report.
+To find which decision cited the files, add `--all-decisions`. Each line shows
+the event number, criteria revision, recorded time, decision and comparison.
+The most recently appended decision appears first and determines the exit code,
+even when only an older acceptance matches. To check that older event on its
+own, use `--decision-event N` with its number from this list or **Resolution history**.
+By default both options cover only final decisions in the active criteria revision.
+The output labels the recorded action and whether a later decision superseded it.
+In older reviews a criterion decision could follow final acceptance without
+a revocation. **Resolution history** shows the original event numbers on
+both sides, even when filtered. The workbench and readable reports flag
+this order beside an active acceptance. The fingerprint check shows the
+later event on the affected decision line, even when both files match.
+Check that decision before relying on the acceptance.
+A false flag counts as a revocation only when the previous final decision in
+that revision recorded acceptance. Otherwise the output describes the flag itself.
+The default never falls back to an earlier acceptance if a revocation lacks hashes.
+Exit code 0 means the editable fingerprints match. Code 1 means the identifiers
+differ or the requested decision lacks a usable reference. Code 2 means the command
+or inputs were invalid. A match cannot establish that tests ran or that the review
+is currently accepted. Matching lines flag reported failures, conflicting
+results, earlier failures without a current retest and changes attributed to
+the same GitHub job. They identify requirements that lost a test mapping,
+even if another requirement still cites that test. They also flag disputed
+sources, incomplete attempt history, skips alongside passes, and missing
+results for mapped tests on the reviewed commit.
+Inspect the original files for details. These warnings omit test names and
+leave the exit code unchanged.
+
+#### Trace a decision across revisions
+
+Run `scopeproof decision-history REVIEW_ID` to inspect recorded decisions
+without the original CI files. Use `--criterion AC-01` to follow an ID even
+after removal, or `--final-only` to see review-level decisions. **Final action**
+distinguishes revocation from a false flag with no preceding acceptance in
+that revision. **CI inputs to locate** describes the files cited by a complete
+fingerprint paragraph, including original mapping sources when needed.
+Check **CI reference check** for mismatches before comparing files. A file
+list alone cannot establish that those files exist or agree with the note.
+To inspect one event, add
+`--decision-event N --expected-state-fingerprint HASH` to the unfiltered command
+using its original number and the listing's `state_fingerprint`. List again if
+the saved review changes.
+
+The JSON keeps timestamps, revision numbers, comparison warnings and referenced
+IDs including JUnit import IDs. It omits reviewer names, full notes, evidence
+URLs and test bodies. Treat it as local review material. A recorded decision
+cannot prove execution.
+
+To check an earlier final decision, run `decision-history` with `--final-only`.
+Use the event's `history_position`, `event_number` and the same listing's
+`state_fingerprint`. A missing history position means no eligible retained
+analysis was located. Use the original files or their saved comparison.
+
+```sh
+scopeproof check-ci-note "$REVIEW_ID" --saved-comparison ./handoff/pair.json \
+  --history-position "$POSITION" --decision-event "$EVENT" \
+  --expected-state-fingerprint "$STATE_FINGERPRINT"
+```
+
+ScopeProof checks the files against that confirmed revision and retained
+commit. A match means the editable identifiers agree. It cannot establish
+which checkout the reviewer saw, whether tests ran or whether the current
+revision is accepted.
+
+After a match, choose **Inspect historical CI positions** in the workbench.
+Offline, add `--criterion AC-01` to `check-ci-note` with the event number and
+saved-state fingerprint. Keep `--history-position` for a retained revision.
+The view lists each mapped position and its results in report order, including
+skips alongside passes. For two inputs, follow the same identifier to its
+position in the second file. An equal position alone cannot establish a
+retest. Test names and run URLs stay out of this view.
+
 #### Compare from the workbench
 
 In v0.2.9, open **CI status by criterion** for the reviewed build
@@ -427,6 +1719,14 @@ record is absent on that side. A changed assertion can retain the effective resu
 by another run. Choose **Download CI comparison**
 to open the complete HTML report offline. The report includes both source assertions
 and the recorded acceptance state, with the same boundaries as the CLI comparison.
+
+In the development workbench, **Decisions to recheck** compares both supplied results
+for each flagged acceptance or manual verification. Follow **Recheck AC-01** for
+the corresponding queue card when AC-01 is listed. The grouped HTML comparison
+includes the same test changes. A shared test can lose one requirement link while
+retaining others. A pass can also remain visible when a replacement report shows
+only a skip for a previously executed test on the same attempt. Inspect the cited
+jobs before deciding whether the earlier decision still holds.
 
 Replacing or removing either input, changing reviews or leaving comparison mode expires
 older downloads. The configured current file is checked again when downloading. Pending

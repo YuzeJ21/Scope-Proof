@@ -13,7 +13,7 @@ Pages workflow.
 These engineering outcomes do not create customer validation. Stage 3 is dormant and gated.
 The owner is not pursuing personal testing or qualifying participant reviews.
 
-## Current priorities — 2026-12-23
+## Current priorities — 2026-12-26
 
 | Area | Verified scope | Next decision or check |
 | --- | --- | --- |
@@ -21,10 +21,10 @@ The owner is not pursuing personal testing or qualifying participant reviews.
 | GitHub candidate | [Draft #317](https://github.com/YuzeJ21/Scope-Proof/pull/317) at `de7b830` builds on [#316](https://github.com/YuzeJ21/Scope-Proof/pull/316). [CI](https://github.com/YuzeJ21/Scope-Proof/actions/runs/49728880018) passed all six jobs on merge candidate `0201f85`, including 41 packaged browser tests. | These results cover the two-input review. Keep later local changes separate until their own browser checks pass. |
 | Local workbench | The installed development wheel at `22972c0` passed a constructed [five-attempt review](docs/evaluation-guide.md#prepare-a-comparison-from-separate-results-in-development) in Streamlit AppTest. After correcting a duplicate URL and disputed mappings, three earlier downloads stayed expired. The CLI and workbench produced identical grouped HTML, including after reopening. Saved review and comparison bytes stayed unchanged. | Repeat the five-attempt review in a supported browser. Check edited mappings, revoked downloads and grouped decisions. |
 | Missing attempts | In Streamlit AppTest, the installed wheel at `4f82103` rejected attempt 4 for a gap between 1 and 3. After confirmation, attempt 2 from a constructed ZIP exposed a pass/fail conflict. The result stayed **Unknown** and final acceptance stayed **No**. The reopened workbench and CLI produced identical grouped HTML. | Verify the missing-attempt upload and expiry of the previous downloads in a supported browser. |
-| Acceptance and CI | In installed Streamlit AppTest at `8177c1e`, an empty numbered report qualified a pass. Reopening a shortened history flagged the affected accepted requirement for recheck. The CLI and workbench produced identical grouped HTML. Opening an acceptance note kept the earlier warning visible. Both downloads stayed expired after reattachment. The constructed review stayed unchanged with final acceptance **No**. Further AppTest and export checks showed that reusing a source link across numbered attempts flags the affected requirement after reopening and preserves the saved decision. | In a supported browser, check the warning beside the note, the Verification link and download expiry after reattaching the file. |
-| Source attribution | In Streamlit AppTest, the installed development wheel from `c2bd574` loaded public PR #317 at `de7b830` without confirming criteria or starting analysis. The client matched [run 49728880018](https://github.com/YuzeJ21/Scope-Proof/actions/runs/49728880018) to the head. Its artifact exceeded the 4 MiB ZIP limit. Fixture checks warn when a report cites a different run or attempt even if the ZIP matches. | Verify a report-only ZIP from an identified attempt within the upload limit. Confirm the tested commit separately. |
+| Acceptance and CI | In constructed reviews with the installed development wheel at `9c5c84f`, Streamlit AppTest flagged insufficient verification beside recorded acceptance and paused fingerprint comparisons when a CI file was rejected. Reanalysis downloads expired together on a storage conflict or draft. The [offline CLI](docs/evaluation-guide.md#check-a-decision-note-offline-in-development) matched the grouped workbench report byte for byte, distinguished reversed inputs and checked decision history without changing the saved record. | Verify draft recovery after a failed save, correcting a rejected upload and download expiry in a supported browser. |
+| Source attribution | In Streamlit AppTest, the installed development wheel from `c2bd574` loaded public PR #317 at `de7b830` without confirming criteria or starting analysis. The client matched [run 49728880018](https://github.com/YuzeJ21/Scope-Proof/actions/runs/49728880018) to the head. Its artifact exceeded the 4 MiB ZIP limit. With constructed ZIPs, the installed wheel at `5687f82` checked [job summaries](docs/evaluation-guide.md#prepare-a-comparison-from-separate-results-in-development) and numbered job links. The CLI kept a pass/fail conflict **Unknown**. Streamlit AppTest refreshed a [decision draft](docs/evaluation-guide.md#inspect-ci-while-writing-an-acceptance-note-in-development) with historical GitHub metadata and retained the conflicting attempt hint. | Verify a public ZIP from the [report-only example](examples/github-actions/junit-report.yml) or an equivalent attempt within the limit. Confirm the tested commit separately. Check draft refresh and download expiry in a supported browser. |
 | Owner pilot | The hosted pilot tests exercised restart and recovery using constructed data. | The Mac still needs persistent installation, an owner-controlled TLS choice and an encrypted off-machine recovery destination. |
-| Retrieval | R-003 criteria are confirmed. The proposed 2,116 labels are separate. | Await owner approval of those labels before scoring. Preserve the frozen thresholds. |
+| Retrieval | The workbench locates omitted implementation lines even when tests or documentation cite the name. Names cited in documentation or contracts also stay searchable in supported test files inspected during analysis. Lookup prioritizes whole identifiers and exact Python test declarations. In Python, JavaScript and TypeScript it can suggest a camelCase call or declaration with the same ordered words for either missing source type. An exact test citation still allows a separate implementation suggestion, including simple PascalCase classes in all three languages and JavaScript or TypeScript components declared with a function body or a function binding, including simple TypeScript annotations such as `React.FC<Props>` or `(id: string) => void` and generic functions and arrows with simple constraints such as `T extends Models.Order`. For Go implementations, lookup can suggest matching function and method names when the body starts on the same line. Names found only in recognized comments remain searchable, including inline JavaScript and TypeScript block comments. For plain-language requirements, a citation in one source type leaves the other searchable when the analysis inspected it. A last-resort suggestion can explain a singular or plural spelling (such as category and categories) when the same line also matches a separate word exactly. For simple JavaScript and TypeScript tests, a title or disabled declaration can prompt a search for both the implementation and an assertion. Reports flag these matches and comment-only test mentions even when implementation candidates are missing. These reading suggestions leave the eight-candidate limit and gate unchanged. R-003 criteria are confirmed. The proposed 2,116 labels are separate. | Await owner approval of those labels before scoring. Preserve the frozen thresholds. |
 
 ### Product focus
 
@@ -37,25 +37,199 @@ where a passing result still leaves an evidence gap.
 
 [CircleCI](https://circleci.com/docs/api/v2/index.html) tracks tests with different
 outcomes on the same commit. The local workbench now cites both sides of these
-disagreements even when a replacement file drops an earlier failure. Supplied
-reports alone cannot establish why a result changed.
+disagreements even when a replacement file drops an earlier failure. The
+conflict filter shows the other input’s report rows and requirement links for
+the selected tests. Supplied reports alone cannot establish why a result changed.
 
-For conflicting results, the workbench and standalone snapshot label each
-cited run with its reported outcome. The result stays **Unknown**. Grouped
-comparisons flag accepted or manually verified requirements for recheck when
-their citations rely on missing results. If a replacement file ends earlier in
-the same numbered workflow, the comparison identifies omitted attempts and the
-requirements they covered, including explicit skips. A filled gap requires
+For conflicting results, the workbench, standalone snapshot and grouped
+comparison label each cited run with its reported outcome. The result stays
+**Unknown**. Grouped comparisons link skipped jobs separately. An earlier
+failure without a retest opens its own inspection view with the affected
+requirements and local decisions. Comparisons flag accepted or manually
+verified requirements for recheck when
+their citations rely on missing results. Explicit attempt numbers in GitHub job
+links count toward the history. The workbench and offline CI reports show the run,
+attempt and job identified by each GitHub link. Parallel jobs can share an attempt.
+Use one whole-attempt report or distinct job reports. Combining both leaves
+recovery of that attempt unconfirmed. A report's position never supplies a
+missing attempt number.
+When two inputs attribute different results for a test to the same GitHub job,
+reviewers can check both citations from either affected requirement, even
+when a parallel job makes the overall result look unchanged.
+The workbench and CLI can also check an original report against either input
+of a saved comparison. Historical checks use that input's test assignments
+and cannot supply current report fingerprints.
+A checked JUnit pass reporting zero assertions also flags the linked decisions
+for recheck, with run and test positions in the draft and offline reports.
+The workbench flags reports selected from identical ZIP uploads,
+including reports reattached to saved runs, even when their contents differ.
+The queue, decision draft and grouped HTML
+identify the affected requirements by report row, including skips that a
+separate pass can hide. Local reuse alone adds no ZIP hashes or paths to the
+HTML. The manifest retains only normalized results.
+When only the previous input reused a source link, comparisons retain that
+warning beside the affected requirements without flagging the current links.
+If a replacement file loses a middle or final
+attempt, the comparison identifies the requirements it covered, including
+explicit skips, even when a separate test run passed. A filled gap requires
 distinct reports with outcomes and retention of the original attempts for that
 workflow. The dashboard points reviewers to Verification before suggesting
 acceptance or a report download.
 
-When partial reports disagree about a test's requirement links, reviewers
-choose the intended assignments. A later rerun can omit a test, but a report
-that declares that test must retain every saved link to extend the comparison.
+In Criterion Review, **Plan this check** gives reviewers a local, copyable
+question for one open requirement. The plan preserves confirmed wording,
+the reviewed commit and missing evidence. Cited test lines remain separate
+from external observations and explicit human acceptance.
+Reviewers can choose a worksheet focus in the workbench or CLI to plan
+contrasting cases and record expectations separately from observations.
+A rate worksheet keeps one confirmed sentence intact while comparing
+synthetic counts around a threshold, a window change and a second scope.
+A worksheet can include CI rechecks by manifest hash and test position.
+Numbered report rows preserve skips, missing results and other commits.
+Conflicts and failures without a retest stay visible without adding test
+names or run links to that checklist or sending CI data to the assistant.
+When two confirmed versions differ only in a supported count limit, the queue
+and Markdown comparison suggest counts around both limits. A change from
+“at most 10” to “below 10” highlights 10 itself. For a single rate change,
+the worksheet compares counts, time windows or scopes without converting
+rates or generating live traffic. When the same action gains
+or loses a condition such as “only if approved”, reviewers can check both
+sides of the condition. For an edited condition, the comparison suggests
+cases that distinguish the earlier wording from the current one.
+For a single edit such as “can” to “cannot”, reviewers can compare the
+same action under both versions and check their observation method.
+Reviewers can copy an unrun worksheet with both revisions and separate
+expected results for each case. If only the required evidence level changes,
+the worksheet asks for current sources or observations at the new level.
+An E4 check still requires explicit human acceptance for the reviewed commit.
+For retained revisions the CLI offers the
+same check through `export-criteria-changes --worksheet AC-01`.
+The assistant still sees only the current wording in its request.
+If a check fails, the workbench and CLI can save the observation and request
+changes together. The failure remains in history after a later verification.
+An optional local assistant can select phrases in that requirement and suggest
+which test questions to consider. ScopeProof checks each quote and the current
+review context before showing questions. Reviewers can open a manual check
+directly for a condition, count, rate or prohibition outside the assistant’s
+quotes. Prohibition checks ask reviewers to validate their observation
+method with a safe control before interpreting an absent effect.
+The workbench keeps the exchange in the session. The [offline workflow](docs/evaluation-guide.md#work-through-the-reviewer-queue-in-development) uses
+`plan-check` for one current requirement. A reviewer can pin both the check
+and the next CLI decision to the same saved record fingerprint. The numbered
+question preview also supplies a reply hash to pin a worksheet selection.
 
-Reviewers can trace disputed tests to affected requirements, candidate references,
-missing evidence and the saved decision. The active decision form stays unchanged.
+The installed development wheel at `5e84c08` checked the [public test-reporter
+artifact](https://github.com/dorny/test-reporter/actions/runs/51689432390/artifacts/17810382930)
+against its GitHub digest. Direct import rejected path-like names. Opt-in
+[opaque preparation](docs/evaluation-guide.md#prepare-a-comparison-from-separate-results-in-development)
+retained 234 distinct reported passes in memory. No tested commit or requirement
+mapping was established. The workbench shows XML case positions separately for
+each open report and leaves opaque IDs to the reviewer.
+
+Reviewers can inspect [local JUnit suggestions](docs/evaluation-guide.md#prepare-a-comparison-from-separate-results-in-development)
+based on test names and confirmed wording. The saved JUnit import workflow
+also shows these suggestions by case ID. Reviewers can inspect matching
+declarations and fill an empty picker for a chosen requirement. Staging the
+cases and saving the import remain separate actions. Reviewers can move or
+unstage individual case links from a suite without dropping any reported results.
+For reruns or reused templates,
+an optional local classifier shows two similar saved examples when requirement
+wording alone gives no match. Conflicting HTTP statuses (including alternatives
+such as 200 or 403), numeric limits or exclusions, rate scopes and windows,
+edited examples and
+matching display names with different IDs can prevent a suggestion. For opposing states such as true and false or
+signed in and logged out, reviewers see which words prompted a check. Numbers cannot improve a match score.
+Before mapping tests, reviewers can filter suggestions by source match and
+inspect missing citations, ambiguous names, parameters and test markers.
+For Go reports, exact names can lead to several cited test functions.
+Reviewers can inspect each location and check visible skip calls against
+the original report before linking a requirement.
+For ambiguous names, both JUnit workflows highlight terms that distinguish
+the tied requirements without selecting a destination.
+They can choose individual cases within a requirement. A bulk assignment
+shows which suggestions it would override. Reviewers can check citations and
+wording against their chosen destination before assigning a subset.
+After assignment, the workbench flags conflicting wording on draft and reused
+JUnit links for inspection, including when every test already has a link.
+The queue and acceptance draft keep the affected links visible even when all
+mapped tests pass. When a checked JUnit name matches a marked declaration
+cited for its assigned requirement, the queue points to the source line and
+the draft flags the requirement. These checks stay in the session.
+For pytest-style parameter cases, the mapping table flags a pass for a different
+case and keeps a failed or skipped case visible with its own reported results.
+The confirmation preview, verification plan, queue and decision draft show
+which requirements cite a matching declaration at the reviewed commit.
+They distinguish a missing match from an unchecked name and flag declarations
+cited only for another requirement.
+The queue, dispute panel and decision draft use the original name match from
+a confirmed or reattached report. They distinguish a match on a Python function
+from an exact case title and flag the weaker match available from a saved label.
+Outcomes do not influence the matches. The reviewer chooses new and disputed
+assignments. A later rerun can omit a test, but a report that declares that
+test must retain every saved link to extend the comparison.
+
+The development [reviewer queue](docs/evaluation-guide.md#work-through-the-reviewer-queue-in-development)
+groups blockers, evidence gaps and verification changes by requirement. It distinguishes
+unanswered requirements from recorded decisions that need another look.
+Active saved JUnit failures, errors and skips link to the affected requirement
+even without a new upload. The mapping preview, acceptance panel and readable
+handoffs flag unassigned cases and different outcomes under repeated labels
+within each JUnit report. The acceptance panel and HTML and Markdown exports
+also distinguish matching labels with different outcomes across active
+imports, including corrected and unassigned cases. The read-only
+`junit-imports --results` view lists the active outcomes and group IDs without
+including case names or reviewer notes. When a saved passing case reports
+zero assertions, the workbench and offline reports keep its case ID visible
+through reassignment. Older report warnings alone cannot identify the case.
+Saved comparisons show which reports have inconsistent counts and the reported
+outcomes of cases that changed assignments. The queue and Markdown handoff
+distinguish newly linked cases from those no longer linked to a prior decision.
+A removed failure does not establish a passing retest.
+A saved contradiction stays visible alongside passing CI. New comparisons use
+fingerprints to flag changes to recorded contradictions and missing evidence
+for previously decided requirements. Removing a note from a finding cannot
+establish that the underlying concern was resolved. Reviewers can inspect
+local decision history while investigating a dispute or focusing on a
+requirement in an acceptance or revocation draft. The CI snapshot excludes
+the decision notes. The full history can be narrowed to final decisions, a
+criterion across revisions (including removed IDs), or a specific event number.
+Comparisons still refer to the original history. The read-only
+`decision-history` CLI exposes the same filters across revisions without note
+text and requires a matching saved-state fingerprint for event lookup.
+A complete CI reference identifies which original files and mapping
+sources to locate without copying their identifiers into this listing.
+For a known retained revision, `check-ci-note` can compare the original
+CI inputs with a specific historical decision using the same fingerprint.
+In offline HTML, current decisions link directly to their recorded events. HTML and Markdown compare each decision
+with the preceding event for the same target and criteria revision. Prior events
+identify their replacement or the last decision for that target in the revision,
+using recorded order even when timestamps disagree. When an earlier decision
+has a known revision, the workbench and readable reports flag
+changed wording, priority, evidence requirements or a missing ID against the
+confirmed revision. When only the order changed, prior final decisions show the
+first position that moved and explain why the criteria fingerprint changed.
+If only the source text changed, history distinguishes that edit from a
+change to the confirmed criteria without exposing the previous source text.
+Draft notes identify the current source locations of cited candidate IDs.
+After saving, history and readable reports keep missing candidate and
+requirement IDs visible for decisions in the active revision. Where both
+analyses are available, they also retain warnings about a reused candidate
+ID or JUnit case position against the preceding retained revision. The
+comparison stays with the decision when a later revision becomes current.
+For IDs mentioned in earlier notes, history flags missing citations and changes
+in the retained analyses without reproducing old source lines.
+No decision transfers to a reused ID. Reviewers
+can add the reviewed commit and fingerprints of the confirmed criteria and CI
+inputs to a decision note before saving. When two consecutive final decisions
+include these fingerprints, history shows which identifiers changed. It also
+flags an omitted or unreadable paragraph and differences from the active review.
+For prior decisions with a retained confirmed revision, history checks the
+cited criteria fingerprint against that revision without inferring a checkout.
+The workbench identifies which file
+from a pair was reattached and warns when the previous and current reports
+are reversed. The [note workflow](docs/evaluation-guide.md#inspect-ci-while-writing-an-acceptance-note-in-development)
+keeps the uploaded files out of review history. Grouped CI reports keep
+reviewer names and notes private.
 
 Earlier failures without a current result are distinguished from contradictory
 results. The dashboard and comparison reports identify skipped tests, missing
@@ -66,20 +240,73 @@ reusable pairs and exports the same grouped report. Adding a rerun still
 requires explicit source and mapping confirmation in the workbench.
 
 CI comparisons flag a lost requirement link even if the test remains mapped to
-another requirement. Saved review comparisons show changes in active JUnit assignments
-within each artifact. A separate summary identifies changes to recorded runtime
-observations and the explicit IDs linked to decisions. These comparisons leave
-human decisions and gate results unchanged.
+another requirement. Reviewers can filter either input for unique links, see
+where the same test remains mapped and trace it into a decision draft.
+During preparation, the queue and decision draft identify
+links changed from a supplied report or template. The prepared HTML retains
+the original links and source fingerprints alongside the selected links. Keep
+it with the JSON to see when a failed test moved to another requirement.
+Reviewers can [reattach the reports that declared those links](docs/evaluation-guide.md#compare-supplied-assignments-offline-in-development)
+in the workbench or CLI. Decision notes can include a fingerprint of the
+changed links. A matching manifest alone cannot verify that fingerprint.
+
+The workbench and `list-ci-runs` identify the report IDs associated with each
+requirement and flag disputed job sources before upload.
+The workbench and CLI can [recheck a saved run](docs/evaluation-guide.md#recheck-a-saved-run-in-development)
+against an XML or JSON report, including one selected inside a report-only ZIP.
+They compare each test ID and outcome separately from prior report and archive
+hashes. Reviewers can rebuild JUnit reports in memory with original names or
+opaque IDs and check the original digest separately from the prepared report.
+For a numbered GitHub attempt, the five example summary fields bind both file
+checks to the saved source. Reviewers still verify the producing job.
+Reattached reports restore file types and report fingerprints in HTML.
+When outcomes disagree, the workbench and CLI identify the affected saved
+mappings. The reviewer queue flags those requirements until the source check
+is resolved or cleared. It identifies a report, original XML or ZIP hash
+mismatch separately, even when all outcomes match.
+For matching JUnit files the CLI can optionally flag
+conflicting wording by saved mapping position. HTML with report fingerprints
+shows these positions without carrying the local wording checks.
+Saved results, decisions and gates remain unchanged.
+The workbench does not save the uploaded reports or ZIP paths.
+
+Saved review comparisons show changes in active JUnit assignments, runtime
+observations and the IDs linked to decisions. When a previously active source
+reference changes or becomes inactive, the queue and Markdown comparison flag
+the affected prior decision. Older records with unknown reference history do
+not trigger this reminder. When both reviews have a decision, a changed
+evidence link also prompts a recheck. The comparison distinguishes added,
+replaced and removed links from changes to recorded runtime observations.
+When both file inventories are available, the reviewer queue and Markdown
+report identify changed file assignments for each prior decision, even on
+the same commit. Editing a scope note alone does not trigger a recheck.
+These comparisons leave human decisions and gate results unchanged.
 
 Saved comparisons check candidate and JUnit commit identities on both sides
 and validate live GitHub links against the recorded source location. A change to
 the PR base prompts reviewers to revisit prior decisions even when the head
 stays the same. Older comparisons without a recorded base keep that fact unknown.
-At `17f2e92`, the installed CLI and Streamlit AppTest produced identical Markdown
-and JSON for a constructed base change and identical grouped HTML for an omitted
-CI attempt. Restoring the attempt expired both superseded downloads. The saved
-reviews stayed unchanged. The earlier CommonMark check at `929e452` preserved
-indentation changes and displayed embedded markup as text.
+The installed CLI and Streamlit AppTest matched on a constructed base change
+and an omitted CI attempt at `17f2e92`. At `d2fe263`, dropping one test from a
+retained attempt flagged the affected acceptance. Restoring the test in a second
+job cleared the warning and expired both old downloads. Grouped HTML and saved
+comparison files matched byte for byte across both tools, and the saved review
+stayed unchanged. The CommonMark check at `929e452` preserved indentation
+changes and displayed embedded markup as text.
+
+In the installed workbench at `d2fe263`, Streamlit AppTest refreshed a constructed
+PR with a new head. The issue link and revision stayed visible, and analysis
+required fresh confirmation. After a source change interrupted the issue lookup,
+switching PRs required explicit discard consent. Further edits invalidated that
+consent. A failed request without new source facts preserved the prior confirmation.
+
+The workbench checks the active review before fetching optional files. In
+AppTest, a changed head blocked acceptance and queued exports even when the
+file request failed. In the installed wheel at `7ccba2b`, a constructed PR base
+change showed both commit IDs. Loading matching source directly on the blocked
+review restored access without changing the saved record. Earlier downloads
+stayed expired, including those offered during the conflict. New JSON, HTML,
+Markdown and CSV reports matched the CLI byte for byte.
 
 AppTest verified that switching saved reviews clears evidence filters and
 selects the new review’s first unresolved blocker. New and edited requirements

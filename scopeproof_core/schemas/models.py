@@ -111,7 +111,7 @@ def require_verified_public_origin(
 
 
 _SHA256_PATTERN = re.compile(r"^[a-f0-9]{64}$")
-_EXACT_HEAD_PATTERN = r"^[a-f0-9]{40}$"
+EXACT_HEAD_PATTERN = r"^[a-f0-9]{40}$"
 MAX_JUNIT_IMPORTS_PER_REVIEW = 20
 MAX_JUNIT_MAPPING_CORRECTIONS_PER_REVIEW = 20
 MAX_JUNIT_IMPORT_EVENTS_PER_REVIEW = 40
@@ -1142,13 +1142,11 @@ class ReviewerSelectedReference(SelectableReferenceLine):
     @model_validator(mode="after")
     def require_derived_static_type_and_level(self) -> ReviewerSelectedReference:
         # Saved references retain the classification recorded when they were selected.
-        from scopeproof_core.retrieval.engine import is_legacy_test_documentation_path
+        from scopeproof_core.retrieval.engine import legacy_reference_type
 
-        if not (
-            self.evidence_type is EvidenceType.TEST
-            and self.evidence_level is EvidenceLevel.E2
-            and is_legacy_test_documentation_path(self.file_path)
-        ):
+        prior = legacy_reference_type(self.file_path)
+        prior_level = EvidenceLevel.E2 if prior is EvidenceType.TEST else EvidenceLevel.E1
+        if self.evidence_type is not prior or self.evidence_level is not prior_level:
             super().require_derived_static_type_and_level()
         return self
 
@@ -1387,6 +1385,12 @@ JUNIT_EVIDENCE_BOUNDARY_DESCRIPTION = (
 )
 
 
+ZERO_ASSERTIONS_WARNING = (
+    "A passing JUnit case reports zero assertions. Check what the case exercised and how "
+    "the runner counts assertions before relying on the pass."
+)
+
+
 class JUnitCaseResult(BaseModel):
     """One bounded result projection without raw XML or output bodies."""
 
@@ -1398,6 +1402,10 @@ class JUnitCaseResult(BaseModel):
     class_name: str | None = Field(default=None, max_length=512)
     test_name: str = Field(max_length=512)
     status: JUnitCaseStatus
+    # Absence means no retained marker, not that assertions ran.
+    zero_assertions_reported: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: value is False,
+    )
 
     @field_validator("suite_name", "test_name")
     @classmethod
@@ -1423,6 +1431,8 @@ class JUnitCaseResult(BaseModel):
 
     @model_validator(mode="after")
     def require_case_to_belong_to_suite(self) -> JUnitCaseResult:
+        if self.zero_assertions_reported and self.status is not JUnitCaseStatus.PASSED:
+            raise ValueError("A zero-assertion caution requires a passing case")
         if not self.test_case_id.startswith(f"{self.suite_id}-case-"):
             raise ValueError("JUnit test case ID must belong to its suite ID")
         return self
@@ -1500,7 +1510,7 @@ class JUnitEvidenceImport(BaseModel):
     import_id: LocalReviewId
     repository: str = Field(pattern=GITHUB_REPOSITORY_PATTERN)
     pr_number: int = Field(gt=0)
-    head_sha: str = Field(pattern=_EXACT_HEAD_PATTERN)
+    head_sha: str = Field(pattern=EXACT_HEAD_PATTERN)
     criteria_revision_number: Annotated[StrictInt, Field(gt=0)]
     confirmed_criteria_sha256: str
     criteria_source_provenance: CriteriaSourceProvenance
@@ -1552,6 +1562,10 @@ class JUnitEvidenceImport(BaseModel):
 
     @model_validator(mode="after")
     def validate_result_and_mapping_cross_references(self) -> JUnitEvidenceImport:
+        if ZERO_ASSERTIONS_WARNING not in self.parser_warnings and any(
+            case.zero_assertions_reported for case in self.test_cases
+        ):
+            raise ValueError("A marked JUnit pass requires the report assertion warning")
         case_ids = [item.test_case_id for item in self.test_cases]
         if case_ids != sorted(set(case_ids)):
             raise ValueError("JUnit test case IDs must be sorted and unique")
@@ -1610,7 +1624,7 @@ class JUnitImportWithdrawalEvent(BaseModel):
     review_id: LocalReviewId
     repository: str = Field(pattern=GITHUB_REPOSITORY_PATTERN)
     pr_number: StrictInt = Field(gt=0)
-    head_sha: str = Field(pattern=_EXACT_HEAD_PATTERN)
+    head_sha: str = Field(pattern=EXACT_HEAD_PATTERN)
     criteria_revision_number: StrictInt = Field(gt=0)
     confirmed_criteria_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     criteria_source_provenance: CriteriaSourceProvenance
@@ -1643,7 +1657,7 @@ class JUnitMappingCorrectionEvent(BaseModel):
     review_id: LocalReviewId
     repository: str = Field(pattern=GITHUB_REPOSITORY_PATTERN)
     pr_number: StrictInt = Field(gt=0)
-    head_sha: str = Field(pattern=_EXACT_HEAD_PATTERN)
+    head_sha: str = Field(pattern=EXACT_HEAD_PATTERN)
     criteria_revision_number: StrictInt = Field(gt=0)
     confirmed_criteria_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     criteria_source_provenance: CriteriaSourceProvenance
@@ -1739,7 +1753,7 @@ class JUnitImportMutationMetadata(BaseModel):
 
     review_id: LocalReviewId
     record: str = Field(min_length=1)
-    head_sha: str = Field(pattern=_EXACT_HEAD_PATTERN)
+    head_sha: str = Field(pattern=EXACT_HEAD_PATTERN)
     import_id: LocalReviewId
     artifact_sha256: str
     mapped_criterion_ids: list[str] = Field(min_length=1)
@@ -1788,6 +1802,18 @@ class Finding(BaseModel):
         return value
 
 
+def _validate_change_observation(record: HumanResolution | ResolutionEvent) -> None:
+    if record.change_observation_id is None:
+        return
+    if (
+        record.decision is not HumanDecision.CHANGE_REQUIRED
+        or not record.criterion_id or not record.comment.strip()
+        or record.runtime_evidence_id is not None or record.claimed_evidence_level is not None
+        or (isinstance(record, ResolutionEvent) and record.final_acceptance is not None)
+    ):
+        raise ValueError("A change observation requires a change request with a reviewer note.")
+
+
 class HumanResolution(BaseModel):
     criterion_id: str
     decision: HumanDecision
@@ -1797,9 +1823,26 @@ class HumanResolution(BaseModel):
     runtime_evidence_id: str | None = None
     reviewer: str = "Local reviewer"
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    change_observation_id: LocalReviewId | None = Field(
+        default=None, exclude_if=lambda link: link is None,
+    )
+
+    @property
+    def observation_id(self) -> str | None:
+        """Only runtime_evidence_id can support a manual verification."""
+        return self.change_observation_id or self.runtime_evidence_id
+
+    def matches_observation(self, item: RuntimeEvidence) -> bool:
+        expected = EvidenceLevel.E3 if self.change_observation_id else self.claimed_evidence_level
+        return (
+            self.observation_id is not None and self.observation_id == item.runtime_evidence_id
+            and self.criterion_id == item.criterion_id and self.reviewer == item.reviewer
+            and expected is item.evidence_level
+        )
 
     @model_validator(mode="after")
     def manual_verification_needs_level(self) -> HumanResolution:
+        _validate_change_observation(self)
         if (
             self.runtime_evidence_id is not None
             and self.decision is not HumanDecision.MANUALLY_VERIFIED
@@ -1856,6 +1899,9 @@ class ResolutionEvent(BaseModel):
     reviewer: str = "Local reviewer"
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
     criteria_revision_number: int = Field(default=0, ge=0)
+    change_observation_id: LocalReviewId | None = Field(
+        default=None, exclude_if=lambda link: link is None,
+    )
 
     @field_validator("event_id")
     @classmethod
@@ -1873,6 +1919,7 @@ class ResolutionEvent(BaseModel):
 
     @model_validator(mode="after")
     def validate_event_kind(self) -> ResolutionEvent:
+        _validate_change_observation(self)
         is_criterion_event = self.criterion_id is not None and self.decision is not None
         is_final_event = self.criterion_id is None and self.final_acceptance is not None
         if is_criterion_event == is_final_event:
@@ -2163,7 +2210,7 @@ class ReviewBundle(BaseModel):
                 )
             if (
                 self.review.input_origin is ReviewInputOrigin.LIVE_PUBLIC_GITHUB
-                and re.fullmatch(_EXACT_HEAD_PATTERN, reference.head_sha) is None
+                and re.fullmatch(EXACT_HEAD_PATTERN, reference.head_sha) is None
             ):
                 raise ValueError("live selected reference requires a full exact head SHA")
         decision_ids = [item.event_id for item in self.file_scope_decisions]
@@ -2368,20 +2415,12 @@ class ReviewBundle(BaseModel):
         if any(criterion_id not in known_criteria for criterion_id in resolution_ids):
             raise ValueError("resolution criterion IDs must reference known criteria")
         for resolution in self.resolutions:
-            if resolution.runtime_evidence_id is None:
+            if resolution.observation_id is None:
                 continue
-            runtime_item = runtime_by_id.get(resolution.runtime_evidence_id)
+            runtime_item = runtime_by_id.get(resolution.observation_id)
             if runtime_item is None:
                 raise ValueError("resolution runtime evidence ID must resolve")
-            if (
-                resolution.criterion_id,
-                resolution.reviewer,
-                resolution.claimed_evidence_level,
-            ) != (
-                runtime_item.criterion_id,
-                runtime_item.reviewer,
-                runtime_item.evidence_level,
-            ):
+            if not resolution.matches_observation(runtime_item):
                 raise ValueError(
                     "linked resolution must match runtime evidence criterion, "
                     "reviewer, and level"

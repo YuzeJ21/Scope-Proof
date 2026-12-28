@@ -8,9 +8,13 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, ConfigDict, Field
 
 from scopeproof_core.gates.validation import validated_review_bundle
-from scopeproof_core.reviews.lifecycle import FinalAcceptanceBlocker
+from scopeproof_core.reviews.lifecycle import (
+    FinalAcceptanceBlocker,
+    below_required_manual_verification_ids,
+)
 from scopeproof_core.schemas.models import (
     CriterionRetrievalDiagnostic,
+    EvidenceLevel,
     EvidenceSourceScope,
     EvidenceType,
     Finding,
@@ -72,6 +76,7 @@ class EvidenceStatus(StrEnum):
     NO_CANDIDATE = "no_candidate"
     ANALYSIS_INCOMPLETE = "analysis_incomplete"
     REVIEWER_VERIFIED = "reviewer_verified"
+    VERIFICATION_NEEDS_REVIEW = "verification_needs_review"
     REJECTED = "rejected"
 
 
@@ -125,12 +130,18 @@ def comparison_candidate_label(reference: EvidenceReference) -> str:
 
 
 def evidence_status_label(
-    finding: Finding, resolution: HumanResolution | None = None
+    finding: Finding,
+    resolution: HumanResolution | None = None,
+    *,
+    required: EvidenceLevel | None = None,
 ) -> EvidenceStatus:
     """Return the current presentation status without rewriting static evidence."""
 
     if resolution is not None:
         if resolution.decision is HumanDecision.MANUALLY_VERIFIED:
+            level = linked_verification_level(resolution)
+            if level is None or (required is not None and level.rank < required.rank):
+                return EvidenceStatus.VERIFICATION_NEEDS_REVIEW
             return EvidenceStatus.REVIEWER_VERIFIED
         if resolution.decision is HumanDecision.REJECTED_FINDING:
             return EvidenceStatus.REJECTED
@@ -161,6 +172,56 @@ def evidence_status_text(status: EvidenceStatus) -> str:
     return status.value.replace("_", " ").capitalize()
 
 
+def manual_verification_warnings(bundle: ReviewBundle) -> tuple[str, ...]:
+    """Qualify the recorded gate without applying new evidence or exposing runtime details."""
+    below = below_required_manual_verification_ids(bundle)
+    unlinked = sorted(
+        r.criterion_id for r in bundle.resolutions
+        if r.decision is HumanDecision.MANUALLY_VERIFIED and not r.runtime_evidence_id
+    )
+    messages = []
+    if below:
+        messages.append(
+            "Previously recorded manual verification is below the required evidence level for "
+            + ", ".join(below) + ". E4 requires explicit human acceptance for the reviewed commit."
+        )
+    if unlinked:
+        messages.append(
+            "Manual verification has no linked runtime record for " + ", ".join(unlinked)
+            + ". Reconfirm verification on the reviewed commit."
+        )
+    return tuple(messages)
+
+
+VERIFICATION_LOCK_GUIDANCE = "To replace recorded verification, revoke final acceptance first."
+
+
+def verification_recheck_action(required: EvidenceLevel, *, final_acceptance: bool) -> str:
+    """Existing acceptance locks the verification editor until an explicit revocation."""
+    action = (
+        VERIFICATION_LOCK_GUIDANCE if final_acceptance else
+        "Recheck the required level and link a current observation to reconfirm verification."
+    )
+    if required is EvidenceLevel.E4:
+        return "E4 requires explicit human acceptance for the reviewed commit. " + action
+    return action
+
+
+def linked_verification_level(resolution: HumanResolution | None) -> EvidenceLevel | None:
+    """Only current decisions linked to a validated runtime record supply a level."""
+    if resolution is None or resolution.runtime_evidence_id is None:
+        return None
+    return resolution.claimed_evidence_level
+
+
+def verification_level_label(level: EvidenceLevel | None, required: EvidenceLevel) -> str:
+    if level is None:
+        return ""
+    if level.rank < required.rank:
+        return f"{level.value} (below required {required.value})"
+    return level.value
+
+
 def criterion_coverage_rows(bundle: ReviewBundle) -> list[CriterionCoverageRow]:
     """Build stable presentation rows from a revalidated review bundle."""
 
@@ -186,7 +247,9 @@ def criterion_coverage_rows(bundle: ReviewBundle) -> list[CriterionCoverageRow]:
                 criterion_text=criterion.text,
                 source=_label(criterion.criterion_source.value),
                 priority=_label(criterion.priority.value),
-                evidence_status=evidence_status_label(finding, resolution),
+                evidence_status=evidence_status_label(
+                    finding, resolution, required=criterion.required_evidence_level
+                ),
                 evidence_types=evidence_types,
                 reviewer_decision=(
                     _label(resolution.decision.value) if resolution else "Unresolved"

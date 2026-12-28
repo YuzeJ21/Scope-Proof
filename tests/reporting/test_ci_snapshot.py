@@ -54,13 +54,52 @@ def _build(bundle, data, *, source="manual-upload"):
     )
 
 
+@pytest.mark.parametrize(("outcomes", "expected"), [
+    ({}, "No test outcomes"), ({"access": "skipped"}, "Only skips"),
+    ({"filter": "failed"}, ""), ({"filter": "passed", "access": "skipped"}, ""),
+    ({"filter": "passed"}, ""),
+])
+def test_snapshot_flags_inputs_without_a_pass_or_failure_on_this_commit(
+    state, manifest_data, outcomes, expected,
+):
+    from scopeproof_core.reporting.ci_comparison import export_ci_comparison_html
+    from scopeproof_core.reviews.ci_comparison import compare_ci_status
+
+    before = _build(state.bundle, manifest_data)
+    manifest_data["runs"][-1]["outcomes"] = outcomes
+    if outcomes == {"filter": "passed"}:
+        manifest_data["runs"].append(_run("retry", HEAD, filter="failed"))
+    current = _build(state.bundle, manifest_data)
+    comparison = compare_ci_status(state.bundle, before.manifest_payload, current.manifest_payload)
+    for report in (export_ci_status_snapshot_html(current), export_ci_comparison_html(comparison)):
+        for label in ("No test outcomes", "Only skips"):
+            message = f"{label} reported for the reviewed commit."
+            assert (f"Current input · {message}" in report) == (expected == label)
+            assert f"Previous input · {message}" not in report
+    reverse = compare_ci_status(state.bundle, current.manifest_payload, before.manifest_payload)
+    if expected:
+        from scopeproof_core.reviews.ci_status import outcome_gaps
+
+        assert outcome_gaps(HEAD, current.manifest, pending_rerun=True) == (
+            f"Baseline input · {expected} reported for the reviewed commit.",
+        )
+        assert f"Previous input · {expected} reported for the reviewed commit." in (
+            export_ci_comparison_html(reverse)
+        )
+
+
 def test_snapshot_includes_all_criteria_and_distinguishes_stale_skipped_missing(
     state, manifest_data,
 ):
     original = state.model_dump_json()
     acceptance_html = export_html(state)
+    manifest_data["expected_tests"]["AC-01"].append("old_skip")
+    manifest_data["runs"][0]["outcomes"]["old_skip"] = "skipped"
     snapshot = _build(state.bundle, manifest_data)
     rendered = export_ci_status_snapshot_html(snapshot)
+    assert "skipped only on a different build" in rendered
+    assert "Exact-build results conflict" not in rendered
+    assert snapshot.criteria[0].tests[-1].status == "unknown"
 
     assert "<title>ScopeProof CI Status Snapshot</title>" in rendered
     assert "Externally supplied CI results." in rendered
@@ -126,6 +165,90 @@ def test_offline_snapshot_has_a_deduplicated_ci_follow_up_with_cited_runs(state,
     assert '<a href="#ci-run-1">[1]</a>' in summary
     assert "<code>passed</code>" not in summary
     assert "<code>passed</code>" in details
+
+
+@pytest.mark.parametrize("retry_number", [2, 3])
+def test_uncited_jobs_show_their_actual_coordinates_and_separate_source_warnings(
+    state, manifest_data, retry_number,
+):
+    manifest_data["expected_tests"] = {"AC-01": ["filter"]}
+    base = f"https://github.com/{state.review.repository}/actions/runs/77/attempts"
+    first = _run("linux", HEAD, filter="skipped")
+    first["source_url"] = f"{base}/1/job/42"
+    retry = _run("retry", HEAD, filter="skipped")
+    retry["source_url"] = f"{base}/{retry_number}/job/42#step:2"
+    manifest_data["runs"] = [retry, _run("independent", HEAD, filter="passed"), first]
+    snapshot = _build(state.bundle, manifest_data)
+    before = snapshot.model_dump_json()
+    html = export_ci_status_snapshot_html(snapshot)
+    intro = html.split("<dl>")[0]
+    assert "Repeated source</strong> · Run 77 reuses GitHub Actions job 42" in intro
+    assert ("Incomplete attempt history" in intro) == (retry_number == 3)
+    assert ("missing attempt 2" in intro) == (retry_number == 3)
+    details = html.split('aria-label="Attempts to inspect">')[1].split("</table>")[0]
+    for run, number in ((first, 1), (retry, retry_number)):
+        row = details.split(f'>{run["run_id"]}</a>')[1].split("</tr>")[0]
+        assert f"GitHub Actions link · Run 77 · Attempt {number} · Job 42" in row
+        assert "filter · Explicitly skipped · AC-01" in row
+    assert snapshot.criteria[0].tests[0].status == "passed"
+    assert [run.run_id for run in snapshot.cited_runs] == ["independent"]
+    assert snapshot.model_dump_json() == before
+
+
+def test_snapshot_separates_workflow_warnings_from_effective_citations(state, manifest_data):
+    manifest_data["expected_tests"] = {"AC-01": ["filter"], "AC-02": ["filter", "format"]}
+    independent = _run("independent", HEAD, filter="passed", format="passed")
+    skip = _run("77/attempts/2", HEAD, filter="skipped")
+    skip["source_url"] += "?a=1&b=2"
+    manifest_data["runs"] = [
+        independent, skip, _run("unrelated/attempts/2", OLD_HEAD, format="skipped"),
+        _run("33/attempts/1", HEAD),
+    ]
+    snapshot = _build(state.bundle, manifest_data)
+    before = snapshot.model_dump_json()
+    rendered = export_ci_status_snapshot_html(snapshot)
+    assert [run.run_id for run in snapshot.cited_runs] == ["independent"]
+    assert "All mapped CI tests reported a pass" not in rendered
+    assert "unrelated" not in rendered
+    details = rendered.split('aria-label="Attempts to inspect">')[1].split("</table>")[0]
+    assert "Run 77 is missing attempt 1 for this commit." in details
+    assert "filter · Explicitly skipped · AC-01, AC-02" in details
+    assert "format" not in details
+    assert 'href="https://ci.example.invalid/runs/77/attempts/2?a=1&amp;b=2"' in details
+    assert "33/attempts/1" in details and "No tests reported" in details
+    assert snapshot.model_dump_json() == before
+
+    manifest_data["runs"] = [independent, _run("77/attempts/1", HEAD, filter="skipped"), skip]
+    resolved = export_ci_status_snapshot_html(_build(state.bundle, manifest_data))
+    assert "Attempts to inspect" not in resolved and "All mapped CI tests" in resolved
+    assert "77/attempts/2" not in resolved
+
+
+@pytest.mark.parametrize("outcome", ["passed", "failed", "conflict"])
+def test_other_same_commit_skips_stay_visible_without_extending_effective_citations(
+    state, manifest_data, outcome,
+):
+    manifest_data["expected_tests"] = {"AC-01": ["filter", "access"]}
+    reports = [
+        _run("original", HEAD, filter="passed" if outcome == "conflict" else outcome),
+        _run("skipped-job", HEAD, filter="skipped", access="skipped"),
+        _run("stale-job", OLD_HEAD, filter="skipped"),
+        _run("irrelevant", HEAD, filter="skipped"),
+    ]
+    if outcome == "conflict":
+        reports.append(_run("retry", HEAD, filter="failed"))
+    manifest_data["runs"] = reports
+    snapshot = _build(state.bundle, manifest_data)
+    original = snapshot.model_dump_json()
+    test = snapshot.criteria[0].tests[0]
+    assert test.status == ("unknown" if outcome == "conflict" else outcome)
+    assert test.run_ids == (("original", "retry") if outcome == "conflict" else ("original",))
+    report = export_ci_status_snapshot_html(snapshot)
+    note = "2 other reports explicitly skipped this test on this commit."
+    assert report.count(note) == (1 if outcome == "passed" else 2)
+    assert "irrelevant" not in report and "stale-job" not in report
+    assert report.count("other report") == report.count(note)
+    assert snapshot.model_dump_json() == original
 
 
 def test_offline_snapshot_has_unmapped_criteria_in_its_follow_up(state, manifest_data):
@@ -354,3 +477,114 @@ def test_snapshot_keeps_its_inputs_independent_of_later_caller_edits(state, mani
     state.bundle.criteria[0].text = "Changed after the snapshot was prepared"
 
     assert export_ci_status_snapshot_html(snapshot) == original
+
+
+@pytest.mark.parametrize("level", ["E1", "E2", "E3", "E4"])
+def test_passing_snapshot_distinguishes_required_verification_from_reported_results(level):
+    from scopeproof_core.schemas.models import EvidenceLevel
+    from tests.reviews.test_runtime_evidence_level import _review_requiring
+
+    state = _review_requiring(EvidenceLevel(level))
+    before = state.model_dump_json()
+    manifest = {
+        "schema_version": "criterion-ci-status-v1",
+        "repository": state.review.repository,
+        "pr_number": state.review.pr_number,
+        "criteria_sha256": normalized_criteria_sha256(state.bundle.criteria),
+        "expected_tests": {"AC-01": ["export"]},
+        "runs": [_run("completed", state.review.head_sha, export="passed")],
+    }
+    snapshot = _build(state.bundle, manifest)
+    html = export_ci_status_snapshot_html(snapshot)
+    assert "All mapped CI tests reported a pass" in html
+    assert f"Required evidence · {level}" in html
+    assert ('href="#criterion-1"' in html) == (level in {"E3", "E4"})
+    if level == "E3":
+        assert "recorded runtime verification" in html
+    if level == "E4":
+        assert "explicit human acceptance" in html
+    assert "Final acceptance ·" not in html
+    assert state.model_dump_json() == before
+    snapshot.confirmed_criteria[0].required_evidence_level = (
+        EvidenceLevel.E1 if level != "E1" else EvidenceLevel.E4
+    )
+    with pytest.raises(ValueError, match="criteria"):
+        export_ci_status_snapshot_html(snapshot)
+
+
+def test_local_zip_reuse_requires_distinct_checked_rows_from_the_same_head(state, manifest_data):
+    from scopeproof_core.reporting.ci_snapshot import ZipSourceWarnings
+    from scopeproof_core.reviews.ci_status import ReportFingerprint, ReportFingerprints
+
+    manifest_data["runs"].append(_run("third", HEAD, filter="passed"))
+    snapshot = _build(state.bundle, manifest_data)
+    reports = ReportFingerprints(
+        manifest_sha256=snapshot.manifest_sha256,
+        reports=tuple(ReportFingerprint(run_id=rid, sha256=char * 64)
+                      for rid, char in zip(("old", "initial", "third"), "abc", strict=True)),
+    )
+    archive = "f" * 64
+    linked = (("initial", archive), ("third", archive))
+    warnings = ZipSourceWarnings(
+        review_id=snapshot.review_id, repository=snapshot.repository,
+        head_sha=snapshot.reviewed_head_sha, checked_at=None, notices=(), report_zips=linked,
+        reports_sha256=sha256(reports.model_dump_json().encode()).hexdigest(),
+    )
+
+    def render(value):
+        return export_ci_status_snapshot_html(snapshot, report_fingerprints=reports,
+                                              zip_warnings=value)
+
+    html = render(warnings)
+    assert "Report rows 2, 3 share the same ZIP" in html and archive not in html
+    assert "GitHub metadata inspected" not in html
+    for invalid in (
+        (), linked[:1], (linked[0], linked[0]), (linked[0], ("third", "d" * 64)),
+        (linked[0], ("old", archive)), (linked[0], ("unknown", archive)),
+    ):
+        with pytest.raises(ValueError):
+            render(warnings.model_copy(update={"report_zips": invalid}))
+    with pytest.raises(ValueError):
+        render(warnings.model_copy(update={"notices": ((archive, "Missing inspection time"),)}))
+    with pytest.raises(ValueError, match="absent"):
+        render(warnings.model_copy(update={
+            "notices": (("a" * 64, "Unknown ZIP"),), "checked_at": state.review.created_at,
+        }))
+
+
+def test_zip_inspection_is_inert_and_bound_to_report_bytes_and_review(state, manifest_data):
+    from scopeproof_core.reporting.ci_snapshot import ZipSourceWarnings
+    from scopeproof_core.reviews.ci_status import ReportFingerprint, ReportFingerprints
+
+    snapshot = _build(state.bundle, manifest_data)
+    reports = ReportFingerprints(
+        manifest_sha256=snapshot.manifest_sha256,
+        reports=(ReportFingerprint(run_id="initial", sha256="d" * 64),),
+    )
+    warnings = ZipSourceWarnings(
+        review_id=snapshot.review_id, repository=snapshot.repository,
+        head_sha=snapshot.reviewed_head_sha, checked_at=state.review.created_at,
+        reports_sha256=sha256(reports.model_dump_json().encode()).hexdigest(),
+        notices=(("f" * 64, "Initial · <script>unsupported</script>"),),
+    )
+    text = export_ci_status_snapshot_html(
+        snapshot, report_fingerprints=reports, zip_warnings=warnings,
+    )
+    assert "&lt;script&gt;" in text and "<script>" not in text
+    for field, value in (
+        ("head_sha", OLD_HEAD), ("review_id", "another"), ("repository", "other/project"),
+        ("notices", (("short", "Invalid"),)),
+    ):
+        with pytest.raises(ValueError):
+            export_ci_status_snapshot_html(
+                snapshot, report_fingerprints=reports,
+                zip_warnings=warnings.model_copy(update={field: value}),
+            )
+    changed = reports.model_copy(update={
+        "reports": (ReportFingerprint(run_id="initial", sha256="e" * 64),),
+    })
+    for other in (None, changed):
+        with pytest.raises(ValueError):
+            export_ci_status_snapshot_html(
+                snapshot, report_fingerprints=other, zip_warnings=warnings,
+            )

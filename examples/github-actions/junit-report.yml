@@ -1,0 +1,74 @@
+# Inactive example for a public, unprivileged pytest job in a ScopeProof checkout.
+# Adapt the dependency setup and test selection to your own trusted test lane.
+name: JUnit report for one PR attempt
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: python -m pip install -e '.[dev]'
+      - name: Test the recorded checkout and prepare one bounded report
+        id: tests
+        shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          tested="$(git rev-parse HEAD)"
+          test "$tested" = "$PR_HEAD"
+          raw="$RUNNER_TEMP/raw-junit.xml"
+          test ! -e "$raw"
+          result=0
+          python -m pytest -o junit_family=xunit2 -o junit_logging=no --junitxml="$raw" \
+            tests/reviews/test_ci_preparation.py::test_combine_separate_raw_records_without_editing_json \
+            tests/reviews/test_ci_preparation.py::test_junit_conflicting_and_missing_results_have_distinct_attempt_sources || result=$?
+          if (( result > 1 )); then exit "$result"; fi
+          test "$(git rev-parse HEAD)" = "$tested"
+          scopeproof prepare-junit-report "$raw" --output "$RUNNER_TEMP/results.xml" \
+            --pytest-exit-code "$result"
+          xml_sha256="$(sha256sum "$RUNNER_TEMP/results.xml" | cut -d ' ' -f 1)"
+          echo "xml_sha256=$xml_sha256" >> "$GITHUB_OUTPUT"
+          echo "tested=$tested" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          exit "$result"
+      - name: Upload the report even when a test failed
+        id: report
+        if: ${{ !cancelled() && steps.tests.outputs.ready == 'true' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: junit-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/results.xml
+          if-no-files-found: error
+          retention-days: 7
+      - name: Record the checkout and artifact for review
+        if: ${{ !cancelled() && steps.report.outcome == 'success' }}
+        shell: bash
+        env:
+          TESTED: ${{ steps.tests.outputs.tested }}
+          XML_DIGEST: ${{ steps.tests.outputs.xml_sha256 }}
+          DIGEST: ${{ steps.report.outputs.artifact-digest }}
+          ARTIFACT_ID: ${{ steps.report.outputs.artifact-id }}
+        run: |
+          {
+            echo "### ScopeProof inputs"
+            echo "- PR head tested · $TESTED"
+            echo "- Attempt · $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+            echo "- ZIP SHA-256 · $DIGEST"
+            echo "- Artifact ID · $ARTIFACT_ID"
+            echo "- JUnit XML SHA-256 · $XML_DIGEST"
+          } >> "$GITHUB_STEP_SUMMARY"

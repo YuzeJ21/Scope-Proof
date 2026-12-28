@@ -82,6 +82,10 @@ def test_stale_missing_and_unmapped_stay_distinct(bundle, manifest_data):
     assert [(item.status, item.run_ids) for item in mapped.tests] == [
         ("stale", ("old",)), ("unknown", ()),
     ]
+    assert "skipped only on a different build" in mapped.tests[1].reason
+    del manifest_data["runs"][0]["outcomes"]["format"]
+    missing = statuses(bundle, manifest_data)[0].tests[1]
+    assert missing.reason == "The manifest supplies no result or explicit skip."
     assert unmapped.status == "unknown"
     assert not unmapped.tests
     assert all(row.status == "unknown" and not row.tests for row in criterion_ci_statuses(bundle))
@@ -103,6 +107,18 @@ def test_disagreeing_same_head_outcomes_stay_unknown(bundle, manifest_data):
     assert check.status == "unknown"
     assert check.run_ids == ("one", "two")
     assert "conflict" in check.reason.lower()
+
+
+def test_copyable_test_ids_keep_exact_identity_and_reject_non_ids():
+    ids = ["Orders:export/1", "csv_header", "Orders:export/1", "orders:export/1"]
+    assert ci_status.ci_test_ids_text(ids) == "Orders:export/1\ncsv_header\norders:export/1"
+    assert ids[0] == ids[2] and len(ids) == 4
+    for bad in (
+        [], ["No test mapped"], ["orders\ncsv"], ["-option"], ["a" * 161],
+        ["id"] * (ci_status.MAX_TEST_MAPPINGS + 1),
+    ):
+        with pytest.raises(ValueError):
+            ci_status.ci_test_ids_text(bad)
 
 
 def test_follow_up_deduplicates_tests_with_their_mapped_criteria(bundle, manifest_data):
@@ -262,7 +278,17 @@ def test_distinct_actions_attempts_and_ordinary_links_remain_supported(bundle, m
     attempt_job = base + "/attempts/2/job/16"
     assert ci_status.github_actions_identity(attempt_job) is None
     assert ci_status.github_actions_identity(attempt_job, include_subpaths=True) == (repo, "77", 2)
+    path = f"/{repo}/actions/runs/77/attempts/2/job/16"
+    assert ci_status.github_actions_job_id(path) == "16"
+    for ambiguous in ("/" + path, path + "//", path.replace("/job/", "%2fjob%2F")):
+        assert ci_status.github_actions_job_id(ambiguous) is None
     job = ci_status.github_actions_identity(base + "/job/16", include_subpaths=True)
     assert job == (repo, "77", None)
+    for run_id, number in (
+        ("77/attempts/3", 3), ("78/attempts/3", None), ("opaque/attempts/1", None), ("77", None),
+    ):
+        assert ci_status.github_actions_identity(
+            base + "/job/16", include_subpaths=True, run_id=run_id,
+        ) == (repo, "77", number)
     for item in manifest_data["runs"][2:]:
         assert ci_status.github_actions_identity(item["source_url"]) is None

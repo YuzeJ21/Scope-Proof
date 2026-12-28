@@ -17,6 +17,7 @@ from scopeproof_core.schemas.models import (
     SelectedReferenceEvent,
 )
 
+REFERENCE_RECHECK_REASON = "A selected reference changed or is no longer active"
 SELECTED_REFERENCE_COMPARISON_BOUNDARY = (
     "Recorded reviewer-selected references are non-gating static context. "
     "Full-record identity does not establish cross-head equivalence, source authenticity, "
@@ -158,6 +159,29 @@ class SelectedReferenceComparison(BaseModel):
             return None
         terminal = {event.reference_id for event in events}
         return [r.reference_id for r in getattr(self, side) if r.reference_id not in terminal]
+
+    def matches_current_selection(self, bundle: ReviewBundle) -> bool:
+        if self.current_reference_events is None:
+            return True  # Older comparisons cannot supply lifecycle advice.
+        records = bundle.reviewer_selected_references
+        if not bundle.selected_reference_events:
+            records = sorted(records, key=_sort_key)
+        return (
+            self.current_reference_events == bundle.selected_reference_events
+            and self.current == records
+        )
+
+    def lost_active_reference_criteria(self) -> set[str]:
+        """A new selection alone says nothing about the previous decision."""
+        previous, current = self.previous_active_reference_ids, self.current_active_reference_ids
+        if previous is None or current is None:
+            return set()
+        before, after = set(previous), set(current)
+        retained = {_record_identity(r) for r in self.current if r.reference_id in after}
+        return {
+            r.criterion_id for r in self.previous
+            if r.reference_id in before and _record_identity(r) not in retained
+        }
 
     @computed_field
     @property

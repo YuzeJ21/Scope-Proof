@@ -34,6 +34,9 @@ def _complete_record(value: object, model: type[BaseModel]) -> dict:
     """Projection records must supply recorded facts rather than model defaults."""
     if isinstance(value, BaseModel):
         value = value.model_dump(mode="python")
+    # The optional link is absent from existing records and unrelated decisions.
+    if model is HumanResolution and isinstance(value, dict):
+        value = {"change_observation_id": None, **value}
     if not isinstance(value, dict) or set(value) != set(model.model_fields):
         raise ValueError("comparison context requires complete explicit recorded fields")
     return value
@@ -58,15 +61,13 @@ def _complete_records(value: object) -> object:
 
 
 def _require_runtime_link(resolution: HumanResolution, observations: list[RuntimeEvidence]) -> None:
-    if resolution.runtime_evidence_id is None:
+    if resolution.observation_id is None:
         return
     matches = [
         item for item in observations
-        if item.runtime_evidence_id == resolution.runtime_evidence_id
+        if item.runtime_evidence_id == resolution.observation_id
     ]
-    if len(matches) != 1 or (
-        matches[0].criterion_id, matches[0].reviewer, matches[0].evidence_level
-    ) != (resolution.criterion_id, resolution.reviewer, resolution.claimed_evidence_level):
+    if len(matches) != 1 or not resolution.matches_observation(matches[0]):
         raise ValueError("recorded decision requires its exact criterion, reviewer and level link")
 
 
@@ -185,7 +186,7 @@ class CriterionDecisionContext(BaseModel):
     @property
     def runtime_link_status(self) -> Literal["linked", "legacy_unlinked", "no_link"]:
         if self.resolution is not None:
-            if self.resolution.runtime_evidence_id is not None:
+            if self.resolution.observation_id is not None:
                 return "linked"
             if self.resolution.decision is HumanDecision.MANUALLY_VERIFIED:
                 return "legacy_unlinked"
@@ -197,6 +198,8 @@ def _decision_link(row: CriterionDecisionContext | None) -> str:
         return "No decision"
     if row.runtime_link_status == "legacy_unlinked":
         return "Legacy link unknown"
+    if row.resolution.change_observation_id is not None:
+        return f"Change request observation ID {json.dumps(row.resolution.change_observation_id)}"
     if row.resolution.runtime_evidence_id is None:
         return "No explicit link"
     return f"ID {json.dumps(row.resolution.runtime_evidence_id)}"
@@ -211,6 +214,26 @@ class DecisionContextRecordChange(BaseModel):
     ]
     previous: CriterionDecisionContext | None
     current: CriterionDecisionContext | None
+
+    def evidence_reference_change(self) -> str | None:
+        """Describe a changed decision reference without treating it as a runtime ID."""
+        if not (
+            self.previous and self.previous.resolution and self.current and self.current.resolution
+        ):
+            return None
+        before = (self.previous.resolution.evidence_url or "").strip()
+        after = (self.current.resolution.evidence_url or "").strip()
+        if before == after:
+            return None
+        if not before:
+            return "Added"
+        return "Replaced" if after else "Removed"
+
+    def context_differences(self) -> tuple[str, ...]:
+        runtime = self.runtime_differences()
+        if change := self.evidence_reference_change():
+            return (f"Decision evidence reference · {change}", *runtime)
+        return runtime
 
     def runtime_differences(self) -> tuple[str, ...]:
         """Compare recorded fields by explicit ID within this criterion, never by URL."""

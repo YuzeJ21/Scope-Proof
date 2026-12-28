@@ -10,6 +10,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from scopeproof_core.criteria.confirmation import pr_description_changed
 from scopeproof_core.gates.validation import validated_review_state
 from scopeproof_core.reviews.lifecycle import attach_analysis
 from scopeproof_core.reviews.reference_audit import active_references
@@ -44,12 +45,16 @@ class SourceAttachmentUnavailable(ValueError):
 
     def __init__(
         self, message: str, *, observed_conflict: bool = False,
-        observed_head_sha: str | None = None, observed_check_state: CheckState | None = None,
+        observed_head_sha: str | None = None, observed_base_sha: str | None = None,
+        observed_check_state: CheckState | None = None,
+        observed_description_change: bool = False,
     ) -> None:
         super().__init__(message)
         self.observed_conflict = observed_conflict
         self.observed_head_sha = observed_head_sha
+        self.observed_base_sha = observed_base_sha
         self.observed_check_state = observed_check_state
+        self.observed_description_change = observed_description_change
 
 
 class ReviewSourceAttachment(BaseModel):
@@ -277,6 +282,12 @@ def validate_recorded_review_snapshot(
         snapshot.warnings,
         snapshot.skipped_files,
     )
+    provenance = review.criteria_source_provenance
+    description_changed = (
+        source_origin is ReviewInputOrigin.LIVE_PUBLIC_GITHUB
+        and provenance is not None
+        and pr_description_changed(snapshot, provenance.source_uri, provenance.source_revision)
+    )
     checks_differ = (
         review.check_state != snapshot.check_state
         or review.ci_observation.model_dump(mode="python")
@@ -294,6 +305,7 @@ def validate_recorded_review_snapshot(
     } != {(f.path, f.status, f.previous_path) for f in inventory.files}
     if (
         expected != observed
+        or description_changed
         or checks_differ
         or inventory_differs
         or (
@@ -311,10 +323,15 @@ def validate_recorded_review_snapshot(
             )
         )
         head_changed = snapshot.head_sha != review.head_sha
+        base_changed = snapshot.base_sha != review.base_sha and all(
+            re.fullmatch(_FULL_SHA_PATTERN, sha) for sha in (review.base_sha, snapshot.base_sha)
+        )
         raise SourceAttachmentUnavailable(
             "Fresh source facts differ from the saved analysis. Use explicit re-review.",
             observed_conflict=True,
+            observed_description_change=exact_public_pr and description_changed,
             observed_head_sha=snapshot.head_sha if exact_public_pr and head_changed else None,
+            observed_base_sha=snapshot.base_sha if exact_public_pr and base_changed else None,
             observed_check_state=(
                 snapshot.check_state if exact_public_pr and not head_changed and checks_differ
                 else None

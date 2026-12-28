@@ -7,7 +7,7 @@ import pytest
 from apps.web.deferred_exports import DeferredExportUnavailable, deferred_review_export
 from scopeproof_core.demo import build_review, load_demo_labels, load_demo_snapshot
 from scopeproof_core.gates.evaluator import evaluate_gate
-from scopeproof_core.github.client import GitHubIngestionError
+from scopeproof_core.github.client import GitHubIngestionError, PrivateOrInaccessibleRepository
 from scopeproof_core.reporting.exporters import export_json
 from scopeproof_core.retrieval.engine import retrieve_evidence_with_diagnostics
 from scopeproof_core.reviews.lifecycle import append_resolution, new_review_state
@@ -25,7 +25,13 @@ from scopeproof_core.schemas.models import (
 from scopeproof_core.storage.json_store import JsonReviewStore, default_local_review_directory
 from scopeproof_core.verification.service import build_findings
 from tests.apps.test_source_attachment import load_matching, reopen, saved_reference
-from tests.apps.test_streamlit_app import scope_key
+from tests.apps.test_streamlit_app import (
+    analyzed_exact_head_standard_demo,
+    new_app,
+    resolve_all_criteria,
+    scope_key,
+    select_saved_review,
+)
 from tests.reviews.test_selected_references import append
 
 
@@ -135,6 +141,103 @@ def queued_export(app, state, store):
     )
 
 
+@pytest.mark.parametrize("outcome", ["changed", "private", "unavailable", "success"])
+def test_same_session_refresh_checks_the_active_review_before_optional_files(outcome):
+    app = resolve_all_criteria(analyzed_exact_head_standard_demo(new_app()))
+    state = app.session_state["review_state"]
+    review = state.review
+    store = JsonReviewStore(default_local_review_directory())
+    path = store.directory / f"{review.review_id}.json"
+    original = path.read_bytes()
+    app = app.text_input(key="pr_url").set_value(
+        f"https://github.com/{review.repository.upper()}/pull/{review.pr_number}"
+    ).run()
+    assert app.session_state["reopened_review_id"] is None
+    assert not app.button(key="record_final_acceptance").disabled
+    export = queued_export(app, state, store)
+    assert export()
+    changed = app.session_state["snapshot"].model_copy(update={"head_sha": "b" * 40})
+    unavailable = PrivateOrInaccessibleRepository(
+        "Constructed source unavailable.", observed_non_public=outcome == "private",
+        observed_non_public_repository=review.repository if outcome == "private" else None,
+    )
+
+    export_available = []
+
+    def fetch_files(*args, **kwargs):
+        try:
+            export_available.append(bool(export()))
+        except DeferredExportUnavailable:
+            export_available.append(False)
+        if outcome == "changed":
+            raise GitHubIngestionError("Constructed optional file failure.")
+        return []
+
+    with (
+        patch(
+            "scopeproof_core.github.client.GitHubClient.fetch_pull_request",
+            return_value=changed,
+            side_effect=unavailable if outcome in {"private", "unavailable"} else None,
+        ),
+        patch(
+            "scopeproof_core.github.client.GitHubClient.fetch_candidate_files",
+            side_effect=fetch_files,
+        ) as files,
+    ):
+        app = app.button(key="fetch_pr").click().run()
+    assert not app.exception
+    assert path.read_bytes() == original
+    assert export_available == ([False] if outcome in {"changed", "success"} else [])
+    if outcome == "unavailable":
+        assert export()
+        assert not app.button(key="record_final_acceptance").disabled
+        assert app.session_state["review_state"] == state
+        files.assert_not_called()
+        return
+    if outcome == "success":
+        files.assert_called_once()
+        assert app.session_state["review_state"] is None
+        assert app.session_state["criteria"] == state.criteria_revision.criteria
+        assert not app.session_state["criteria_confirmed"]
+        assert app.session_state["staged_requirements_pr"] is None
+        app = select_saved_review(app, review.review_id)
+        consent = next(
+            c for c in app.checkbox if c.label.startswith("Discard my draft when opening")
+        )
+        app = consent.check().run().button(key="reopen_review").click().run()
+    else:
+        detail = "optional file failure" if outcome == "changed" else "source unavailable"
+        assert any(detail in error.value for error in app.error)
+    assert not app.exception
+    assert "**Decision status: Refresh required**" in [item.value for item in app.markdown]
+    assert app.session_state["review_state"] == state
+    assert app.button(key="record_final_acceptance").disabled
+    assert all(b.disabled for b in app.download_button if b.key.startswith("download_"))
+    with pytest.raises(DeferredExportUnavailable):
+        export()
+    assert path.read_bytes() == original
+    if outcome == "changed":
+        # Losing the source snapshot must not detach the criteria from their PR.
+        app = app.text_input(key="pr_url").set_value(
+            f"https://github.com/{review.repository}/pull/999"
+        ).run()
+        with (
+            patch(
+                "scopeproof_core.github.client.GitHubClient.fetch_pull_request",
+                return_value=changed.model_copy(update={"pr_number": 999}),
+            ),
+            patch(
+                "scopeproof_core.github.client.GitHubClient.fetch_candidate_files", return_value=[],
+            ),
+        ):
+            app = app.button(key="fetch_pr").click().run()
+        assert not app.exception
+        assert app.session_state["snapshot"].pr_number == 999
+        assert not app.session_state["criteria"]
+        assert not app.text_area(key="requirements_input").value
+        assert path.read_bytes() == original
+
+
 def test_constructed_live_reload_restores_automatic_and_selected_only_unchanged_sources():
     app, state, snapshot, candidates, store = simulated_live_saved_source()
     path = store.directory / f"{state.review.review_id}.json"
@@ -177,6 +280,86 @@ def test_constructed_live_reload_restores_automatic_and_selected_only_unchanged_
     assert app.session_state["review_source_attachment"] is not None
     assert app.session_state["review_state"] == state
     assert app.session_state["source_authority_guard"].allows(state)
+    assert path.read_bytes() == before
+
+
+def test_matching_source_recovery_keeps_superseded_downloads_expired(monkeypatch):
+    from apps.web import deferred_exports
+
+    captures = {}
+    original_download = deferred_exports.deferred_review_export
+
+    def capture(source, renderer, **kwargs):
+        callback = original_download(source, renderer, **kwargs)
+        captures[renderer] = callback
+        return callback
+
+    monkeypatch.setattr(deferred_exports, "deferred_review_export", capture)
+    app, state, snapshot, candidates, store = simulated_live_saved_source()
+    path = store.directory / f"{state.review.review_id}.json"
+    before = path.read_bytes()
+    earlier = captures.copy()
+    assert len(earlier) == 4
+    initial_json = earlier[export_json]()
+    changed = snapshot.model_copy(update={"head_sha": "f" * 40})
+    with (
+        patch(
+            "scopeproof_core.github.client.GitHubClient.fetch_pull_request",
+            side_effect=[changed, snapshot],
+        ),
+        patch(
+            "scopeproof_core.github.client.GitHubClient.fetch_candidate_files",
+            return_value=candidates,
+        ),
+    ):
+        app = app.button(key="load_reviewed_source").click().run()
+        assert not app.exception
+        blocked = captures.copy()
+        with pytest.raises(DeferredExportUnavailable):
+            earlier[export_json]()
+        app = app.button(key="load_reviewed_source").click().run()
+    assert not app.exception
+    assert app.session_state["source_authority_guard"].allows(state)
+    assert captures[export_json]() == initial_json
+    for stale in (*earlier.values(), *blocked.values()):
+        with pytest.raises(DeferredExportUnavailable):
+            stale()
+    assert path.read_bytes() == before
+
+
+def test_base_change_explains_why_the_same_head_needs_review():
+    app, state, snapshot, candidates, store = simulated_live_saved_source()
+    path = store.directory / f"{state.review.review_id}.json"
+    before = path.read_bytes()
+    changed = snapshot.model_copy(update={"base_sha": "c" * 40})
+    with (
+        patch(
+            "scopeproof_core.github.client.GitHubClient.fetch_pull_request",
+            side_effect=[changed, snapshot],
+        ),
+        patch(
+            "scopeproof_core.github.client.GitHubClient.fetch_candidate_files",
+            return_value=candidates,
+        ) as files,
+    ):
+        app = app.button(key="load_reviewed_source").click().run()
+        assert not app.exception
+        files.assert_not_called()
+        assert "**Decision status: Refresh required**" in [m.value for m in app.markdown]
+        detail = next(t.value for t in app.text if "PR base changed" in t.value)
+        assert snapshot.base_sha in detail and changed.base_sha in detail
+        assert "Observed different head" not in detail
+        assert app.button(key="fetch_pr").label == "Check current head"
+        assert any(
+            app.button(key="load_reviewed_source").label in w.value
+            and app.button(key="fetch_pr").label in w.value
+            for w in app.warning
+        )
+        assert not app.session_state["source_authority_guard"].allows(state)
+        app = app.button(key="load_reviewed_source").click().run()
+    assert not app.exception
+    assert app.session_state["source_authority_guard"].allows(state)
+    assert not any("PR base changed" in t.value for t in app.text)
     assert path.read_bytes() == before
 
 
@@ -340,9 +523,12 @@ def test_attached_source_tampering_revokes_current_authority_and_queued_exports(
         export()
 
 
-@pytest.mark.parametrize("persisted", [True, False])
-def test_export_rechecks_authority_if_observation_changes_during_render(tmp_path, persisted):
+@pytest.mark.parametrize(("persisted", "restore"), [(True, False), (False, False), (True, True)])
+def test_export_rechecks_authority_if_observation_changes_during_render(
+    tmp_path, persisted, restore,
+):
     from apps.web.source_attachment import SourceAuthorityGuard
+    from scopeproof_core.reviews.source_attachment import review_source_context_fingerprint
     from tests.apps.test_deferred_exports import accepted_review_state
 
     state = accepted_review_state()
@@ -353,6 +539,8 @@ def test_export_rechecks_authority_if_observation_changes_during_render(tmp_path
 
     def renderer(source):
         guard.block(source)
+        if restore:
+            guard.restore(source)
         return export_json(source)
 
     callback = deferred_review_export(
@@ -360,8 +548,9 @@ def test_export_rechecks_authority_if_observation_changes_during_render(tmp_path
         renderer,
         store=store,
         expected_fingerprint=store.state_fingerprint(state) if persisted else None,
-        authority_check=lambda: guard.allows(state),
+        authority_check=guard.bind(review_source_context_fingerprint(state)),
     )
     with pytest.raises(DeferredExportUnavailable):
         callback()
+    assert guard.allows(state) == restore
     assert (store.directory / f"{state.review.review_id}.json").read_bytes() == original

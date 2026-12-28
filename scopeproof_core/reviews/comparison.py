@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter, defaultdict
 from enum import StrEnum
 from hashlib import sha256
 from typing import Literal
@@ -11,11 +12,17 @@ from typing import Literal
 from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
 from scopeproof_core.gates.validation import validated_review_bundle
+from scopeproof_core.importers.junit import MAX_JUNIT_CASES, JUnitWarningCode, junit_warning_codes
 from scopeproof_core.provenance import candidate_permalink_matches
+from scopeproof_core.reviews.ci_note import candidate_mentions
 from scopeproof_core.reviews.decision_context_comparison import DecisionContextComparison
 from scopeproof_core.reviews.final_acceptance_comparison import FinalAcceptanceComparison
+from scopeproof_core.reviews.junit_audit import junit_case_mentions
 from scopeproof_core.reviews.scope_comparison import FileScopeComparison, FileScopeSnapshot
-from scopeproof_core.reviews.selected_reference_comparison import SelectedReferenceComparison
+from scopeproof_core.reviews.selected_reference_comparison import (
+    REFERENCE_RECHECK_REASON,
+    SelectedReferenceComparison,
+)
 from scopeproof_core.schemas.models import (
     MAX_JUNIT_MAPPING_CORRECTIONS_PER_REVIEW,
     EvidenceItem,
@@ -25,10 +32,10 @@ from scopeproof_core.schemas.models import (
     FindingStatus,
     GateVerdict,
     HumanDecision,
+    JUnitCaseStatus,
     JUnitCriterionMapping,
     JUnitEvidenceBoundary,
     JUnitEvidenceImport,
-    JUnitImportEvent,
     JUnitImportWithdrawalEvent,
     JUnitMappingCorrectionEvent,
     ReviewBundle,
@@ -40,6 +47,10 @@ from scopeproof_core.schemas.models import (
 
 _EXACT_GIT_HEAD = re.compile(r"^[0-9a-f]{40}$")
 _GITHUB_BLOB_PREFIX = re.compile(r"\Ahttps://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/blob/")
+CITED_LEVEL_GUIDE = (
+    "E0 means no cited candidate. E1 is implementation, contract or documentation. "
+    "E2 is test source and does not establish execution."
+)
 GATE_REASON_COMPARISON_BOUNDARY = (
     "These are the reasons reported for each analysis under the installed policy. "
     "A reason may stop appearing when another condition takes priority."
@@ -131,6 +142,19 @@ class EvidenceChange(BaseModel):
     previous: EvidenceReference | None = None
     current: EvidenceReference | None = None
     reason: str = Field(min_length=1)
+
+    def finding_citation_change(self, scope: FileScopeComparison | None) -> str | None:
+        """Compare links to a paired candidate using each snapshot's own evidence IDs."""
+        if scope is None or self.previous is None or self.current is None:
+            return None
+        before = self.previous.evidence_id in scope.previous.finding_evidence_ids[self.criterion_id]
+        after = self.current.evidence_id in scope.current.finding_evidence_ids[self.criterion_id]
+        if before == after:
+            return None
+        return (
+            "Finding started citing this candidate" if after
+            else "Finding stopped citing this candidate"
+        )
 
     @property
     def context_changed(self) -> bool:
@@ -236,13 +260,45 @@ class JUnitImportReference(BaseModel):
     withdrawal_event: JUnitImportWithdrawalEvent | None = None
     original_mappings: list[JUnitMappingReference] | None = None
     retained_test_case_ids: list[str] | None = None
+    case_statuses: dict[str, JUnitCaseStatus] | None = Field(
+        default=None, min_length=1, max_length=MAX_JUNIT_CASES,
+    )
     confirmed_criterion_ids: list[str] | None = None
     mapping_correction_events: list[JUnitMappingCorrectionEvent] = Field(
         default_factory=list, max_length=20,
     )
+    warning_codes: tuple[JUnitWarningCode, ...] | None = Field(default=None, max_length=5)
+    zero_assertion_case_ids: tuple[str, ...] | None = Field(
+        default=None, min_length=1, max_length=MAX_JUNIT_CASES, exclude_if=lambda ids: ids is None,
+    )
+
+    def parser_warning_labels(self) -> tuple[str, ...]:
+        """Keep arbitrary retained messages out of comparison reports."""
+        if self.warning_codes is None:
+            return ("Parser warnings unavailable in this comparison",)
+        labels = {
+            "declared_counts_differ": "Declared counts differ from retained cases",
+            "output_discarded": "Properties or output discarded",
+            "names_redacted": "Path or URL names redacted",
+            "pass_without_assertions": "A passing case reports zero assertions · " + (
+                ", ".join(self.zero_assertion_case_ids) if self.zero_assertion_case_ids
+                else "case unknown"
+            ),
+            "other_warning": "Other parser warning recorded",
+        }
+        return tuple(labels[code] for code in self.warning_codes)
 
     @model_validator(mode="after")
     def _withdrawal_matches_reference(self) -> JUnitImportReference:
+        ids = self.zero_assertion_case_ids
+        if ids and (
+            "pass_without_assertions" not in (self.warning_codes or ())
+            or not self.case_statuses or sorted(set(ids)) != list(ids)
+            or any(self.case_statuses.get(key) is not JUnitCaseStatus.PASSED for key in ids)
+        ):
+            raise ValueError("Zero-assertion IDs must identify unique passing cases in order")
+        if self.warning_codes and len(set(self.warning_codes)) != len(self.warning_codes):
+            raise ValueError("JUnit comparison warning codes must be unique")
         if (self.status == "withdrawn") != (self.withdrawal_event is not None):
             raise ValueError("withdrawn JUnit comparison requires its explicit audit event")
         event = self.withdrawal_event
@@ -260,24 +316,31 @@ class JUnitImportReference(BaseModel):
                 self.import_id, self.artifact_sha256, self.head_sha,
             ):
                 raise ValueError("JUnit correction event must match its comparison reference")
+        # Legacy references can lack the original snapshot. Their effective links
+        # still need unique assignments and must respect any retained catalogs.
+        effective = [JUnitCriterionMapping.model_validate(x.model_dump(mode="python"))
+                     for x in self.mappings]
+        junit_mapping_sha256(effective)
+        for catalog in (self.retained_test_case_ids, self.confirmed_criterion_ids):
+            if catalog is not None and (not catalog or catalog != sorted(set(catalog))):
+                raise ValueError("JUnit comparison catalogs must be nonempty canonical IDs")
+        if self.case_statuses is not None and (
+            sorted(self.case_statuses) != self.retained_test_case_ids
+            or any(not re.fullmatch(r"suite-\d{4}-case-\d{4}", key) for key in self.case_statuses)
+        ):
+            raise ValueError("JUnit reported results must match the full retained case catalog")
+        for mapping in (*(self.original_mappings or []), *self.mappings):
+            if self.retained_test_case_ids is not None and any(
+                case_id not in self.retained_test_case_ids for case_id in mapping.test_case_ids
+            ):
+                raise ValueError("JUnit comparison mappings must use retained test cases")
+            if (self.confirmed_criterion_ids is not None
+                and mapping.criterion_id not in self.confirmed_criterion_ids):
+                raise ValueError("JUnit comparison mappings must use confirmed criteria")
         if self.original_mappings is not None:
             original = [JUnitCriterionMapping.model_validate(x.model_dump(mode="python"))
                         for x in self.original_mappings]
-            effective = [JUnitCriterionMapping.model_validate(x.model_dump(mode="python"))
-                         for x in self.mappings]
             junit_mapping_sha256(original)
-            junit_mapping_sha256(effective)
-            for catalog in (self.retained_test_case_ids, self.confirmed_criterion_ids):
-                if catalog is not None and (not catalog or catalog != sorted(set(catalog))):
-                    raise ValueError("JUnit comparison catalogs must be nonempty canonical IDs")
-            for mapping in (*original, *effective):
-                if self.retained_test_case_ids is not None and any(
-                    case_id not in self.retained_test_case_ids for case_id in mapping.test_case_ids
-                ):
-                    raise ValueError("JUnit comparison mappings must use retained test cases")
-                if (self.confirmed_criterion_ids is not None
-                    and mapping.criterion_id not in self.confirmed_criterion_ids):
-                    raise ValueError("JUnit comparison mappings must use confirmed criteria")
             replayed = replay_junit_mapping_events(
                 original, self.mapping_correction_events,
                 known_case_ids=set(self.retained_test_case_ids or []),
@@ -316,11 +379,17 @@ class JUnitImportReference(BaseModel):
             head_sha=evidence_import.head_sha,
             asserted_importer=evidence_import.imported_by,
             context_sha256=context_sha256,
+            warning_codes=junit_warning_codes(evidence_import.parser_warnings),
             evidence_boundary=evidence_import.evidence_boundary.model_copy(deep=True),
             original_mappings=[JUnitMappingReference(
                 criterion_id=mapping.criterion_id, test_case_ids=list(mapping.test_case_ids),
             ) for mapping in evidence_import.criterion_mappings],
             retained_test_case_ids=[x.test_case_id for x in evidence_import.test_cases],
+            case_statuses={case.test_case_id: case.status for case in evidence_import.test_cases},
+            zero_assertion_case_ids=tuple(
+                case.test_case_id for case in evidence_import.test_cases
+                if case.zero_assertions_reported
+            ) or None,
             confirmed_criterion_ids=confirmed_criterion_ids,
             mapping_correction_events=[event.model_copy(deep=True) for event in corrections],
             mappings=[
@@ -337,12 +406,48 @@ class JUnitImportReference(BaseModel):
         )
 
 
+_ReportedResult = JUnitCaseStatus | Literal["unavailable"] | None
+_AssertionCheck = Literal["", "zero assertions reported", "report warning, case unknown"]
+_ResultDetail = tuple[_ReportedResult, _AssertionCheck]
+
+
+def _active_result(
+    reference: JUnitImportReference | None, case: str, marked: set[str],
+) -> _ResultDetail:
+    if reference is None or reference.status != "active":
+        return None, ""
+    status = (reference.case_statuses or {}).get(case, "unavailable")
+    if case in marked:
+        return status, "zero assertions reported"
+    if (
+        not marked and status is JUnitCaseStatus.PASSED
+        and "pass_without_assertions" in (reference.warning_codes or ())
+    ):
+        return status, "report warning, case unknown"
+    return status, ""
+
+
 class JUnitMappingTransition(BaseModel, frozen=True):
     """Active assignment labels for cases within one artifact digest."""
 
     previous: str
     current: str
     case_ids: tuple[str, ...]
+    previous_result: _ReportedResult
+    current_result: _ReportedResult
+    previous_check: _AssertionCheck = ""
+    current_check: _AssertionCheck = ""
+
+    def result_label(self) -> str:
+        old = " · ".join(filter(None, (self.previous_result, self.previous_check)))
+        new = " · ".join(filter(None, (self.current_result, self.current_check)))
+        if old == new:
+            return f"Reported result · {new}"
+        if not old:
+            return f"Current result · {new}"
+        if not new:
+            return f"Previous result · {old}"
+        return f"Previous result · {old} → Current result · {new}"
 
 
 def _active_case_links(reference: JUnitImportReference | None) -> tuple[dict[str, str], str]:
@@ -367,20 +472,58 @@ class JUnitImportChange(BaseModel):
     previous: JUnitImportReference | None = None
     current: JUnitImportReference | None = None
 
+    def differing_case_ids(self) -> set[str]:
+        """Only compare saved positions within one digest. Never match by test name."""
+        if not (self.previous and self.current):
+            return set()
+        old, new = self.previous.case_statuses, self.current.case_statuses
+        if old is None or new is None or old == new:
+            return set()
+        return {case for case in old.keys() | new.keys() if old.get(case) != new.get(case)}
+
+    def result_comparison_lines(self) -> tuple[str, ...]:
+        if not (self.previous and self.current):
+            return ()
+        old, new = self.previous.case_statuses, self.current.case_statuses
+        if old is None or new is None:
+            return ("Case result comparison unavailable for this older record.",)
+        groups: dict[tuple[str, str], list[str]] = defaultdict(list)
+        for case in sorted(self.differing_case_ids()):
+            groups[old.get(case, "absent"), new.get(case, "absent")].append(case)
+        if not groups:
+            return ()
+        return (
+            "Check the original report. Saved results differ under the same artifact digest. "
+            "This does not establish a rerun.",
+            *(f"Previous {left} → Current {right} · {', '.join(cases)}"
+              for (left, right), cases in groups.items()),
+        )
+
     def active_mapping_changes(self) -> tuple[JUnitMappingTransition, ...] | None:
         """Compare effective links only. Older reports can lack import status."""
         if any(ref and ref.status is None for ref in (self.previous, self.current)):
             return None
         before, old_default = _active_case_links(self.previous)
         after, new_default = _active_case_links(self.current)
-        groups: dict[tuple[str, str], list[str]] = {}
+        left = set(self.previous.zero_assertion_case_ids or ()) if self.previous else set()
+        right = set(self.current.zero_assertion_case_ids or ()) if self.current else set()
+        groups: dict[tuple[str, str, _ResultDetail, _ResultDetail], list[str]] = {}
         for case in sorted(before.keys() | after.keys()):
             old, new = before.get(case, old_default), after.get(case, new_default)
             if old != new:
-                groups.setdefault((old, new), []).append(case)
+                key = (
+                    old, new,
+                    _active_result(self.previous, case, left),
+                    _active_result(self.current, case, right),
+                )
+                groups.setdefault(key, []).append(case)
         return tuple(
-            JUnitMappingTransition(previous=old, current=new, case_ids=tuple(cases))
-            for (old, new), cases in sorted(groups.items())
+            JUnitMappingTransition(
+                previous=old, current=new, case_ids=tuple(cases),
+                previous_result=prior[0], current_result=latest[0],
+                previous_check=prior[1], current_check=latest[1],
+            )
+            for (old, new, prior, latest), cases in sorted(groups.items())
         )
 
     @model_validator(mode="after")
@@ -406,6 +549,24 @@ class JUnitImportChange(BaseModel):
         if self.previous is not None and self.current is not None:
             mapping_changed = self.previous.mappings != self.current.mappings
             context_changed = self.previous.context_sha256 != self.current.context_sha256
+            if (
+                not context_changed and self.previous.case_statuses is not None
+                and self.current.case_statuses is not None
+                and self.previous.case_statuses != self.current.case_statuses
+            ):
+                raise ValueError("Identical JUnit contexts must have matching case results")
+            if (
+                not context_changed and self.previous.zero_assertion_case_ids is not None
+                and self.current.zero_assertion_case_ids is not None
+                and self.previous.zero_assertion_case_ids != self.current.zero_assertion_case_ids
+            ):
+                raise ValueError("Identical JUnit contexts must have matching assertion warnings")
+            if (
+                not context_changed and self.previous.warning_codes is not None
+                and self.current.warning_codes is not None
+                and self.previous.warning_codes != self.current.warning_codes
+            ):
+                raise ValueError("Identical JUnit contexts must have matching warning codes")
             expected = {
                 (False, False): JUnitImportChangeKind.UNCHANGED,
                 (True, False): JUnitImportChangeKind.MAPPING_MODIFIED,
@@ -466,6 +627,30 @@ class ReviewComparison(BaseModel):
     criteria_requiring_decision_review: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
+    def _junit_imports_match_analyses(self) -> ReviewComparison:
+        """One relationship per artifact and one import identity per owning analysis."""
+        digests = [row.artifact_sha256 for row in self.junit_import_changes]
+        if len(digests) != len(set(digests)):
+            raise ValueError("JUnit comparison requires one row per artifact")
+        owner = self.decision_context_comparison or self.file_scope
+        for side in ("previous", "current"):
+            catalog = getattr(owner, side).criterion_ids if owner else None
+            seen = set()
+            for row in self.junit_import_changes:
+                ref = getattr(row, side)
+                if ref is None:
+                    continue
+                if ref.import_id in seen:
+                    raise ValueError(f"{side} JUnit import IDs must be unique")
+                seen.add(ref.import_id)
+                if catalog is not None and (
+                    ref.confirmed_criterion_ids not in (None, catalog)
+                    or any(mapping.criterion_id not in catalog for mapping in ref.mappings)
+                ):
+                    raise ValueError(f"{side} JUnit criteria must match the owning analysis")
+        return self
+
+    @model_validator(mode="after")
     def _junit_audit_matches_owning_context(self) -> ReviewComparison:
         audit_ids: dict[str, set[str]] = {"previous": set(), "current": set()}
         correction_counts = {"previous": 0, "current": 0}
@@ -490,9 +675,6 @@ class ReviewComparison(BaseModel):
                         raise ValueError("JUnit audit requires owning decision-context identities")
                     context = self.decision_context_comparison
                     owner = getattr(context, side)
-                    if (reference.mapping_correction_events
-                        and reference.confirmed_criterion_ids != owner.criterion_ids):
-                        raise ValueError("JUnit correction criteria catalog must match its owner")
                     if (
                         event.review_id, event.repository, event.pr_number, event.head_sha,
                         event.criteria_revision_number, event.confirmed_criteria_sha256,
@@ -505,6 +687,181 @@ class ReviewComparison(BaseModel):
                     ):
                         raise ValueError("JUnit audit must match the full owning analysis identity")
         return self
+
+    def junit_link_summaries(self) -> dict[str, tuple[str, ...]]:
+        """Count each direction separately. A removed failure does not establish a retest."""
+        counts: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+        labels = {"passed": "pass", "skipped": "skip", "unavailable": "result unavailable"}
+        for artifact in self.junit_import_changes:
+            for row in artifact.active_mapping_changes() or ():
+                for direction, cid, result, check in (
+                    ("No longer linked", row.previous, row.previous_result, row.previous_check),
+                    ("Newly linked", row.current, row.current_result, row.current_check),
+                ):
+                    if result is not None and cid != "Unmapped":
+                        label = " · ".join(filter(None, (labels.get(result, result), check)))
+                        counts[cid][direction, label] += len(row.case_ids)
+        return {
+            cid: tuple(
+                f"{direction} · JUnit {label} ({total})"
+                for (direction, label), total in sorted(values.items())
+            )
+            for cid, values in counts.items()
+        }
+
+    def junit_count_warning_summary(self) -> str | None:
+        """Count active reports on each side without assuming older imports were checked."""
+        def count(side: Literal["previous", "current"]) -> str:
+            total = 0
+            for row in self.junit_import_changes:
+                ref = getattr(row, side)
+                if ref is None or ref.status == "withdrawn":
+                    continue
+                if ref.status is None or ref.warning_codes is None:
+                    return "unavailable"
+                total += "declared_counts_differ" in ref.warning_codes
+            return str(total)
+
+        previous, current = count("previous"), count("current")
+        if previous == current == "0":
+            return None
+        return (
+            "Active JUnit reports with inconsistent counts · "
+            f"Previous {previous} → Current {current}"
+        )
+
+    def matches_current_junit(self, bundle: ReviewBundle) -> bool:
+        """Require the compared imports, including withdrawals and correction history."""
+        current = [row.current for row in self.junit_import_changes if row.current is not None]
+        if len(current) != len(bundle.junit_evidence_imports):
+            return False
+        observed = {ref.artifact_sha256: ref for ref in current}
+        return len(observed) == len(current) and observed == _junit_references(bundle)
+
+    def cited_level_changes(self) -> dict[str, str]:
+        """Compare the strongest cited candidate on each side using that analysis's IDs."""
+        if self.file_scope is None:
+            return {}
+
+        def levels(snapshot: FileScopeSnapshot, side: str) -> dict[str, EvidenceLevel]:
+            by_id = {
+                ref.evidence_id: ref.evidence_level for row in self.evidence_changes
+                if (ref := getattr(row, side)) is not None
+            }
+            return {
+                cid: max((by_id[key] for key in links), key=lambda e: e.rank,
+                         default=EvidenceLevel.E0)
+                for cid, links in snapshot.finding_evidence_ids.items()
+            }
+
+        old = levels(self.file_scope.previous, "previous")
+        new = levels(self.file_scope.current, "current")
+        return {
+            cid: f"{old[cid].value} → {new[cid].value}"
+            for cid in sorted(old) if old[cid] != new[cid]
+        }
+
+    def citation_recheck_ids(self) -> set[str]:
+        """Also surface links in older comparisons that already captured both findings."""
+        context = self.decision_context_comparison
+        if context is None:
+            return set()
+        prior = {row.criterion_id for row in context.previous.resolutions}
+        return prior & {
+            row.criterion_id for row in self.evidence_changes
+            if row.finding_citation_change(self.file_scope)
+        }
+
+    def runtime_recheck_ids(self) -> set[str]:
+        context = self.decision_context_comparison
+        return {
+            row.criterion_id for row in context.record_changes
+            if row.previous and row.previous.resolution and row.runtime_differences()
+        } if context else set()
+
+    def decision_reference_recheck_ids(self) -> set[str]:
+        context = self.decision_context_comparison
+        return {
+            row.criterion_id for row in context.record_changes if row.evidence_reference_change()
+        } if context else set()
+
+    def decision_recheck_reasons(self) -> dict[str, tuple[str, ...]]:
+        """One advisory entry per prior decision, including changes to linked records."""
+        runtime = self.runtime_recheck_ids()
+        citations = self.citation_recheck_ids()
+        notes = _note_candidate_changes(
+            self.decision_context_comparison, self.file_scope, self.evidence_changes,
+        )
+        cases = _note_case_changes(self.decision_context_comparison, self.junit_import_changes)
+        references = self.reference_recheck_ids()
+        links = self.decision_reference_recheck_ids()
+        # Absence in a different saved review does not establish a revocation.
+        # Use only label changes validated against both decision snapshots.
+        missing = {
+            item.criterion_id: item.previous_decision.value.replace("_", " ").capitalize()
+            for item in self.changed_human_resolutions
+            if item.previous_decision is not None and item.current_decision is None
+        } if self.decision_context_comparison is not None else {}
+        scope_links = self.file_scope.changed_criterion_links() if self.file_scope else {}
+        prior = {
+            row.criterion_id for row in self.decision_context_comparison.previous.resolutions
+        } if self.decision_context_comparison else set()
+        ids = set(self.criteria_requiring_decision_review).union(
+            runtime, citations, references, links, missing, notes, cases,
+            prior & scope_links.keys(),
+        )
+        candidates = {
+            change.criterion_id for change in self.evidence_changes
+            if change.kind is not EvidenceChangeKind.UNCHANGED
+        }
+        findings = {row.criterion_id for row in self.changed_finding_statuses}
+        concerns = self.file_scope.finding_concern_changes() if self.file_scope else {}
+        junit = _changed_junit_criteria(self.junit_import_changes)
+        disputed = set()
+        for change in self.junit_import_changes:
+            if not (
+                change.previous and change.current
+                and change.previous.status == change.current.status == "active"
+            ):
+                continue
+            if differing := change.differing_case_ids():
+                disputed.update(
+                    mapping.criterion_id
+                    for ref in (change.previous, change.current) for mapping in ref.mappings
+                    if not differing.isdisjoint(mapping.test_case_ids)
+                )
+        reasons = {}
+        for cid in sorted(ids):
+            labels = (
+                (cid in runtime, "Runtime evidence changed"),
+                (cid in links, "Decision evidence reference changed"),
+                (cid in citations, "Finding citations changed"),
+                (cid in references, REFERENCE_RECHECK_REASON),
+                (self.previous_head_sha != self.current_head_sha, "Reviewed commit changed"),
+                (self.file_scope and self.file_scope.base_changed, "PR base changed"),
+                (self.ruleset_version_changed, "Ruleset changed"),
+                (cid in findings, "Finding status changed"),
+                (cid in candidates, "Candidate references changed"),
+                (cid in disputed, "Conflicting saved results for the same JUnit artifact"),
+                (cid in junit and cid not in disputed, "Imported JUnit evidence changed"),
+            )
+            details = tuple(label for changed, label in labels if changed) + concerns.get(cid, ())
+            details += tuple(
+                f"{label} · {len(paths)}" for label, paths in scope_links.get(cid, {}).items()
+            )
+            details += notes.get(cid, ()) + cases.get(cid, ())
+            if cid in missing:
+                details += (f"Previous decision · {missing[cid]} · No current decision",)
+            reasons[cid] = details or ("Prior decision to revisit",)
+        return reasons
+
+    def reference_recheck_ids(self) -> set[str]:
+        """Advisory only. A selected reference need not have motivated a decision."""
+        context, selected = self.decision_context_comparison, self.selected_reference_comparison
+        if context is None or selected is None:
+            return set()
+        prior = {row.criterion_id for row in context.previous.resolutions}
+        return prior & selected.lost_active_reference_criteria()
 
     @computed_field
     @property
@@ -588,10 +945,21 @@ class ReviewComparison(BaseModel):
             ):
                 raise ValueError("decision context must match owning repository and provenance")
         old = {item.criterion_id: item.decision for item in context.previous.resolutions}
-        if self.file_scope.base_changed and not old.keys() <= set(
-            self.criteria_requiring_decision_review
-        ):
-            raise ValueError("a changed PR base requires review of all previous decisions")
+        # Older files can predate citation reminders. Derive those for display without
+        # changing the recorded list, but require every original reason for review.
+        required = _decision_review_ids(
+            set(old), self.evidence_changes, self.changed_finding_statuses,
+            self.junit_import_changes, scope=self.file_scope, include_citation_changes=False,
+            source_changed=(
+                self.previous_head_sha != self.current_head_sha
+                or self.file_scope.base_changed is True or self.ruleset_version_changed
+            ),
+        )
+        if not required <= set(self.criteria_requiring_decision_review) <= old.keys():
+            raise ValueError(
+                "decision review must cover changes to the commit, base, ruleset, findings "
+                "and evidence and refer only to previous decisions"
+            )
         new = {item.criterion_id: item.decision for item in context.current.resolutions}
         expected = [
             ResolutionChange(
@@ -679,11 +1047,16 @@ class ReviewComparison(BaseModel):
         if self.file_scope is not None:
             for side in ("previous", "current"):
                 snapshot = getattr(self.file_scope, side)
-                references = {
-                    reference.evidence_id: reference
-                    for change in self.evidence_changes
-                    if (reference := getattr(change, side)) is not None
-                }
+                references: dict[str, EvidenceReference] = {}
+                for change in self.evidence_changes:
+                    reference = getattr(change, side)
+                    if reference is None:
+                        continue
+                    if reference.evidence_id in references:
+                        raise ValueError("scope candidate IDs must be unique per analysis")
+                    if reference.criterion_id not in snapshot.finding_evidence_ids:
+                        raise ValueError("scope candidate must match a confirmed criterion")
+                    references[reference.evidence_id] = reference
                 cited_paths: set[str] = set()
                 inventory_paths = (
                     {item.path for item in snapshot.inventory.files}
@@ -742,9 +1115,8 @@ class ReviewComparison(BaseModel):
 
 
 def _normalized_excerpt(value: str) -> str:
-    return "\n".join(
-        line.strip() for line in value.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    )
+    # A recorded excerpt can be the only source available for an older review.
+    return value.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _reference_sort_key(reference: EvidenceReference) -> tuple:
@@ -977,40 +1349,34 @@ def _resolution_decisions(bundle: ReviewBundle) -> dict[str, HumanDecision]:
     return {resolution.criterion_id: resolution.decision for resolution in bundle.resolutions}
 
 
+def _junit_references(bundle: ReviewBundle) -> dict[str, JUnitImportReference]:
+    if not bundle.junit_evidence_imports:
+        return {}
+    criteria = sorted(item.criterion_id for item in bundle.criteria)
+    withdrawals = {}
+    corrections: dict[str, list[JUnitMappingCorrectionEvent]] = {}
+    for event in bundle.junit_import_events:
+        if event.action == "withdrawn":
+            withdrawals[event.import_id] = event
+        elif event.action == "mapping_corrected":
+            corrections.setdefault(event.import_id, []).append(event)
+    return {
+        item.artifact_sha256: JUnitImportReference.from_import(
+            item, withdrawals.get(item.import_id), corrections.get(item.import_id), criteria,
+        )
+        for item in bundle.junit_evidence_imports
+    }
+
+
 def _compare_junit_imports(
-    previous_items: list[JUnitEvidenceImport],
-    current_items: list[JUnitEvidenceImport],
-    previous_events: list[JUnitImportEvent] | None = None,
-    current_events: list[JUnitImportEvent] | None = None,
-    previous_criterion_ids: list[str] | None = None,
-    current_criterion_ids: list[str] | None = None,
+    previous: ReviewBundle, current: ReviewBundle,
 ) -> list[JUnitImportChange]:
-    previous_by_digest = {item.artifact_sha256: item for item in previous_items}
-    current_by_digest = {item.artifact_sha256: item for item in current_items}
-    previous_audit = {event.import_id: event for event in previous_events or []
-                      if event.action == "withdrawn"}
-    current_audit = {event.import_id: event for event in current_events or []
-                     if event.action == "withdrawn"}
+    previous_by_digest = _junit_references(previous)
+    current_by_digest = _junit_references(current)
     changes: list[JUnitImportChange] = []
-    for digest in sorted(set(previous_by_digest) | set(current_by_digest)):
-        previous_item = previous_by_digest.get(digest)
-        current_item = current_by_digest.get(digest)
-        previous_reference = (
-            JUnitImportReference.from_import(
-                previous_item, previous_audit.get(previous_item.import_id),
-                [event for event in previous_events or [] if event.action == "mapping_corrected"
-                 and event.import_id == previous_item.import_id], previous_criterion_ids,
-            )
-            if previous_item is not None else None
-        )
-        current_reference = (
-            JUnitImportReference.from_import(
-                current_item, current_audit.get(current_item.import_id),
-                [event for event in current_events or [] if event.action == "mapping_corrected"
-                 and event.import_id == current_item.import_id], current_criterion_ids,
-            )
-            if current_item is not None else None
-        )
+    for digest in sorted(previous_by_digest.keys() | current_by_digest.keys()):
+        previous_reference = previous_by_digest.get(digest)
+        current_reference = current_by_digest.get(digest)
         if previous_reference is None:
             kind = JUnitImportChangeKind.ADDED
         elif current_reference is None:
@@ -1048,6 +1414,97 @@ def _changed_junit_criteria(changes: list[JUnitImportChange]) -> set[str]:
               for mapping in event.criterion_mappings),
         )
     }
+
+
+def _note_case_changes(
+    context: DecisionContextComparison | None, imports: list[JUnitImportChange],
+) -> dict[str, tuple[str, ...]]:
+    """A case position is local to a report. Never infer which report the author meant."""
+    if context is None or not imports:
+        return {}
+    mentions = {
+        row.criterion_id: junit_case_mentions(row.comment)
+        for row in context.previous.resolutions if "suite-" in row.comment
+    }
+    wanted = {key for ids in mentions.values() for key in ids}
+    if not wanted:
+        return {}
+    prior: dict[str, set[str]] = defaultdict(set)
+    current: dict[str, set[str]] = defaultdict(set)
+    for change in imports:
+        for ref, index in ((change.previous, prior), (change.current, current)):
+            if ref is None:
+                continue
+            if ref.retained_test_case_ids is None:
+                return {}  # Older comparisons lack a complete catalog.
+            for key in wanted.intersection(ref.retained_test_case_ids):
+                index[key].add(ref.artifact_sha256)
+
+    changes = {}
+    for cid, ids in mentions.items():
+        reminders = []
+        for key in ids:
+            old, new = prior[key], current[key]
+            if not old or old == new:
+                continue
+            if not new:
+                detail = "is absent from current JUnit reports"
+            elif new < old:
+                detail = "now appears in fewer saved JUnit reports"
+            elif old < new:
+                detail = f"now appears in {len(new)} saved JUnit reports"
+            else:
+                detail = "appears in a different set of saved JUnit reports"
+            reminders.append(f"Prior note · {key} {detail}")
+        if reminders:
+            changes[cid] = tuple(reminders)
+    return changes
+
+
+def _note_candidate_changes(
+    context: DecisionContextComparison | None, scope: FileScopeComparison | None,
+    evidence: list[EvidenceChange],
+) -> dict[str, tuple[str, ...]]:
+    """A stable pair of lines can have different IDs in a prior decision note."""
+    if context is None or scope is None:
+        return {}
+    prior = {eid for ids in scope.previous.finding_evidence_ids.values() for eid in ids}
+    current = {eid for ids in scope.current.finding_evidence_ids.values() for eid in ids}
+    renumbered = {
+        row.previous.evidence_id for row in evidence
+        if row.previous and row.current and row.previous.evidence_id != row.current.evidence_id
+    }
+    changes = {}
+    for decision in context.previous.resolutions:
+        reminders = []
+        for eid in candidate_mentions(decision.comment):
+            if eid not in prior:
+                continue
+            if eid not in current:
+                reminders.append(f"Prior note · {eid} is absent from current findings")
+            elif eid in renumbered:
+                reminders.append(f"Prior note · {eid} now points to another candidate")
+        if reminders:
+            changes[decision.criterion_id] = tuple(reminders)
+    return changes
+
+
+def _decision_review_ids(
+    previous: set[str], evidence: list[EvidenceChange], findings: list[FindingStatusChange],
+    imports: list[JUnitImportChange], *, source_changed: bool,
+    scope: FileScopeComparison, include_citation_changes: bool,
+) -> set[str]:
+    if source_changed:
+        return previous
+    changed = {
+        row.criterion_id for row in evidence
+        if row.kind is not EvidenceChangeKind.UNCHANGED
+        or (include_citation_changes and row.finding_citation_change(scope))
+    }
+    changed.update(scope.finding_concern_changes())
+    changed.update(row.criterion_id for row in findings)
+    changed.update(_changed_junit_criteria(imports))
+    return previous & changed
 
 
 def _criteria_source_identity(bundle: ReviewBundle) -> tuple[str, str | None, str, str]:
@@ -1142,35 +1599,31 @@ def compare_reviews(previous: ReviewBundle, current: ReviewBundle) -> ReviewComp
         if previous_resolutions.get(criterion_id) != current_resolutions.get(criterion_id)
     ]
     evidence_changes = _compare_evidence(previous.evidence, current.evidence)
-    junit_import_changes = _compare_junit_imports(
-        previous.junit_evidence_imports, current.junit_evidence_imports,
-        previous.junit_import_events, current.junit_import_events,
-        sorted(x.criterion_id for x in previous.criteria),
-        sorted(x.criterion_id for x in current.criteria),
+    junit_import_changes = _compare_junit_imports(previous, current)
+    scope = FileScopeComparison(
+        previous=FileScopeSnapshot.from_bundle(previous),
+        current=FileScopeSnapshot.from_bundle(current),
     )
-    changed_criterion_ids = {
-        change.criterion_id
-        for change in evidence_changes
-        if change.kind is not EvidenceChangeKind.UNCHANGED
-    }
-    changed_criterion_ids.update(change.criterion_id for change in changed_findings)
-    changed_criterion_ids.update(_changed_junit_criteria(junit_import_changes))
-    if (
-        previous.review.head_sha != current.review.head_sha
-        or previous.review.base_sha != current.review.base_sha
-        or previous.review.ruleset_version != current.review.ruleset_version
-    ):
-        changed_criterion_ids.update(previous_resolutions)
+    ruleset_changed = previous.review.ruleset_version != current.review.ruleset_version
+    rechecks = _decision_review_ids(
+        set(previous_resolutions), evidence_changes, changed_findings, junit_import_changes,
+        source_changed=(
+            previous.review.head_sha != current.review.head_sha
+            or scope.base_changed is True or ruleset_changed
+        ),
+        scope=scope, include_citation_changes=True,
+    )
+    context = DecisionContextComparison.from_bundles(previous, current)
+    rechecks.update(previous_resolutions.keys() & scope.changed_criterion_links().keys())
+    rechecks.update(_note_candidate_changes(context, scope, evidence_changes))
+    rechecks.update(_note_case_changes(context, junit_import_changes))
     return ReviewComparison(
         previous_head_sha=previous.review.head_sha,
         current_head_sha=current.review.head_sha,
         selected_reference_comparison=SelectedReferenceComparison.from_bundles(previous, current),
-        decision_context_comparison=DecisionContextComparison.from_bundles(previous, current),
+        decision_context_comparison=context,
         final_acceptance_comparison=FinalAcceptanceComparison.from_bundles(previous, current),
-        file_scope=FileScopeComparison(
-            previous=FileScopeSnapshot.from_bundle(previous),
-            current=FileScopeSnapshot.from_bundle(current),
-        ),
+        file_scope=scope,
         evidence_changes=evidence_changes,
         changed_finding_statuses=changed_findings,
         changed_human_resolutions=changed_resolutions,
@@ -1181,8 +1634,6 @@ def compare_reviews(previous: ReviewBundle, current: ReviewBundle) -> ReviewComp
             previous_reason_codes=list(previous.gate.reason_codes),
             current_reason_codes=list(current.gate.reason_codes),
         ),
-        ruleset_version_changed=(previous.review.ruleset_version != current.review.ruleset_version),
-        criteria_requiring_decision_review=sorted(
-            set(previous_resolutions) & changed_criterion_ids
-        ),
+        ruleset_version_changed=ruleset_changed,
+        criteria_requiring_decision_review=sorted(rechecks),
     )

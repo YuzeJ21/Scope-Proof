@@ -131,6 +131,14 @@ _DERIVED = {"criterion_changes", "source_text_changed", "source_provenance_chang
             "criterion_order_changed"}
 
 
+def changed_criterion_fields(previous: Criterion, current: Criterion) -> list[str]:
+    """Compare recorded fields literally, without interpreting requirement equivalence."""
+    return sorted(
+        field for field in Criterion.model_fields
+        if getattr(previous, field) != getattr(current, field)
+    )
+
+
 class RecordedCriteriaDiff(BaseModel):
     """Compare complete recorded requirements without comparing evidence."""
 
@@ -165,10 +173,8 @@ class RecordedCriteriaDiff(BaseModel):
         for key in sorted(previous.keys() | current.keys()):
             old_position, old = previous.get(key, (None, None))
             new_position, new = current.get(key, (None, None))
-            changed = sorted(
-                field for field in Criterion.model_fields
-                if old is not None and new is not None
-                and getattr(old, field) != getattr(new, field)
+            changed = (
+                changed_criterion_fields(old, new) if old is not None and new is not None else []
             )
             kind = ("only_current" if old is None else "only_previous" if new is None
                     else "fields_changed" if changed else "identical")

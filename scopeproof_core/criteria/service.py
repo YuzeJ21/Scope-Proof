@@ -8,6 +8,19 @@ _LIST_MARKER = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
 _COMPOUND_MARKERS = re.compile(r"\b(?:and|以及|并且|同时)\b", re.IGNORECASE)
 
 
+# Keep literal examples distinct from deletion markup in a single list item.
+MARKDOWN_STRIKE = r"(?<![~\\])(?P<strike>~{1,2})(?![~\s])[^~\r\n]+?(?<![\s\\])(?P=strike)(?!~)"
+_DELETION = re.compile(
+    MARKDOWN_STRIKE + r"|(?<!\\)<(?:del|strike|s)(?:\s+[^<>]*)?>", re.IGNORECASE,
+)
+_INLINE_CODE = re.compile(r"(?<!`)(`{1,3})(?!`)[^`\r\n]+\1(?!`)")
+
+
+def has_crossed_out_wording(text: str) -> bool:
+    """Warn about possible deleted scope without silently editing the requirement."""
+    return _DELETION.search(_INLINE_CODE.sub("_", text)) is not None
+
+
 def parse_criteria(text: str) -> list[CriterionDraft]:
     """Treat each non-empty input line as one user-owned criterion."""
     prepared: list[str] = []
@@ -27,6 +40,12 @@ def validate_criteria(criteria: list[Criterion]) -> list[CriterionWarning]:
     seen: dict[str, str] = {}
     for criterion in criteria:
         normalized = " ".join(criterion.text.casefold().split())
+        if has_crossed_out_wording(criterion.text):
+            warnings.append(CriterionWarning(
+                criterion_id=criterion.criterion_id, code="crossed_out_wording",
+                message="Check crossed-out wording. Keep only the intended requirement "
+                "or remove the item if it no longer applies.",
+            ))
         if _COMPOUND_MARKERS.search(criterion.text):
             warnings.append(
                 CriterionWarning(

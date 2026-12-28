@@ -44,6 +44,39 @@ def first_criterion_id(state: ReviewState) -> str:
     return state.bundle.criteria[0].criterion_id
 
 
+def test_explicit_zero_is_a_validated_pass_caution_without_changing_older_records():
+    from scopeproof_core.reviews.junit_audit import locate_junit_cases
+    from tests.reporting.test_junit_correction import CASE1, CASE2, correction_state
+
+    state = correction_state(
+        b'<testsuite><testcase name="one" assertions="00"/>'
+        b'<testcase name="two" assertions="0"><failure/></testcase></testsuite>'
+    )
+    payload = state.model_dump(mode="json")
+    report, = payload["bundle"]["junit_evidence_imports"]
+    first, failed, missing = report["test_cases"]
+    assert first["zero_assertions_reported"] is True
+    assert "zero_assertions_reported" not in failed and "zero_assertions_reported" not in missing
+    failed["zero_assertions_reported"] = True
+    with pytest.raises(ValidationError, match="passing case"):
+        ReviewState.model_validate(payload)
+    failed.pop("zero_assertions_reported")
+    first["zero_assertions_reported"] = "true"
+    with pytest.raises(ValidationError):
+        ReviewState.model_validate(payload)
+    first["zero_assertions_reported"] = True
+    warnings = report.pop("parser_warnings")
+    with pytest.raises(ValidationError, match="assertion warning"):
+        ReviewState.model_validate(payload)
+    report["parser_warnings"] = warnings
+    first.pop("zero_assertions_reported")
+    legacy = ReviewState.model_validate(payload)
+    assert legacy.model_dump(mode="json") == payload
+    cases = locate_junit_cases(legacy.bundle, (CASE1, CASE2))
+    assert cases[CASE1][0].report_check == "Report includes a zero-assertion pass · Case unknown"
+    assert not cases[CASE2][0].report_check
+
+
 def test_parser_returns_sanitized_cases_and_computed_totals() -> None:
     parsed = parse_junit_artifact(TWO_CASE_XML)
 
@@ -88,6 +121,48 @@ def test_parser_rejects_unsupported_outcome_attributes(namespace: bytes, attribu
         JUnitImportError, match=r"unsupported outcome attribute|namespaces are unsupported"
     ):
         parse_junit_artifact(xml)
+
+
+@pytest.mark.parametrize("xml", [
+    b'<testsuite><testcase name="x">FAILED private</testcase></testsuite>',
+    b'<testsuite><testcase name="x"><![CDATA[<skipped/> private]]></testcase></testsuite>',
+    b'<testsuite><testcase name="x"><system-out/>ERROR private</testcase></testsuite>',
+    b'<testsuite><testcase name="x"><properties>FAILED private</properties></testcase></testsuite>',
+    b'<testsuite><testcase name="x"><properties><property name="build" value="1"/>'
+    b'ERROR private</properties></testcase></testsuite>',
+    b'<testsuite>private<testcase name="x"/></testsuite>',
+    b'<testsuite><testcase name="x"/>private</testsuite>',
+    b'<testsuites><testsuite><testcase name="x"/></testsuite>private</testsuites>',
+])
+def test_unstructured_outcome_text_never_defaults_to_passed(xml):
+    from functools import partial
+
+    from scopeproof_core.importers.ci_attempt import parse_ci_attempt, prepare_junit_report
+
+    for parse in (
+        parse_junit_artifact, parse_ci_attempt, prepare_junit_report,
+        partial(prepare_junit_report, opaque_ids=True),
+    ):
+        with pytest.raises(JUnitImportError, match="unexpected text") as error:
+            parse(xml)
+        assert "private" not in str(error.value)
+
+
+def test_pretty_printed_results_keep_marker_outcomes_and_discard_diagnostics():
+    parsed = parse_junit_artifact(
+        b'<testsuites>\n  <testsuite>\r\n'
+        b'  <testcase name="ok">\n    <properties>\n'
+        b'      <property name="build">private</property>\n    </properties>\n'
+        b'    <system-out>private</system-out>\n</testcase>\n'
+        b'  <testcase name="no">\n<failure>private</failure>\n</testcase>\n'
+        b'  <testcase name="later"><skipped>private</skipped></testcase>\n'
+        b'  <testcase name="broken"><error>private</error></testcase>\n'
+        b'  </testsuite>\n</testsuites>'
+    )
+    assert parsed.totals.model_dump() == {
+        "total": 4, "passed": 1, "failures": 1, "errors": 1, "skipped": 1,
+    }
+    assert "private" not in parsed.model_dump_json()
 
 
 def test_parser_rejects_namespaced_suite_count_attribute() -> None:
@@ -189,6 +264,48 @@ def test_parser_redacts_scheme_like_names(unsafe_name: str) -> None:
 
     assert parsed.suites[0].test_cases[0].test_name == "Redacted test name 0001"
     assert unsafe_name not in parsed.model_dump_json()
+
+
+@pytest.mark.parametrize("opaque", [False, True])
+def test_assertion_totals_match_individual_cases_without_changing_outcomes(opaque):
+    from scopeproof_core.importers.ci_attempt import parse_ci_attempt, prepare_junit_report
+
+    xml = (
+        b'<testsuites assertions="5"><testsuite name="one" assertions="2">'
+        b'<testcase name="a" assertions="2"/><testcase name="b" assertions="0"/>'
+        b'</testsuite><testsuite name="two" assertions="3">'
+        b'<testcase name="c" assertions="3"><failure/></testcase>'
+        b'<testcase name="d" assertions="0"><skipped/></testcase>'
+        b'</testsuite></testsuites>'
+    )
+    parsed = parse_junit_artifact(xml)
+    assert (parsed.totals.passed, parsed.totals.failures, parsed.totals.skipped) == (2, 1, 1)
+    report = prepare_junit_report(xml, opaque_ids=opaque)
+    assert report.count('assertions="0"') == 1 and report.count("assertions=") == 1
+    preview = parse_ci_attempt(report.encode())
+    assert list(preview.outcomes.values()) == ["passed", "passed", "failed", "skipped"]
+    assert any("zero assertions" in w for w in preview.warnings)
+
+
+@pytest.mark.parametrize(("root", "suite", "case"), [
+    ("0", "1", "1"), ("1", "0", "1"), (None, "2", "1"), ("1", None, "0"),
+    ("0", "0", None), ("0", None, None), ("1", "1", "-1"), ("1.0", "1", "1"),
+    ("1", "1", "1_0"), ("1", "one", "1"), ("1", "1", "0" * 5000),
+])
+def test_unreconciled_assertion_totals_cannot_be_stripped_during_preparation(root, suite, case):
+    from scopeproof_core.importers.ci_attempt import prepare_junit_report
+
+    def attribute(value):
+        return f' assertions="{value}"' if value is not None else ""
+
+    xml = (
+        f'<testsuites{attribute(root)}><testsuite{attribute(suite)}>'
+        f'<testcase name="privateCase"{attribute(case)}/></testsuite></testsuites>'
+    ).encode()
+    for operation in (parse_junit_artifact, prepare_junit_report):
+        with pytest.raises(JUnitImportError, match="assertion") as exc:
+            operation(xml)
+        assert "privateCase" not in str(exc.value)
 
 
 def test_parser_reports_declared_count_mismatches_without_trusting_them() -> None:

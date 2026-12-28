@@ -29,7 +29,7 @@ def test_preview_linked_issue_does_not_confirm_criteria_or_assume_checked_means_
         app = copy.click().run()
         assert not app.exception
         assert app.text_area(key="requirements_input").value == TICKET
-        app = app.toggle(key="checklist_mode").set_value(True).run()
+        assert app.toggle(key="checklist_mode").value
         assert not app.session_state["criteria"]
         assert app.button(key="run_analysis").disabled
         assert any("L4 · AC-01   Export CSV" in el.value for el in app.code)
@@ -51,6 +51,57 @@ def test_preview_linked_issue_does_not_confirm_criteria_or_assume_checked_means_
         assert provenance.source_revision == issue.updated_at
         assert not app.session_state["resolutions"]
         fetch.assert_called_once()
+
+
+def test_preview_marks_crossed_out_words_and_tracks_explicit_scope_edits():
+    ticket = TICKET.replace("Export CSV", "Export ~~CSV~~ JSON")
+    app = new_app()
+    app.text_area(key="requirements_input").set_value(ticket).run()
+    app.toggle(key="checklist_mode").set_value(True).run()
+    assert any("crossed-out wording" in w.value and "AC-01 (L4)" in w.value for w in app.warning)
+    assert any("Export ~~CSV~~ JSON" in block.value for block in app.code)
+    app.button(key=f"prepare_list_{source_text_sha256(ticket)}").click().run()
+    assert not app.exception and not app.session_state["criteria_confirmed"]
+    assert app.session_state["criteria"][0].text == "Export ~~CSV~~ JSON"
+    assert any("AC-01" in w.value and "crossed-out wording" in w.value for w in app.warning)
+    app.text_input(key="criterion_text_AC-01").set_value("Export JSON").run()
+    assert not any("crossed-out wording" in w.value for w in app.warning)
+    assert app.button(key="run_analysis").disabled
+    app.text_input(key="criteria_source_reference").set_value("https://example.org/ticket/42")
+    app.text_input(key="criteria_source_confirmer").set_value("Fixture reviewer").run()
+    app.button(key="confirm_criteria").click().run()
+    assert not app.exception and app.session_state["criteria_confirmed"]
+    first, second = app.session_state["criteria"]
+    assert (first.text, first.source_span, second.criterion_id) == ("Export JSON", "L4", "AC-02")
+    assert app.session_state["source_text"] == ticket and not app.session_state["resolutions"]
+
+
+def test_editor_quotes_only_matched_checklist_lines_from_the_prepared_text():
+    app = new_app()
+    app.text_area(key="requirements_input").set_value(TICKET).run()
+    app.toggle(key="checklist_mode").set_value(True).run()
+    app.button(key=f"prepare_list_{source_text_sha256(TICKET)}").click().run()
+
+    def editor(cid):
+        panel, = [e for e in app.expander if e.label.startswith(f"{cid} · ")]
+        return panel
+
+    assert any("Prepared checklist · L4" in c.value for c in editor("AC-01").caption)
+    assert [t.value for t in editor("AC-02").text] == ["Escape the `values`"]
+    assert not any("Ignore me" in t.value for t in app.text)
+    app.text_area(key="split_criterion_text").set_value("Export filtered CSV\nUse UTF-8").run()
+    app.button(key="split_criterion_ui").click().run()
+    assert not app.exception
+    assert [t.value for t in editor("AC-01").text] == ["Export CSV", "Export filtered CSV"]
+    assert [t.value for t in editor("AC-03").text] == ["Use UTF-8"]
+    assert not any("Prepared checklist" in c.value for c in editor("AC-03").caption)
+    assert any("Prepared checklist · L5" in c.value for c in editor("AC-02").caption)
+    app.text_area(key="requirements_input").set_value(TICKET.replace("CSV", "PDF")).run()
+    assert not any("Prepared checklist" in c.value for c in app.caption)
+    assert app.button(key="run_analysis").disabled and app.button(key="confirm_criteria").disabled
+    app.button(key="discard_requirements_draft").click().run()
+    assert [t.value for t in editor("AC-01").text] == ["Export CSV", "Export filtered CSV"]
+    assert not app.session_state["criteria_confirmed"] and not app.session_state["resolutions"]
 
 
 def test_ambiguous_preview_preserves_prior_confirmation_and_prevents_stale_analysis() -> None:
@@ -75,6 +126,26 @@ def test_ambiguous_preview_preserves_prior_confirmation_and_prevents_stale_analy
     app = app.button(key="discard_requirements_draft").click().run()
     assert not app.exception
     assert not app.button(key="run_analysis").disabled
+
+
+def test_subsection_cannot_prepare_a_partial_list_or_lose_the_ticket():
+    ticket = "## Acceptance Criteria\n- Export CSV\n### Empty selection\n- Show a warning"
+    app = new_app().run()
+    app.text_area(key="requirements_input").set_value(ticket).run()
+    app.toggle(key="checklist_mode").set_value(True).run()
+    assert not app.exception
+    assert any("Check line 3" in warning.value for warning in app.warning)
+    assert app.text_area(key="requirements_input").value == ticket
+    assert app.button(key=f"prepare_list_{source_text_sha256(ticket)}").disabled
+    assert not app.session_state["criteria"] and app.button(key="run_analysis").disabled
+    flat = ticket.replace("### Empty selection\n- Show", "- For an empty selection, show")
+    app.text_area(key="requirements_input").set_value(flat).run()
+    app.button(key=f"prepare_list_{source_text_sha256(flat)}").click().run()
+    assert not app.exception
+    assert [(c.source_span, c.text) for c in app.session_state["criteria"]] == [
+        ("L2", "Export CSV"), ("L3", "For an empty selection, show a warning"),
+    ]
+    assert not app.session_state["criteria_confirmed"] and app.button(key="run_analysis").disabled
 
 
 def test_sample_criteria_cannot_be_carried_into_a_live_pr() -> None:
@@ -133,3 +204,18 @@ def test_switching_from_edited_sample_protects_new_draft_criteria() -> None:
     assert not app.button(key="fetch_pr").disabled
     app = app.text_input(key="pr_url").set_value("https://github.com/sample/project/pull/45").run()
     assert app.button(key="fetch_pr").disabled
+
+
+def test_ticket_examples_are_preserved_with_the_visible_list_and_never_executed():
+    app = new_app()
+    text = "```python\nraise AssertionError()\n```\n" + TICKET
+    app.text_area(key="requirements_input").set_value(text).run()
+    app.toggle(key="checklist_mode").set_value(True).run()
+    assert any("L7 · AC-01   Export CSV" in el.value for el in app.code)
+    assert app.button(key="run_analysis").disabled
+    app.button(key=f"prepare_list_{source_text_sha256(text)}").click().run()
+    assert not app.exception
+    assert app.session_state["source_text"] == text
+    assert [item.source_span for item in app.session_state["criteria"]] == ["L7", "L8"]
+    assert not app.session_state["criteria_confirmed"]
+    assert app.button(key="run_analysis").disabled

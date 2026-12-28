@@ -104,3 +104,41 @@ def test_installed_ci_snapshot_follows_two_builds_without_mutating_reviews(tmp_p
     assert "exact-head run" in failure.stderr
     assert not wrong_output.exists()
     assert {path: path.read_bytes() for path in storage.glob("*.json")} == reviewed
+
+
+def test_installed_rerun_matches_grouped_cli_and_expires_at_note(tmp_path):
+    interpreter = os.environ.get("SCOPEPROOF_INSTALLED_PYTHON")
+    if not interpreter:
+        pytest.skip("set SCOPEPROOF_INSTALLED_PYTHON to an isolated installed-wheel interpreter")
+    tests = Path(__file__).resolve().parents[1]
+    for name in ("saved_comparison_fixture.py", "installed_ci_rerun_fixture.py"):
+        shutil.copyfile(tests / name, tmp_path / name)
+
+    def installed(*args):
+        result = subprocess.run(
+            [interpreter, "-X", "utf8", "-I", *args], cwd=tmp_path, capture_output=True,
+            text=True, encoding="utf-8", timeout=120, check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    installed("installed_ci_rerun_fixture.py")
+    record, = (tmp_path / "reviews").glob("*.json")
+    original = record.read_bytes()
+    pair = tmp_path / "pair.json"
+    original_pair = pair.read_bytes()
+    runs = installed(
+        "-m", "scopeproof_core.cli", "list-ci-runs", record.stem, "--storage-dir", "reviews",
+        "--saved-comparison", "pair.json", "--criterion", "AC-01",
+    )
+    assert "Run ID · 88/attempts/2" in runs and "No report checked" in runs
+    installed(
+        "-m", "scopeproof_core.cli", "ci-snapshot", record.stem, "--storage-dir", "reviews",
+        "--saved-comparison", "pair.json", "--format", "grouped-html", "--output", "cli.html",
+        "--run-report", "88/attempts/2", "retry.json",
+    )
+    assert (tmp_path / "cli.html").read_text(encoding="utf-8") == (
+        tmp_path / "workbench.html"
+    ).read_text(encoding="utf-8")
+    assert record.read_bytes() == original
+    assert pair.read_bytes() == original_pair

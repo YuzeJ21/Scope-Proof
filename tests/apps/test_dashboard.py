@@ -124,6 +124,16 @@ def test_ci_advice_distinguishes_conflicting_runs_from_missing_results_and_past_
     assert not CIStatusView(passing, history=filled).review_advisory
 
 
+def test_independent_source_warnings_stay_visible_with_a_pending_rerun():
+    history = AttemptHistory(gaps=("missing",), recovery="unconfirmed")
+    view = CIStatusView(
+        [], pending_rerun=True, history=history, archive_warnings=("Check ZIP",),
+    )
+    assert "awaiting confirmation" in view.review_advisory
+    assert "Check the ZIP source" in view.review_advisory
+    assert "earlier gaps remain unconfirmed" in view.review_advisory
+
+
 def test_switching_saved_reviews_resets_inspection_and_filters_only_on_switch():
     from scopeproof_core.storage.json_store import JsonReviewStore, default_local_review_directory
     from tests.apps.test_streamlit_app import saved_demo_review, select_saved_review
@@ -153,3 +163,107 @@ def test_switching_saved_reviews_resets_inspection_and_filters_only_on_switch():
         f"inspect_matrix_AC-0{i}" for i in range(1, 5)
     ]
     assert before == {p.name: p.read_bytes() for p in store.directory.glob("*.json")}
+
+
+@pytest.mark.parametrize("cause", ["runtime", "selection", "runtime_and_base", "unreviewed"])
+def test_comparison_summary_includes_advisory_decisions_once(cause):
+    from apps.web.dashboard import _comparison_summary
+    from apps.web.review_queue import queue_entries
+    from scopeproof_core.reporting.exporters import export_comparison_markdown
+    from scopeproof_core.reviews.comparison import compare_reviews
+    from tests.reviews.test_decision_context_comparison import (
+        decision_bundle,
+        redirected_runtime_pair,
+    )
+    from tests.reviews.test_reference_audit import withdraw
+    from tests.saved_comparison_fixture import saved_comparison_states
+
+    if cause == "selection":
+        _, old = saved_comparison_states(selected_references=True, final_acceptance_context=True)
+        previous, current = old.bundle, withdraw(old).bundle
+    elif cause == "unreviewed":
+        previous = decision_bundle(decision=False)
+        current = previous.model_copy(deep=True)
+        current.runtime_evidence[0].result = "Updated result"
+    else:
+        previous, current = redirected_runtime_pair()
+        if cause == "runtime_and_base":
+            current.review.base_sha = "f" * 40
+    before = current.model_dump_json()
+    comparison = compare_reviews(previous, current)
+    summary = _comparison_summary(comparison)
+    section = export_comparison_markdown(comparison).partition(
+        "## Prior Decisions Requiring Review"
+    )[2].split("## ")[0]
+    expected = 0 if cause == "unreviewed" else 1
+    assert f"{expected} to revisit" in summary
+    assert section.count(r"AC\-01") == expected
+    if cause == "runtime_and_base":
+        row, = queue_entries(current, comparison=comparison)
+        for reason in ("Runtime evidence changed", "PR base changed"):
+            assert reason in row.changes and reason in section
+    assert current.model_dump_json() == before
+
+
+def test_commit_recheck_explains_why_without_carrying_forward_a_decision():
+    from apps.web.review_queue import queue_entries
+    from scopeproof_core.reporting.exporters import export_comparison_markdown
+    from scopeproof_core.reviews.comparison import compare_reviews
+    from tests.saved_comparison_fixture import saved_comparison_states
+
+    _, previous = saved_comparison_states(final_acceptance_context=True)
+    current, _ = saved_comparison_states()
+    pair = compare_reviews(previous.bundle, current.bundle)
+    row, = queue_entries(current.bundle, comparison=pair)
+    section = export_comparison_markdown(pair).partition(
+        "## Prior Decisions Requiring Review"
+    )[2].split("## ")[0]
+    assert "Reviewed commit changed" in row.changes and "Reviewed commit changed" in section
+    assert "Awaiting decision" in row.reasons
+    assert not current.bundle.resolutions
+
+
+@pytest.mark.parametrize(("decision", "label"), [
+    ("accepted_exception", "Accepted exception"), ("change_required", "Change required"),
+    ("not_in_scope", "Not in scope"),
+])
+def test_prior_decision_without_a_current_record_remains_visible_on_unchanged_source(
+    decision, label,
+):
+    from apps.web.dashboard import _comparison_summary
+    from apps.web.review_queue import queue_entries
+    from scopeproof_core.reporting.exporters import (
+        export_comparison_json,
+        export_comparison_markdown,
+    )
+    from scopeproof_core.reviews.comparison import ReviewComparison, compare_reviews
+    from scopeproof_core.reviews.lifecycle import append_resolution
+    from scopeproof_core.schemas.models import HumanDecision, ResolutionEvent
+    from tests.saved_comparison_fixture import saved_comparison_states
+
+    current, _ = saved_comparison_states()
+    previous = append_resolution(current.model_copy(deep=True), ResolutionEvent(
+        criterion_id="AC-01", decision=HumanDecision(decision), comment="Private rationale",
+    ))
+    original = current.model_dump_json(), previous.model_dump_json()
+    encoded = export_comparison_json(compare_reviews(previous.bundle, current.bundle))
+    pair = ReviewComparison.model_validate_json(encoded)
+    assert not pair.criteria_requiring_decision_review
+    assert "1 to revisit" in _comparison_summary(pair)
+    reason = f"Previous decision · {label} · No current decision"
+    entry, = queue_entries(current.bundle, comparison=pair)
+    assert entry.changes == (reason,) and "Awaiting decision" in entry.reasons
+    assert "Recheck decision" not in entry.reasons
+    section = export_comparison_markdown(pair).partition(
+        "## Prior Decisions Requiring Review"
+    )[2].split("## ")[0]
+    assert section.count(r"AC\-01") == 1 and reason in section
+    assert "Private rationale" not in section and "revoked" not in section.lower()
+    assert not compare_reviews(current.bundle, previous.bundle).decision_recheck_reasons()
+    assert not compare_reviews(previous.bundle, previous.bundle).decision_recheck_reasons()
+    legacy = pair.model_dump(mode="json")
+    legacy.pop("decision_context_comparison")
+    legacy.pop("final_acceptance_comparison")
+    assert not ReviewComparison.model_validate(legacy).decision_recheck_reasons()
+    assert export_comparison_json(pair) == encoded and not current.bundle.resolutions
+    assert original == (current.model_dump_json(), previous.model_dump_json())

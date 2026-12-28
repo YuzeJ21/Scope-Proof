@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from hashlib import sha256
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, computed_field, model_validator
@@ -13,6 +15,32 @@ from scopeproof_core.schemas.models import (
     IngestionState,
     ReviewBundle,
 )
+
+_Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+def _list_digest(items: list[str]) -> str | None:
+    if not items:
+        return None
+    canonical = json.dumps(sorted(set(items)), separators=(",", ":"))
+    return sha256(canonical.encode()).hexdigest()
+
+
+class FindingConcerns(BaseModel, extra="forbid", frozen=True):
+    """Compare recorded gaps without copying private finding details into a comparison."""
+
+    missing_evidence_sha256: _Digest | None
+    contradictions_sha256: _Digest | None
+
+    @classmethod
+    def for_bundle(cls, bundle: ReviewBundle) -> dict[str, FindingConcerns]:
+        return {
+            item.criterion_id: cls(
+                missing_evidence_sha256=_list_digest(item.missing_evidence),
+                contradictions_sha256=_list_digest(item.contradictions),
+            )
+            for item in sorted(bundle.findings, key=lambda row: row.criterion_id)
+        }
 
 
 class FileScopeSnapshot(BaseModel):
@@ -28,6 +56,8 @@ class FileScopeSnapshot(BaseModel):
     normalized_criteria_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None
     criterion_ids: list[str]
     finding_evidence_ids: dict[str, list[str]]
+    # Missing on older comparisons. A null digest inside a recorded row means an empty list.
+    finding_concerns: dict[str, FindingConcerns] | None = None
     inventory: ChangedFileInventory | None
     cited_paths: list[str]
     latest_decisions: list[FileScopeDecision]
@@ -54,6 +84,11 @@ class FileScopeSnapshot(BaseModel):
             values != sorted(set(values)) for values in self.finding_evidence_ids.values()
         ):
             raise ValueError("scope finding links must match the confirmed criteria")
+        if (
+            self.finding_concerns is not None
+            and sorted(self.finding_concerns) != self.criterion_ids
+        ):
+            raise ValueError("finding concerns must match the confirmed criteria")
         if self.ingestion_state is IngestionState.COMPLETE and (
             self.skipped_files or self.ingestion_warnings
         ):
@@ -123,6 +158,7 @@ class FileScopeSnapshot(BaseModel):
             finding_evidence_ids={
                 item.criterion_id: sorted(set(item.evidence_ids)) for item in bundle.findings
             },
+            finding_concerns=FindingConcerns.for_bundle(bundle),
             inventory=copied_inventory,
             cited_paths=sorted(cited),
             latest_decisions=[latest[path].model_copy(deep=True) for path in sorted(latest)],
@@ -158,7 +194,45 @@ class FileScopeComparison(BaseModel):
             or self.previous.criterion_ids != self.current.criterion_ids
         ):
             raise ValueError("scope snapshots require matching confirmed criteria identity")
+        if (self.previous.finding_concerns is None) != (self.current.finding_concerns is None):
+            raise ValueError("finding concerns must be present on both sides or neither")
         return self
+
+    def changed_criterion_links(self) -> dict[str, dict[str, list[str]]]:
+        """Compare explicit scope assignments, never infer links from a file name."""
+        if self.previous.inventory is None or self.current.inventory is None:
+            return {}
+        before, after = (
+            {(d.criterion_id, d.path) for d in side.latest_decisions if d.criterion_id is not None}
+            for side in (self.previous, self.current)
+        )
+        changes: dict[str, dict[str, list[str]]] = {}
+        for label, links in (
+            ("File scope links added", after - before),
+            ("File scope links no longer recorded", before - after),
+        ):
+            for cid, path in sorted(links):
+                changes.setdefault(cid, {}).setdefault(label, []).append(path)
+        return changes
+
+    def finding_concern_changes(self) -> dict[str, tuple[str, ...]]:
+        previous, current = self.previous.finding_concerns, self.current.finding_concerns
+        if previous is None or current is None:
+            return {}
+        changes = {}
+        for cid, old in previous.items():
+            new = current[cid]
+            labels = []
+            for label, before, after in (
+                ("Missing evidence list", old.missing_evidence_sha256, new.missing_evidence_sha256),
+                ("Recorded contradictions", old.contradictions_sha256, new.contradictions_sha256),
+            ):
+                if before != after:
+                    kind = "added" if before is None else "removed" if after is None else "changed"
+                    labels.append(f"{label} {kind}")
+            if labels:
+                changes[cid] = tuple(labels)
+        return changes
 
     @model_validator(mode="before")
     @classmethod

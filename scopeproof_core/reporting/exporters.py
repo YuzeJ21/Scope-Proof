@@ -7,6 +7,7 @@ import html
 import io
 import json
 import string
+from collections import Counter
 
 from scopeproof_core.gates.evaluator import unresolved_changed_file_paths
 from scopeproof_core.gates.guidance import gate_guidance
@@ -20,13 +21,16 @@ from scopeproof_core.presentation import (
     comparison_candidate_label,
     criterion_coverage_rows,
     evidence_status_text,
+    linked_verification_level,
     review_status_label,
+    verification_level_label,
 )
 from scopeproof_core.reporting.references import (
     is_linkable_artifact_reference,
     render_artifact_reference_markdown,
 )
 from scopeproof_core.reviews.comparison import (
+    CITED_LEVEL_GUIDE,
     GATE_REASON_COMPARISON_BOUNDARY,
     GATE_REASON_COMPARISON_UNAVAILABLE,
     EvidenceReference,
@@ -41,6 +45,7 @@ from scopeproof_core.reviews.final_acceptance_comparison import (
     FinalAcceptanceComparison,
 )
 from scopeproof_core.reviews.junit_audit import (
+    cross_import_outcomes,
     effective_junit_mappings,
     junit_correction_fields,
     junit_import_status,
@@ -48,19 +53,30 @@ from scopeproof_core.reviews.junit_audit import (
     junit_mapping_correction_events,
     junit_mapping_criterion_ids,
     junit_withdrawal_fields,
+    mixed_junit_labels,
+    unassigned_junit_cases,
 )
 from scopeproof_core.reviews.lifecycle import (
     FinalAcceptanceBlocker,
+    ResolutionEventStatus,
     _validated_final_acceptance_blockers,
     below_required_manual_verification_ids,
     resolution_event_statuses,
 )
 from scopeproof_core.reviews.reference_audit import reference_status
+from scopeproof_core.reviews.related_source import (
+    AutomaticLineGaps,
+    automatic_implementation_gaps,
+    automatic_test_gaps,
+    uncited_identifiers,
+)
 from scopeproof_core.reviews.resolution_history import (
     LEGACY_RUNTIME_LINK,
     RESOLUTION_HISTORY_BOUNDARY,
     RESOLUTION_HISTORY_EMPTY,
-    resolution_history_event_fields,
+    acceptance_order_warning,
+    current_recheck_warnings,
+    resolution_history_rows,
 )
 from scopeproof_core.reviews.selected_reference_comparison import (
     SELECTED_REFERENCE_COMPARISON_BOUNDARY,
@@ -72,15 +88,28 @@ from scopeproof_core.schemas.models import (
     CriteriaSourceProvenance,
     CriterionRetrievalDiagnostic,
     EvidenceItem,
+    EvidenceLevel,
     HumanDecision,
     JUnitCaseResult,
+    JUnitCaseStatus,
+    JUnitCriterionMapping,
     JUnitEvidenceImport,
     ReviewBundle,
     ReviewerSelectedReference,
     ReviewState,
 )
+from scopeproof_core.verification.plan import current_decision_cautions, verification_plans
 
 ExportableReview = ReviewBundle | ReviewState
+
+_REQUIREMENT_LEVEL_GUIDE = (
+    f"{CITED_LEVEL_GUIDE} E3 requires recorded runtime verification. "
+    "E4 requires explicit human acceptance for the reviewed commit."
+)
+
+
+def _criterion_levels(required: EvidenceLevel, candidate: EvidenceLevel) -> str:
+    return f"Required evidence · {required.value} | Candidate level · {candidate.value}"
 
 
 def _analysis_source_text(bundle: ReviewBundle) -> str:
@@ -122,6 +151,13 @@ def _render_markdown_code(value: str) -> str:
     return f"<code>{html.escape(normalized, quote=True)}</code>"
 
 
+def _history_note_block(label: str, value: str) -> str | None:
+    """Keep editable CI paragraphs intact when copying a recorded note from the report."""
+    if label == "Reviewer note" and ("\n" in value or "\r" in value):
+        return f"<pre><code>{html.escape(value)}</code></pre>"
+    return None
+
+
 def _resolution_history_markdown(state: ReviewState | None) -> list[str]:
     lines = ["## Resolution History", ""]
     if state is None:
@@ -132,16 +168,28 @@ def _resolution_history_markdown(state: ReviewState | None) -> list[str]:
         RESOLUTION_HISTORY_BOUNDARY, "",
         f"Active criteria revision: {state.criteria_revision.number}", "",
     ])
-    statuses = resolution_event_statuses(state.resolution_events, state.criteria_revision.number)
-    for position, (event, status) in enumerate(
-        zip(state.resolution_events, statuses, strict=True), 1,
-    ):
+    for position, _, fields in resolution_history_rows(state):
         lines.append(f"### Event {position}")
         lines.append("")
-        for label, value in resolution_history_event_fields(event, status):
-            lines.append(f"- **{label}:** {_escape_markdown_text(value)}")
+        for label, value in fields:
+            if block := _history_note_block(label, value):
+                lines.extend([f"- **{label}:**", "", block, ""])
+            else:
+                lines.append(f"- **{label}:** {_escape_markdown_text(value)}")
         lines.append("")
     return lines
+
+
+def _current_decision_links(state: ReviewState | None) -> dict[str | None, str]:
+    """Use only generated positions as anchors. Recorded IDs and notes stay inert."""
+    if not state:
+        return {}
+    events = state.resolution_events
+    statuses = resolution_event_statuses(events, state.criteria_revision.number)
+    return {
+        event.criterion_id: f' · <a href="#resolution-event-{i}">View event {i}</a>'
+        for i, event in enumerate(events, 1) if statuses[i - 1] is ResolutionEventStatus.CURRENT
+    }
 
 
 def _resolution_history_html(state: ReviewState | None) -> list[str]:
@@ -154,13 +202,11 @@ def _resolution_history_html(state: ReviewState | None) -> list[str]:
         f"<p>{RESOLUTION_HISTORY_BOUNDARY}</p>",
         f"<p>Active criteria revision: {state.criteria_revision.number}</p>",
     ])
-    statuses = resolution_event_statuses(state.resolution_events, state.criteria_revision.number)
-    for position, (event, status) in enumerate(
-        zip(state.resolution_events, statuses, strict=True), 1,
-    ):
-        lines.append(f"<h3>Event {position}</h3><dl>")
-        for label, value in resolution_history_event_fields(event, status):
-            lines.append(f"<dt>{label}</dt><dd><code>{html.escape(value)}</code></dd>")
+    for position, _, fields in resolution_history_rows(state):
+        lines.append(f'<h3 id="resolution-event-{position}">Event {position}</h3><dl>')
+        for label, value in fields:
+            content = _history_note_block(label, value) or f"<code>{html.escape(value)}</code>"
+            lines.append(f"<dt>{label}</dt><dd>{content}</dd>")
         lines.append("</dl>")
     return lines
 
@@ -280,6 +326,9 @@ def _retrieval_outcome_label(diagnostic: CriterionRetrievalDiagnostic) -> str:
 
 
 def _retrieval_diagnostic_markdown(
+    uncited: tuple[str, ...],
+    code_gaps: AutomaticLineGaps,
+    test_gaps: AutomaticLineGaps,
     diagnostic: CriterionRetrievalDiagnostic | None,
 ) -> list[str]:
     if diagnostic is None:
@@ -287,6 +336,12 @@ def _retrieval_diagnostic_markdown(
     searched_paths = (
         ", ".join(_render_markdown_code(path) for path in diagnostic.searched_paths) or "None"
     )
+    missing = ", ".join(_render_markdown_code(name) for name in uncited)
+    code = ", ".join(_render_markdown_code(name) for name in code_gaps.absent)
+    support = ", ".join(_render_markdown_code(name) for name in code_gaps.support_matches)
+    code_comments = ", ".join(_render_markdown_code(name) for name in code_gaps.comments_only)
+    absent = ", ".join(_render_markdown_code(name) for name in test_gaps.absent)
+    comments = ", ".join(_render_markdown_code(name) for name in test_gaps.comments_only)
     return [
         "",
         "**How ScopeProof searched:**",
@@ -299,6 +354,23 @@ def _retrieval_diagnostic_markdown(
                 _render_markdown_code(identifier) for identifier in diagnostic.exact_identifiers
             )
             or "None"
+        ),
+        *([f"- Uncited in automatic candidate lines: {missing}"] if missing else []),
+        *([f"- Check implementation outside support files · {support}"] if support else []),
+        *([f"- Exact names absent from automatic implementation lines · {code}"] if code else []),
+        *(
+            [f"- Implementation matches only in comments · {code_comments}"]
+            if code_comments else []
+        ),
+        *([f"- Exact names absent from automatic test lines · {absent}"] if absent else []),
+        *(
+            [f"- Test matches only in comments · {comments}"]
+            if comments else []
+        ),
+        *(
+            ["- Check test titles or disabled declarations · " + ", ".join(
+                _render_markdown_code(name) for name in test_gaps.test_declarations
+            )] if test_gaps.test_declarations else []
         ),
         f"- Searched paths: {searched_paths}",
         "- Searched evidence types: "
@@ -322,6 +394,9 @@ def _retrieval_diagnostic_markdown(
 
 
 def _retrieval_diagnostic_html(
+    uncited: tuple[str, ...],
+    code_gaps: AutomaticLineGaps,
+    test_gaps: AutomaticLineGaps,
     criterion_id: str,
     diagnostic: CriterionRetrievalDiagnostic | None,
 ) -> str:
@@ -345,6 +420,18 @@ def _retrieval_diagnostic_html(
     evidence_types = (
         ", ".join(html.escape(item.value) for item in diagnostic.searched_evidence_types) or "None"
     )
+    missing = ", ".join(f"<code>{html.escape(name)}</code>" for name in uncited)
+    code = ", ".join(f"<code>{html.escape(name)}</code>" for name in code_gaps.absent)
+    support = ", ".join(
+        f"<code>{html.escape(name)}</code>" for name in code_gaps.support_matches
+    )
+    code_comments = ", ".join(
+        f"<code>{html.escape(name)}</code>" for name in code_gaps.comments_only
+    )
+    absent = ", ".join(f"<code>{html.escape(name)}</code>" for name in test_gaps.absent)
+    comments = ", ".join(
+        f"<code>{html.escape(name)}</code>" for name in test_gaps.comments_only
+    )
     return "".join(
         [
             heading,
@@ -352,6 +439,19 @@ def _retrieval_diagnostic_html(
             f"<li>Outcome: {html.escape(_retrieval_outcome_label(diagnostic))}</li>",
             f"<li>Searched terms: {searched_terms}</li>",
             f"<li>Exact identifiers: {exact_identifiers}</li>",
+            f"<li>Uncited in automatic candidate lines: {missing}</li>" if missing else "",
+            f"<li>Check implementation outside support files · {support}</li>" if support else "",
+            f"<li>Exact names absent from automatic implementation lines · {code}</li>"
+            if code else "",
+            "<li>Implementation matches only in comments · "
+            f"{code_comments}</li>"
+            if code_comments else "",
+            f"<li>Exact names absent from automatic test lines · {absent}</li>" if absent else "",
+            f"<li>Test matches only in comments · {comments}</li>"
+            if comments else "",
+            "<li>Check test titles or disabled declarations · " + ", ".join(
+                f"<code>{html.escape(name)}</code>" for name in test_gaps.test_declarations
+            ) + "</li>" if test_gaps.test_declarations else "",
             f"<li>Searched paths: {searched_paths}</li>",
             f"<li>Searched evidence types: {evidence_types}</li>",
             "<li>Counts: "
@@ -379,6 +479,75 @@ def _junit_mapping_cases(
     return [item for item in evidence_import.test_cases if item.test_case_id in mapped_ids]
 
 
+def _mapped_case_fields(case: JUnitCaseResult) -> tuple[str, ...]:
+    fields = (case.test_case_id, case.status.value)
+    if case.zero_assertions_reported:
+        fields += ("Reported zero assertions",)
+    fields += (case.suite_name,)
+    if case.class_name:
+        fields += (case.class_name,)
+    return (*fields, case.test_name)
+
+
+def _cross_import_lines(bundle: ReviewBundle) -> list[str]:
+    groups = cross_import_outcomes(bundle)
+    if not groups:
+        return []
+    return [
+        "Different results across active JUnit imports",
+        "Compare the original reports and configurations. Matching suite, class and test "
+        "labels cannot establish retries. Each case ID belongs to its own import.",
+        *(
+            f"Group {i} · {row.import_id} · {row.case_id} · {row.status.value} · "
+            f"{row.criterion_id or 'Unassigned'}"
+            + (" · Reported zero assertions" if row.zero_assertions_reported else "")
+            for i, group in enumerate(groups, 1) for row in group
+        ),
+    ]
+
+
+def _mixed_label_lines(
+    report: JUnitEvidenceImport, mappings: list[JUnitCriterionMapping], *, withdrawn: bool,
+) -> list[str]:
+    groups = mixed_junit_labels(report.test_cases)
+    if not groups:
+        return []
+    links = {key: m.criterion_id for m in mappings for key in m.test_case_ids}
+    title = (
+        "Repeated labels at withdrawal" if withdrawn else "Repeated labels with different results"
+    )
+    return [
+        f"{title} · Check the original cases. Matching names alone cannot establish retries.",
+        *(
+            f"Group {number} · {case.test_case_id} · {case.status.value} · "
+            f"{links.get(case.test_case_id, 'Unassigned')}"
+            + (" · Reported zero assertions" if case.zero_assertions_reported else "")
+            for number, group in enumerate(groups, 1) for case in group
+        ),
+    ]
+
+
+def _unassigned_junit_lines(
+    report: JUnitEvidenceImport, mappings: list[JUnitCriterionMapping], *, withdrawn: bool,
+) -> list[str]:
+    """Expose gaps by stable case ID without introducing new test names into the handoff."""
+    cases = unassigned_junit_cases(report, mappings)
+    if not cases:
+        return []
+    counts = Counter(case.status for case in cases)
+    label = "Unassigned at withdrawal" if withdrawn else "Unassigned cases"
+    errors = counts[JUnitCaseStatus.ERROR]
+    return [
+        f"{label} · {counts[JUnitCaseStatus.PASSED]} passed · "
+        f"{counts[JUnitCaseStatus.FAILURE]} failed · {errors} error{'' if errors == 1 else 's'} · "
+        f"{counts[JUnitCaseStatus.SKIPPED]} skipped",
+        *(f"{case.test_case_id} · {case.status.value}" for case in cases
+          if case.status != JUnitCaseStatus.PASSED),
+        *(f"{case.test_case_id} · passed · Reported zero assertions" for case in cases
+          if case.zero_assertions_reported),
+    ]
+
+
 def _junit_import_markdown(bundle: ReviewBundle) -> list[str]:
     lines = [
         "## Imported External Test Results",
@@ -388,6 +557,10 @@ def _junit_import_markdown(bundle: ReviewBundle) -> list[str]:
     ]
     if not bundle.junit_evidence_imports:
         return [*lines, "No external JUnit results were imported.", ""]
+    if across := _cross_import_lines(bundle):
+        lines.extend([f"### {across[0]}", "", across[1], ""])
+        lines.extend("- " + _render_markdown_code(row) for row in across[2:])
+        lines.append("")
     for evidence_import in bundle.junit_evidence_imports:
         corrections = junit_mapping_correction_events(bundle, evidence_import.import_id)
         lines.extend(
@@ -422,14 +595,19 @@ def _junit_import_markdown(bundle: ReviewBundle) -> list[str]:
                 for case_id in mapping.test_case_ids:
                     case = cases_by_id[case_id]
                     lines.append(
-                        "    - " + " · ".join(render(value) for value in (
-                            case.test_case_id, case.status.value, case.suite_name, case.test_name,
-                        ))
+                        "    - " + " · ".join(render(v) for v in _mapped_case_fields(case))
                     )
         for correction in corrections:
             lines.extend(f"- {label}: {_escape_markdown_text(value)}"
                          for label, value in junit_correction_fields(correction))
         event = junit_import_withdrawal_event(bundle, evidence_import.import_id)
+        unassigned = _unassigned_junit_lines(
+            evidence_import, groups[-1], withdrawn=event is not None,
+        )
+        mixed = _mixed_label_lines(evidence_import, groups[-1], withdrawn=event is not None)
+        for section in (unassigned, mixed):
+            for index, entry in enumerate(section):
+                lines.append(("- " if not index else "  - ") + _render_markdown_code(entry))
         if event is not None:
             lines.extend(f"- {label}: {_escape_markdown_text(value)}"
                          for label, value in junit_withdrawal_fields(event))
@@ -451,6 +629,12 @@ def _junit_import_html(bundle: ReviewBundle) -> list[str]:
     ]
     if not bundle.junit_evidence_imports:
         return [*lines, "<p>No external JUnit results were imported.</p>"]
+    if across := _cross_import_lines(bundle):
+        lines.extend([
+            f"<h3>{html.escape(across[0])}</h3>", f"<p>{html.escape(across[1])}</p>", "<ul>",
+        ])
+        lines.extend(f"<li><code>{html.escape(row)}</code></li>" for row in across[2:])
+        lines.append("</ul>")
     for evidence_import in bundle.junit_evidence_imports:
         corrections = junit_mapping_correction_events(bundle, evidence_import.import_id)
         cases_by_id = {item.test_case_id: item for item in evidence_import.test_cases}
@@ -480,9 +664,7 @@ def _junit_import_html(bundle: ReviewBundle) -> list[str]:
                 for case_id in mapping.test_case_ids:
                     case = cases_by_id[case_id]
                     lines.append("<li>" + " · ".join(
-                        f"<code>{html.escape(value)}</code>" for value in (
-                            case.test_case_id, case.status.value, case.suite_name, case.test_name,
-                        )
+                        f"<code>{html.escape(v)}</code>" for v in _mapped_case_fields(case)
                     ) + "</li>")
                 lines.append("</ul></li>")
             lines.append("</ul></li>")
@@ -490,6 +672,19 @@ def _junit_import_html(bundle: ReviewBundle) -> list[str]:
             lines.extend(f"<li>{label}: <code>{html.escape(value)}</code></li>"
                          for label, value in junit_correction_fields(correction))
         event = junit_import_withdrawal_event(bundle, evidence_import.import_id)
+        unassigned = _unassigned_junit_lines(
+            evidence_import, groups[-1], withdrawn=event is not None,
+        )
+        mixed = _mixed_label_lines(evidence_import, groups[-1], withdrawn=event is not None)
+        for section in (unassigned, mixed):
+            if not section:
+                continue
+            lines.append(f"<li>{html.escape(section[0])}")
+            if len(section) > 1:
+                lines.append("<ul>")
+                lines.extend(f"<li><code>{html.escape(row)}</code></li>" for row in section[1:])
+                lines.append("</ul>")
+            lines.append("</li>")
         if event is not None:
             lines.extend(f"<li>{label}: <code>{html.escape(value)}</code></li>"
                          for label, value in junit_withdrawal_fields(event))
@@ -747,8 +942,14 @@ def _comparison_reference_markdown(
         f"  - {comparison_candidate_label(reference)}",
         f"  - Evidence ID: {_render_markdown_code(reference.evidence_id)}",
         f"  - Commit: {_render_markdown_code(reference.commit_sha)}",
-        f"  - Excerpt: {_render_markdown_code(reference.excerpt)}",
     ]
+    excerpt = reference.excerpt
+    if excerpt != " ".join(excerpt.split()):
+        lines.extend([
+            "  - Excerpt", "", f"<pre><code>{html.escape(excerpt)}</code></pre>", "",
+        ])
+    else:
+        lines.append(f"  - Excerpt: {_render_markdown_code(excerpt)}")
     if show_context:
         if reference.context_excerpt is None:
             lines.append("  - No surrounding context was recorded.")
@@ -867,7 +1068,7 @@ def _decision_context_comparison_markdown(
             "These distinctions compare complete recorded facts, not behavior.", "",
         ])
     for change in changes:
-        for note in change.runtime_differences():
+        for note in change.context_differences():
             lines.append("- " + _render_markdown_code(f"{change.criterion_id} · {note}"))
     if lines[-1]:
         lines.append("")
@@ -921,7 +1122,7 @@ def _decision_context_comparison_markdown(
                     f"- Claimed decision evidence level: {_render_markdown_code(level)}",
                     f"- Decision evidence reference: {reference}",
                     "- Decision runtime ID: "
-                    f"{_render_markdown_code(resolution.runtime_evidence_id or 'Not recorded')}",
+                    f"{_render_markdown_code(resolution.observation_id or 'Not recorded')}",
                 ])
             link = {
                 "linked": "Explicit runtime ID link",
@@ -1046,6 +1247,12 @@ def export_comparison_markdown(comparison: ReviewComparison) -> str:
         f"- Unchanged: {counts.unchanged}",
         "",
     ])
+    if levels := comparison.cited_level_changes():
+        lines.extend(
+            f"- {_escape_markdown_text(cid)} · Cited static evidence · {delta}"
+            for cid, delta in levels.items()
+        )
+        lines.extend(["", CITED_LEVEL_GUIDE, ""])
     lines.extend(_comparison_file_scope_markdown(comparison))
     lines.extend(_selected_reference_comparison_markdown(comparison.selected_reference_comparison))
     lines.extend(_decision_context_comparison_markdown(comparison.decision_context_comparison))
@@ -1060,6 +1267,9 @@ def export_comparison_markdown(comparison: ReviewComparison) -> str:
                 f"**Reason:** {_escape_markdown_text(change.reason)}",
             ]
         )
+        citation_change = change.finding_citation_change(comparison.file_scope)
+        if citation_change:
+            lines.append(f"- {citation_change}.")
         for label, candidate in (
             ("Previous candidate", change.previous), ("Current candidate", change.current),
         ):
@@ -1067,7 +1277,7 @@ def export_comparison_markdown(comparison: ReviewComparison) -> str:
                 lines.extend(_comparison_reference_markdown(
                     label, candidate, show_context=change.context_changed,
                 ))
-        if change.kind.value != "unchanged":
+        if change.kind.value != "unchanged" or citation_change:
             lines.append("- Review the current evidence before recording a new decision.")
         lines.append("")
 
@@ -1079,6 +1289,8 @@ def export_comparison_markdown(comparison: ReviewComparison) -> str:
             "",
         ]
     )
+    if summary := comparison.junit_count_warning_summary():
+        lines.extend([f"**{summary}**", ""])
     if not comparison.junit_import_changes:
         lines.extend(["No imported JUnit context was present in either review.", ""])
     for change in comparison.junit_import_changes:
@@ -1090,6 +1302,10 @@ def export_comparison_markdown(comparison: ReviewComparison) -> str:
                 "",
             ]
         )
+        if details := change.result_comparison_lines():
+            lines.extend([f"**{details[0]}**", ""])
+            lines.extend(f"- {detail}" for detail in details[1:])
+            lines.append("")
         transitions = change.active_mapping_changes()
         if transitions is None:
             lines.extend(["Cannot compare active mappings without import status.", ""])
@@ -1100,6 +1316,7 @@ def export_comparison_markdown(comparison: ReviewComparison) -> str:
                     f"- {_render_markdown_code(transition.previous)} → "
                     f"{_render_markdown_code(transition.current)} · "
                     + ", ".join(_render_markdown_code(case) for case in transition.case_ids)
+                    + f" · {transition.result_label()}"
                 )
             lines.append("")
         for label, reference in (
@@ -1119,6 +1336,7 @@ def export_comparison_markdown(comparison: ReviewComparison) -> str:
             )
             status = reference.status.title() if reference.status else "Status unavailable"
             lines.append(f"  - Import status: {_render_markdown_code(status)}")
+            lines.extend(f"  - {label}" for label in reference.parser_warning_labels())
             if reference.withdrawal_event is not None:
                 lines.extend(
                     f"  - {field}: {_escape_markdown_text(value)}"
@@ -1163,23 +1381,34 @@ def export_comparison_markdown(comparison: ReviewComparison) -> str:
                 f"{_render_markdown_code(previous)} → {_render_markdown_code(current)}"
             )
         lines.append("")
+    rechecks = comparison.decision_recheck_reasons()
+    if rechecks:
+        lines.extend(["## Prior Decisions Requiring Review", ""])
+        junit_links = comparison.junit_link_summaries()
+        scope = comparison.file_scope
+        file_links = scope.changed_criterion_links() if scope else {}
+        for cid, labels in rechecks.items():
+            reasons = labels + junit_links.get(cid, ())
+            lines.append(f"- {_escape_markdown_text(cid)} · {' · '.join(reasons)}")
+            for label, paths in file_links.get(cid, {}).items():
+                lines.append(f"  - {label} · " + ", ".join(map(_render_markdown_code, paths)))
+        lines.append("")
+    if comparison.reference_recheck_ids():
+        lines.extend([
+            "Check the original selection and audit history in **Reviewer-selected Reference "
+            "Comparison**. These references provide context. The recorded gate and decisions "
+            "are unchanged.", "",
+        ])
+    if comparison.runtime_recheck_ids() or comparison.decision_reference_recheck_ids():
+        lines.extend([
+            "Check the observations and decision links in **Recorded decision and runtime "
+            "context**. A change there leaves recorded decisions and gates unchanged.", "",
+        ])
     if comparison.criteria_requiring_decision_review:
-        lines.extend(
-            [
-                "## Prior Decisions Requiring Review",
-                "",
-                *[
-                    f"- {_escape_markdown_text(criterion_id)}"
-                    for criterion_id in comparison.criteria_requiring_decision_review
-                ],
-                "",
-                (
-                    "ScopeProof does not carry a prior decision forward automatically. Review "
-                    "the current evidence and imported context, then record a new decision."
-                ),
-                "",
-            ]
-        )
+        lines.extend([
+            "ScopeProof does not carry a prior decision forward automatically. Review "
+            "the current evidence and imported context, then record a new decision.", "",
+        ])
     lines.extend(
         [
             "## Comparison Boundary",
@@ -1197,7 +1426,13 @@ def export_comparison_markdown(comparison: ReviewComparison) -> str:
 
 def export_markdown(bundle: ExportableReview) -> str:
     """Return a PR-comment-friendly report with evidence and limitations."""
+    return _review_markdown(bundle, historical=False)
+
+
+def _review_markdown(bundle: ExportableReview, *, historical: bool) -> str:
     bundle, state = _bundle_and_state(bundle)
+    plans = {} if historical else verification_plans(bundle)
+    marked = {} if historical else current_decision_cautions(bundle)
     provenance = _criteria_source_provenance(bundle)
     finding_by_id = {finding.criterion_id: finding for finding in bundle.findings}
     resolution_by_id = {resolution.criterion_id: resolution for resolution in bundle.resolutions}
@@ -1212,11 +1447,21 @@ def export_markdown(bundle: ExportableReview) -> str:
         diagnostic.criterion_id: diagnostic for diagnostic in bundle.retrieval_diagnostics
     }
     review_status = review_status_label(bundle.gate.verdict)
+    revision = state.criteria_revision.number if state else bundle.criteria_revision_number
     status_label, acceptance_heading, acceptance_messages = _final_acceptance_handoff(bundle, state)
     coverage_by_id = {row.criterion_id: row for row in criterion_coverage_rows(bundle)}
     review_created_at = bundle.review.model_dump(mode="json")["created_at"]
+    if historical:
+        title = "## Historical acceptance-review details"
+        status_label = "Historical review status (installed policy)"
+        action_label = "Recorded recommendation"
+        unlinked_label = "Not linked to a manual resolution in this revision"
+    else:
+        title = "# ScopeProof Acceptance Review"
+        action_label = "Recommended action"
+        unlinked_label = "Not linked to a current manual resolution"
     lines = [
-        "# ScopeProof Acceptance Review",
+        title,
         "",
         f"**{status_label}:** {review_status}",
         *(
@@ -1224,6 +1469,10 @@ def export_markdown(bundle: ExportableReview) -> str:
             if state is not None
             else []
         ),
+        *([_escape_markdown_text(warning)] if (warning := acceptance_order_warning(state)) else []),
+        *(_escape_markdown_text(note) for note in current_recheck_warnings(
+            None if historical else state,
+        )),
         f"**Review ID:** {_render_markdown_code(bundle.review.review_id)}",
         f"**Repository:** {_render_markdown_code(bundle.review.repository)}",
         "**Repository visibility:** "
@@ -1271,7 +1520,7 @@ def export_markdown(bundle: ExportableReview) -> str:
             if bundle.review.ci_observation.skipped_check_names
             else []
         ),
-        *([f"**Criteria revision: {state.criteria_revision.number}**"] if state else []),
+        f"**Criteria revision: {revision}**",
         "",
         (
             "> ScopeProof surfaces auditable candidate evidence. "
@@ -1340,6 +1589,8 @@ def export_markdown(bundle: ExportableReview) -> str:
         "",
         "## Evidence Matrix",
         "",
+        _REQUIREMENT_LEVEL_GUIDE,
+        "",
         (
             "| Criterion | Source | Priority | Evidence status | Evidence types | "
             "Reviewer decision | Confidence | Count | Concern |"
@@ -1367,11 +1618,23 @@ def export_markdown(bundle: ExportableReview) -> str:
             [
                 f"### {_escape_markdown_text(f'{criterion.criterion_id} — {criterion.text}')}",
                 "",
+                _criterion_levels(criterion.required_evidence_level, finding.evidence_level),
+                "",
                 f"**Evidence status:** {evidence_status_text(coverage.evidence_status)}",
                 f"**Reason:** {_escape_markdown_text(finding.reason)}",
             ]
         )
-        lines.extend(_retrieval_diagnostic_markdown(diagnostic_by_id.get(criterion.criterion_id)))
+        lines.extend(_retrieval_diagnostic_markdown(
+            uncited_identifiers(bundle, criterion.criterion_id),
+            automatic_implementation_gaps(bundle, criterion.criterion_id),
+            automatic_test_gaps(bundle, criterion.criterion_id),
+            diagnostic_by_id.get(criterion.criterion_id),
+        ))
+        if finding.contradictions:
+            lines.extend([
+                "", "**Recorded contradictions**",
+                *[f"- {_escape_markdown_text(item)}" for item in finding.contradictions],
+            ])
         if finding.missing_evidence:
             lines.extend(
                 [
@@ -1414,6 +1677,11 @@ def export_markdown(bundle: ExportableReview) -> str:
                     f"{_escape_markdown_text(resolution.comment or 'No note provided')}",
                 ]
             )
+            if resolution.change_observation_id:
+                lines.append(
+                    "**Change request observation:** "
+                    + _render_markdown_code(resolution.change_observation_id)
+                )
             if resolution.decision is HumanDecision.MANUALLY_VERIFIED:
                 lines.append(
                     "**Manual resolution link:** "
@@ -1423,13 +1691,27 @@ def export_markdown(bundle: ExportableReview) -> str:
                         else LEGACY_RUNTIME_LINK
                     )
                 )
+                if historical:
+                    level = verification_level_label(
+                        linked_verification_level(resolution), criterion.required_evidence_level,
+                    )
+                    lines.append(f"**Recorded verification:** {level or 'No linked verification'}")
         lines.extend(
             [
                 "",
-                f"**Recommended action:** {_escape_markdown_text(finding.recommended_action)}",
+                f"**{action_label}:** {_escape_markdown_text(finding.recommended_action)}",
                 "",
             ]
         )
+
+        if plan := plans.get(criterion.criterion_id):
+            lines.extend([f"**{plan.title}**", ""])
+            lines.extend(f"- {_escape_markdown_text(step)}" for step in plan.instructions())
+            lines.append("")
+        elif checks := marked.get(criterion.criterion_id):
+            lines.extend(["**Test markers on current sources**", ""])
+            lines.extend(f"- {_escape_markdown_text(check)}" for check in checks)
+            lines.append("")
 
     lines.extend(_selected_reference_markdown(bundle))
     lines.extend(_junit_import_markdown(bundle))
@@ -1456,16 +1738,19 @@ def export_markdown(bundle: ExportableReview) -> str:
                     f"  - Manual resolution link: {LEGACY_RUNTIME_LINK}",
                 ]
             else:
+                decision = resolution_by_id.get(item.criterion_id)
+                change = decision and item.runtime_evidence_id == decision.change_observation_id
+                label = "Change request observation" if change else "Manual resolution link"
                 identity_lines = [
                     f"  - Runtime evidence ID: {_render_markdown_code(item.runtime_evidence_id)}",
                     "  - Repository / PR: "
                     f"{_render_markdown_code(item.repository or '')} / #{item.pr_number}",
                     f"  - Bound head: {_render_markdown_code(item.head_sha or '')}",
-                    "  - Manual resolution link: "
+                    f"  - {label}: "
                     + (
                         _render_markdown_code(item.runtime_evidence_id)
-                        if item.runtime_evidence_id in linked_runtime_ids
-                        else "Not linked to a current manual resolution"
+                        if change or item.runtime_evidence_id in linked_runtime_ids
+                        else unlinked_label
                     ),
                 ]
             lines.extend(
@@ -1494,7 +1779,9 @@ def export_markdown(bundle: ExportableReview) -> str:
                 "",
             ]
         )
-    guidance = gate_guidance(bundle.gate, include_final_acceptance=state is None)
+    guidance = [] if historical else gate_guidance(
+        bundle.gate, include_final_acceptance=state is None,
+    )
     if guidance:
         lines.extend(
             [
@@ -1645,6 +1932,7 @@ def export_csv(bundle: ExportableReview) -> str:
         "status",
         "evidence_status",
         "evidence_level",
+        "required_evidence_level",
         "evidence_types",
         "candidate_evidence",
         "confidence_band",
@@ -1689,6 +1977,8 @@ def export_csv(bundle: ExportableReview) -> str:
     }
     fieldnames.extend(gate_context)
     fieldnames.extend(("junit_import_audit", "manual_verification_gap"))
+    if any(r.change_observation_id for r in bundle.resolutions):
+        fieldnames.append("change_observation_id")
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=fieldnames, lineterminator="\r\n")
     writer.writeheader()
@@ -1812,6 +2102,7 @@ def export_csv(bundle: ExportableReview) -> str:
                 "status": finding.status.value,
                 "evidence_status": evidence_status_text(coverage.evidence_status),
                 "evidence_level": finding.evidence_level.value,
+                "required_evidence_level": criterion.required_evidence_level.value,
                 "evidence_types": json.dumps(coverage.evidence_types, ensure_ascii=False),
                 "candidate_evidence": json.dumps(
                     [
@@ -1827,7 +2118,10 @@ def export_csv(bundle: ExportableReview) -> str:
                 ),
                 "confidence_band": finding.confidence_band.value,
                 "evidence_count": len(finding.evidence_ids),
-                "concern": _csv_text(finding.reason),
+                "concern": _csv_text("\n".join([
+                    finding.reason,
+                    *(f"Recorded contradiction · {item}" for item in finding.contradictions),
+                ])),
                 "evidence_links": json.dumps(
                     [item.permalink for item in candidates],
                     ensure_ascii=False,
@@ -1865,6 +2159,8 @@ def export_csv(bundle: ExportableReview) -> str:
                 "runtime_head_shas": json.dumps(
                     [item.head_sha for item in runtime_items], ensure_ascii=False
                 ),
+                **({"change_observation_id": _csv_text(resolution.change_observation_id)}
+                   if resolution and resolution.change_observation_id else {}),
                 "manual_runtime_evidence_id": _csv_text(
                     resolution.runtime_evidence_id or LEGACY_RUNTIME_LINK
                 )
@@ -1880,10 +2176,13 @@ def export_csv(bundle: ExportableReview) -> str:
                             "import_id": evidence_import.import_id,
                             "artifact_sha256": evidence_import.artifact_sha256,
                             "imported_by": evidence_import.imported_by,
-                            "test_case_id": case.test_case_id,
-                            "status": case.status.value,
-                            "suite_name": case.suite_name,
-                            "test_name": case.test_name,
+                            **case.model_dump(
+                                mode="json", exclude_none=True,
+                                include={
+                                    "test_case_id", "status", "suite_name",
+                                    "class_name", "test_name", "zero_assertions_reported",
+                                },
+                            ),
                         }
                         for evidence_import in junit_imports
                         for case in _junit_mapping_cases(
@@ -1982,8 +2281,11 @@ def export_html(value: ExportableReview) -> str:
         diagnostic.criterion_id: diagnostic for diagnostic in bundle.retrieval_diagnostics
     }
     coverage_by_id = {row.criterion_id: row for row in criterion_coverage_rows(bundle)}
+    plans = verification_plans(bundle)
+    marked = current_decision_cautions(bundle)
     rows = []
     diagnostic_sections = []
+    decision_links = _current_decision_links(state)
     for criterion in bundle.criteria:
         finding = finding_by_id[criterion.criterion_id]
         coverage = coverage_by_id[criterion.criterion_id]
@@ -1994,7 +2296,12 @@ def export_html(value: ExportableReview) -> str:
             )
             or "No candidate evidence"
         )
+        levels = _criterion_levels(criterion.required_evidence_level, finding.evidence_level)
         concern = html.escape(finding.reason)
+        if finding.contradictions:
+            concern += "<br><strong>Recorded contradictions</strong><ul>" + "".join(
+                f"<li>{html.escape(item)}</li>" for item in finding.contradictions
+            ) + "</ul>"
         if finding.missing_evidence:
             concern += "<br><strong>Missing evidence</strong><ul>" + "".join(
                 f"<li>{html.escape(item)}</li>" for item in finding.missing_evidence
@@ -2004,15 +2311,24 @@ def export_html(value: ExportableReview) -> str:
                 "<br><strong>Recommended action:</strong> "
                 f"{html.escape(finding.recommended_action)}"
             )
+        if plan := plans.get(criterion.criterion_id):
+            steps = "".join(f"<li>{html.escape(step)}</li>" for step in plan.instructions())
+            concern += (
+                f"<details><summary>{html.escape(plan.title)}</summary><ul>{steps}</ul></details>"
+            )
+        elif checks := marked.get(criterion.criterion_id):
+            items = "".join(f"<li>{html.escape(check)}</li>" for check in checks)
+            concern += f"<br><strong>Test markers on current sources</strong><ul>{items}</ul>"
         rows.append(
             "<tr>"
             f"<td>{html.escape(criterion.criterion_id)}</td>"
-            f"<td>{html.escape(criterion.text)}</td>"
+            f"<td>{html.escape(criterion.text)}<br><strong>{html.escape(levels)}</strong></td>"
             f"<td>{html.escape(coverage.source)}</td>"
             f"<td>{html.escape(coverage.priority)}</td>"
             f"<td>{html.escape(evidence_status_text(coverage.evidence_status))}</td>"
             f"<td>{html.escape(', '.join(coverage.evidence_types) or 'None')}</td>"
-            f"<td>{html.escape(coverage.reviewer_decision)}</td>"
+            f"<td>{html.escape(coverage.reviewer_decision)}"
+            f"{decision_links.get(criterion.criterion_id, '')}</td>"
             f"<td>{html.escape(finding.confidence_band.value)}</td>"
             f"<td>{len(finding.evidence_ids)}</td>"
             f"<td>{concern}</td>"
@@ -2021,6 +2337,9 @@ def export_html(value: ExportableReview) -> str:
         )
         diagnostic_sections.append(
             _retrieval_diagnostic_html(
+                uncited_identifiers(bundle, criterion.criterion_id),
+                automatic_implementation_gaps(bundle, criterion.criterion_id),
+                automatic_test_gaps(bundle, criterion.criterion_id),
                 criterion.criterion_id,
                 diagnostic_by_id.get(criterion.criterion_id),
             )
@@ -2036,6 +2355,9 @@ def export_html(value: ExportableReview) -> str:
         for resolution in bundle.resolutions
         if resolution.decision is HumanDecision.MANUALLY_VERIFIED
         and resolution.runtime_evidence_id is not None
+    }
+    change_observations = {
+        r.change_observation_id for r in bundle.resolutions if r.change_observation_id
     }
     manual_resolution_links = [
         "<li>"
@@ -2061,11 +2383,15 @@ def export_html(value: ExportableReview) -> str:
                 f"{html.escape(LEGACY_RUNTIME_LINK)}"
             )
         else:
+            link_label = "Manual resolution link"
             resolution_link = (
                 f"<code>{html.escape(item.runtime_evidence_id)}</code>"
                 if item.runtime_evidence_id in linked_runtime_ids
                 else "Not linked to a current manual resolution"
             )
+            if item.runtime_evidence_id in change_observations:
+                link_label = "Change request observation"
+                resolution_link = f"<code>{html.escape(item.runtime_evidence_id)}</code>"
             identity = (
                 "<br><strong>Runtime evidence ID:</strong> "
                 f"<code>{html.escape(item.runtime_evidence_id)}</code>"
@@ -2073,7 +2399,7 @@ def export_html(value: ExportableReview) -> str:
                 f"<code>{html.escape(item.repository or '')}</code> / #{item.pr_number}"
                 "<br><strong>Bound head:</strong> "
                 f"<code>{html.escape(item.head_sha or '')}</code>"
-                f"<br><strong>Manual resolution link:</strong> {resolution_link}"
+                f"<br><strong>{link_label}:</strong> {resolution_link}"
             )
         runtime_evidence_items.append(
             "<li>"
@@ -2102,7 +2428,11 @@ def export_html(value: ExportableReview) -> str:
             "</head><body>",
             "<h1>ScopeProof Acceptance Review</h1>",
             f"<p><strong>{status_label}:</strong> {review_status}</p>",
-            f"<p><strong>Recorded final acceptance:</strong> {recorded_acceptance}</p>",
+            f"<p><strong>Recorded final acceptance:</strong> {recorded_acceptance}"
+            f"{decision_links.get(None, '')}</p>",
+            *([f"<p>{html.escape(warning)}</p>"] if (warning := acceptance_order_warning(state))
+              else []),
+            *(f"<p>{html.escape(note)}</p>" for note in current_recheck_warnings(state)),
             f"<p>Review ID: <code>{html.escape(bundle.review.review_id)}</code> · "
             f"Repository: <code>{html.escape(bundle.review.repository)}</code> · "
             "Repository visibility: "
@@ -2232,6 +2562,7 @@ def export_html(value: ExportableReview) -> str:
             ),
             "<h2>Confirmed Requirements Source</h2>",
             f"<pre>{html.escape(bundle.source_text)}</pre>",
+            f"<p>{html.escape(_REQUIREMENT_LEVEL_GUIDE)}</p>",
             '<div class="evidence-matrix" role="region" aria-label="Evidence matrix" tabindex="0">',
             "<table><thead><tr><th>ID</th><th>Criterion</th><th>Source</th><th>Priority</th>"
             "<th>Evidence status</th><th>Evidence types</th><th>Reviewer decision</th>"

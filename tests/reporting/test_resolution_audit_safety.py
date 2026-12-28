@@ -135,6 +135,20 @@ def test_history_fields_and_urls_remain_inert_hostile_recorded_text(exporter):
 
 
 @pytest.mark.parametrize("exporter", [export_markdown, export_html])
+def test_multiline_reviewer_notes_cannot_end_their_own_block(exporter):
+    note = "Compare A & B\n\n</code></pre><img src=x>\n[open](https://example.invalid)"
+    state = append_resolution(new_review_state(build_demo_review()), ResolutionEvent(
+        final_acceptance=False, comment=note,
+    ))
+    history = _history(exporter(state))
+    assert history.count("<pre><code>") == history.count("</code></pre>") == 1
+    assert "<img " not in history and "<a " not in history
+    parser = _ReadableText()
+    parser.feed(history)
+    assert note in parser.parts
+
+
+@pytest.mark.parametrize("exporter", [export_markdown, export_html])
 def test_explicit_false_is_recorded_value_without_invented_revocation(exporter):
     state = append_resolution(new_review_state(build_demo_review()), ResolutionEvent(
         event_id="initial-false-flag", final_acceptance=False,

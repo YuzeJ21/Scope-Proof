@@ -587,6 +587,29 @@ def test_exports_agree_on_review_identity_verdict_and_criteria() -> None:
     assert "Action required" in html_report
 
 
+@pytest.mark.parametrize("required", [EvidenceLevel.E3, EvidenceLevel.E4])
+def test_offline_requirement_levels_stay_visible_without_an_open_plan(required):
+    bundle = example_bundle()
+    bundle.criteria[0].required_evidence_level = required
+    rebind_criteria_source_provenance(bundle)
+    original = bundle.model_dump_json(), export_json(bundle)
+    markdown = export_markdown(bundle)
+    report = export_html(bundle)
+    assert "Proposed check" not in markdown + report
+    details = markdown.split("## Criterion Details", 1)[1].split("\n## ", 1)[0]
+    matrix = report.split('aria-label="Evidence matrix"', 1)[1].split("</table>", 1)[0]
+    levels = f"Required evidence · {required.value} | Candidate level · E1"
+    assert levels in details and levels in matrix
+    for text in (markdown, report):
+        assert "E2 is test source and does not establish execution" in text
+        assert "E3 requires recorded runtime verification" in text
+        assert "E4 requires explicit human acceptance" in text
+    row, = csv.DictReader(io.StringIO(export_csv(bundle)))
+    assert row["required_evidence_level"] == required.value
+    assert row["evidence_level"] == "E1" and row["review_status"] == "Action required"
+    assert original == (bundle.model_dump_json(), export_json(bundle))
+
+
 def test_human_readable_exports_use_reviewer_owned_coverage_language() -> None:
     bundle = example_bundle()
 

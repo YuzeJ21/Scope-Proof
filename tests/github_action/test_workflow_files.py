@@ -428,8 +428,38 @@ def test_workflows_publish_only_exact_file_bound_neutral_checks() -> None:
         assert "pull-requests: read" in workflow
 
 
+def test_report_only_example_keeps_the_checked_out_commit_and_failed_results() -> None:
+    example = Path("examples/github-actions/junit-report.yml").read_text(encoding="utf-8")
+    assert "pull_request:" in example and "pull_request_target" not in example
+    assert "contents: read" in example and ": write" not in example
+    assert "persist-credentials: false" in example
+    assert "ref: ${{ github.event.pull_request.head.sha }}" in example
+    assert "GITHUB_SHA" not in example and "continue-on-error" not in example
+    assert example.index("git rev-parse HEAD") < example.index("python -m pytest")
+    assert 'test "$tested" = "$PR_HEAD"' in example
+    assert 'scopeproof prepare-junit-report "$raw" --output "$RUNNER_TEMP/results.xml"' in example
+    assert "-o junit_family=xunit2" in example and "-o junit_logging=no" in example
+    assert '|| result=$?' in example and 'if (( result > 1 )); then exit "$result"; fi' in example
+    check = example.index('--pytest-exit-code "$result"')
+    assert example.index("prepare-junit-report") < check < example.index("sha256sum")
+    ready = example.index("ready=true")
+    assert example.index("sha256sum") < ready < example.rindex('exit "$result"')
+    assert "steps.tests.outputs.ready == 'true'" in example
+    assert "/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" in example
+    assert "steps.report.outputs.artifact-digest" in example
+    assert "ARTIFACT_ID: ${{ steps.report.outputs.artifact-id }}" in example
+    assert 'sha256sum "$RUNNER_TEMP/results.xml"' in example
+    assert example.index("prepare-junit-report") < example.index("sha256sum") < example.index(
+        "actions/upload-artifact"
+    )
+    assert "XML_DIGEST: ${{ steps.tests.outputs.xml_sha256 }}" in example
+    assert 'path: ${{ runner.temp }}/results.xml' in example
+    assert "if-no-files-found: error" in example
+
+
 def test_all_third_party_actions_are_pinned_to_immutable_commit_shas() -> None:
     workflow_paths = (
+        Path("examples/github-actions/junit-report.yml"),
         Path(".github/workflows/ci.yml"),
         Path(".github/workflows/scopeproof.yml"),
         Path(".github/workflows/scopeproof-withdraw.yml"),
@@ -457,6 +487,7 @@ def test_workflows_use_the_vetted_node24_action_revisions() -> None:
         Path(".github/workflows/ci.yml"),
         Path(".github/workflows/scopeproof.yml"),
         Path("examples/github-actions/scopeproof.yml"),
+        Path("examples/github-actions/junit-report.yml"),
     ):
         contents = path.read_text(encoding="utf-8")
         for reference in expected_references:

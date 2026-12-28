@@ -28,7 +28,13 @@ from scopeproof_core.source_lines import split_git_source_lines
 # Match complete word tokens, including identifiers starting with an underscore.
 _WORD = re.compile(r"\b[^\W\d]\w*\b")
 _CANDIDATE_LIMIT = 8
-_DOCUMENTATION_SUFFIXES = {".md", ".rst"}
+_SCRIPT_TEST_SUFFIXES = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
+_SUPPORT_DIRS = {"fixtures", "__fixtures__", "__mocks__", "__snapshots__", "node_modules",
+                 "testdata", "vendor"}
+_ORIGINAL_DOCUMENTATION_SUFFIXES = {".md", ".rst"}
+_DOCUMENTATION_SUFFIXES = _ORIGINAL_DOCUMENTATION_SUFFIXES | {
+    ".markdown", ".mdown", ".mkdn", ".mkd", ".mdwn", ".mdx", ".qmd", ".adoc", ".asciidoc",
+}
 _STOP_WORDS = {
     "a",
     "all",
@@ -96,10 +102,44 @@ def _matches_test_path(path: PurePosixPath) -> bool:
     )
 
 
-def is_legacy_test_documentation_path(path_value: str) -> bool:
-    """Identify documentation paths previously recorded as test references."""
+def _support_path(path: PurePosixPath) -> bool:
+    return any(part.casefold() in _SUPPORT_DIRS for part in path.parts[:-1])
+
+
+def _pytest_suffix(path: PurePosixPath) -> bool:
+    return path.name.endswith("_test.py") and path.name != "_test.py"
+
+
+def legacy_reference_type(path_value: str) -> EvidenceType | None:
+    """Return only an earlier classification possible for this saved reference."""
     path = PurePosixPath(path_value)
-    return path.suffix.casefold() in _DOCUMENTATION_SUFFIXES and _matches_test_path(path)
+    # .md and .rst files outside test paths were already documentation.
+    if path.suffix.casefold() in _ORIGINAL_DOCUMENTATION_SUFFIXES and not _matches_test_path(path):
+        return None
+    prior = _path_evidence_type(path)
+    # Pytest suffixes were recognized before support directories took precedence.
+    if prior is not EvidenceType.DOCUMENTATION and _pytest_suffix(path) and _support_path(path):
+        return EvidenceType.TEST
+    return prior if prior is not classify_changed_path_evidence_type(path_value) else None
+
+
+def _conventional_test_source(path: PurePosixPath) -> bool:
+    """Recognize test modules outside the original test and evaluation paths."""
+    if _pytest_suffix(path):
+        return True
+    if path.suffix not in _SCRIPT_TEST_SUFFIXES and path.suffix != ".go":
+        return False
+    if path.suffix == ".go":
+        return path.name.endswith("_test.go") and not path.name.startswith((".", "_"))
+    return "__tests__" in path.parts[:-1]
+
+
+def _test_path_caution(path: PurePosixPath) -> str | None:
+    if _support_path(path):
+        return "Test-like name in a support directory. Check the role of this file."
+    if path.suffix.casefold() == ".go" and not _conventional_test_source(path):
+        return "Go test files must end in _test.go and cannot start with a dot or underscore."
+    return None
 
 
 def classify_changed_path_evidence_type(path_value: str) -> EvidenceType:
@@ -107,11 +147,30 @@ def classify_changed_path_evidence_type(path_value: str) -> EvidenceType:
     path = PurePosixPath(path_value)
     if path.suffix.casefold() in _DOCUMENTATION_SUFFIXES:
         return EvidenceType.DOCUMENTATION
-    if _matches_test_path(path):
+    kind = _path_evidence_type(path)
+    if kind is EvidenceType.DOCUMENTATION:
+        return kind
+    # Type declarations and saved expectations do not define a test.
+    if path.name.endswith((".d.ts", ".d.mts", ".d.cts")) or (
+        path.suffix.casefold() == ".snap"
+        and (kind is EvidenceType.TEST or "__snapshots__" in path.parts[:-1])
+    ):
+        return EvidenceType.CONTRACT
+    if _test_path_caution(path):
+        return _non_test_type(path)
+    if _conventional_test_source(path):
         return EvidenceType.TEST
+    return kind
+
+
+def _path_evidence_type(path: PurePosixPath) -> EvidenceType:
+    return EvidenceType.TEST if _matches_test_path(path) else _non_test_type(path)
+
+
+def _non_test_type(path: PurePosixPath) -> EvidenceType:
     if any(part.casefold() == "docs" for part in path.parts):
         return EvidenceType.DOCUMENTATION
-    lower_path = path_value.casefold()
+    lower_path = str(path).casefold()
     if "migration" in lower_path or "alembic" in lower_path:
         return EvidenceType.CONTRACT
     if any(marker in lower_path for marker in ("openapi", "schema", "contract")):
@@ -218,6 +277,13 @@ def retrieve_evidence_with_diagnostics(
         for file in unchanged_candidates
     )
     searched_paths = sorted({changed_file.path for changed_file, _, _ in inputs})
+    # Retain the original match threshold when a test-like path only qualifies for E1.
+    path_cautions = {
+        name: caution for name in searched_paths
+        if (path := PurePosixPath(name)).suffix.casefold() not in _DOCUMENTATION_SUFFIXES
+        and (_matches_test_path(path) or _pytest_suffix(path))
+        and (caution := _test_path_caution(path))
+    }
     searched_evidence_types = sorted(
         {_evidence_type(changed_file) for changed_file, _, _ in inputs},
         key=lambda item: item.value,
@@ -233,7 +299,10 @@ def retrieve_evidence_with_diagnostics(
             tuple[float, ChangedFile, int, str, set[str], bool, EvidenceSourceScope, str]
         ] = []
         for changed_file, source_scope, commit_sha in inputs:
-            kind = _evidence_type(changed_file)
+            use_test_threshold = (
+                _evidence_type(changed_file) is EvidenceType.TEST
+                or changed_file.path in path_cautions
+            )
             for line in changed_file.lines:
                 if line.change_type is LineChangeType.REMOVED or line.line_number is None:
                     continue
@@ -252,7 +321,7 @@ def retrieve_evidence_with_diagnostics(
                 score = len(matched) / len(criterion_terms)
                 if exact_identifier:
                     score = max(score, 0.9)
-                if kind is EvidenceType.TEST and score < 0.4 and not exact_identifier:
+                if use_test_threshold and score < 0.4 and not exact_identifier:
                     below_threshold_line_count += 1
                     continue
                 if score < 0.25:
@@ -301,6 +370,8 @@ def retrieve_evidence_with_diagnostics(
             limitations = ["Candidate evidence does not prove the criterion is satisfied"]
             if source_scope is EvidenceSourceScope.UNCHANGED_CANDIDATE:
                 limitations.insert(0, "Evidence comes from a bounded unchanged candidate file")
+            if caution := path_cautions.get(changed_file.path):
+                limitations.append(caution)
             if kind is EvidenceType.TEST:
                 limitations.append("Candidate test evidence requires reviewer confirmation")
                 limitations.append(

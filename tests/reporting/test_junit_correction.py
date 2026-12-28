@@ -37,7 +37,7 @@ REASON = 'CONSTRUCTED <img src=x onerror="alert(1)"> [details](https://evil.test
 OCCURRED_AT = datetime(2026, 11, 1, 13, 14, 15, tzinfo=UTC)
 
 
-def correction_state():
+def correction_state(xml=JUNIT_AUDIT_XML):
     """Rebuild a valid confirmed analysis; never mutate bound import provenance."""
     base = junit_audit_state()
     criteria = [
@@ -68,7 +68,7 @@ def correction_state():
             gate=evaluate_gate(review, criteria, findings, [], []),
         )
     )
-    artifact = JUNIT_AUDIT_XML.replace(
+    artifact = xml.replace(
         b"</testsuite>",
         b'<testcase name="CONSTRUCTED initially unassigned"/></testsuite>',
     )
@@ -246,3 +246,186 @@ def test_all_exports_revalidate_forged_correction_ownership(exporter):
     )
     with pytest.raises(ValueError):
         exporter(state)
+
+
+def test_zero_assertion_handoff_tracks_the_case_even_when_unassigned():
+    state = correction_state(
+        b'<testsuite><testcase name="one" assertions="0"/><testcase name="two"/></testsuite>'
+    )
+    before = state.model_dump_json()
+    rows = csv_rows(moved(state))[1]
+    marked, = json.loads(rows["AC-03"]["junit_mapped_cases"])
+    assert marked["test_case_id"] == CASE1 and marked["zero_assertions_reported"] is True
+    assert "zero_assertions_reported" not in rows["AC-02"]["junit_mapped_cases"]
+    extra = build_junit_evidence_import(
+        state,
+        b'<testsuite><testcase name="assigned"/><testcase name="privatePass" assertions="0"/>'
+        b'</testsuite>',
+        [JUnitMappingSelection(scope_id=CASE1, criterion_id="AC-02")],
+        importer="Constructed reviewer", import_id="second-report",
+        imported_at=state.review.created_at,
+    )
+    combined = append_junit_evidence_import(state, extra)
+    for export in (export_markdown, export_html):
+        text = export(combined)
+        assert "privatePass" not in text
+        assert "Reported zero assertions" in text.split("second-report")[0]
+        assert f"{CASE2} · passed · Reported zero assertions" in text
+    assert state.model_dump_json() == before
+
+
+@pytest.mark.parametrize("exporter", [export_markdown, export_html])
+def test_handoff_shows_unassigned_results_separately_without_disclosing_titles(exporter):
+    state = junit_audit_state()
+    report = build_junit_evidence_import(
+        state,
+        b'<testsuite><testcase name="assigned"/><testcase name="private-pass"/>'
+        b'<testcase name="private-failure"><failure>private trace</failure></testcase>'
+        b'<testcase name="private-skip"><skipped/></testcase>'
+        b'<testcase name="private-error"><error/></testcase></testsuite>',
+        [JUnitMappingSelection(scope_id=CASE1, criterion_id="AC-02")],
+        importer="Constructed reviewer", import_id="second-report",
+        imported_at=state.review.created_at,
+    )
+    current = append_junit_evidence_import(state, report)
+    before = current.model_dump_json()
+    rendered = exporter(current)
+    assert rendered.count("Unassigned cases ·") == 1
+    assert "Unassigned cases · 1 passed · 1 failed · 1 error · 1 skipped" in rendered
+    assert rendered.index("second-report") < rendered.index("Unassigned cases ·")
+    for number, status in ((3, "failure"), (4, "skipped"), (5, "error")):
+        assert f"suite-0001-case-000{number} · {status}" in rendered
+    assert "private-" not in rendered and "private trace" not in rendered
+    assert all("private-" not in row["junit_mapped_cases"]
+               for row in csv_rows(current)[1].values())
+    assert current.model_dump_json() == before
+
+
+@pytest.mark.parametrize("exporter", [export_markdown, export_html])
+def test_unassigned_results_follow_corrections_and_label_withdrawal_as_history(exporter):
+    from tests.reviews.test_junit_audit_comparison import _withdraw
+
+    state = correction_state()
+    assert "Unassigned cases · 1 passed" in exporter(state)
+    assert "Unassigned cases ·" not in exporter(moved(state))
+    dropped = correct(state, mappings(("AC-01", [CASE1, CASE3])))
+    active = exporter(dropped)
+    assert "Unassigned cases · 0 passed · 1 failed" in active
+    assert f"{CASE2} · failure" in active
+    historical = exporter(_withdraw(dropped))
+    assert "Unassigned cases ·" not in historical
+    assert "Unassigned at withdrawal · 0 passed · 1 failed" in historical
+    assert f"{CASE2} · failure" in historical
+
+
+@pytest.mark.parametrize("reassign", [False, True])
+def test_handoff_distinguishes_same_named_mapped_cases_through_corrections(reassign):
+    state = junit_audit_state()
+    report = build_junit_evidence_import(
+        state,
+        b'<testsuite name="forms"><testcase classname="&lt;Basket&gt;" name="test_save"/>'
+        b'<testcase classname="Profile" name="test_save"><failure/></testcase>'
+        b'<testcase classname="UnlinkedClass" name="other"><error/></testcase></testsuite>',
+        [JUnitMappingSelection(scope_id=CASE1, criterion_id="AC-01"),
+         JUnitMappingSelection(scope_id=CASE2, criterion_id="AC-02")],
+        importer="Constructed reviewer", import_id="duplicate-titles",
+        imported_at=state.review.created_at,
+    )
+    state = append_junit_evidence_import(state, report)
+    if reassign:
+        state = correct_junit_mappings(
+            state, import_id=report.import_id,
+            criterion_mappings=mappings(("AC-01", [CASE2]), ("AC-02", [CASE1])),
+            reviewer=REVIEWER, reason=REASON, confirm_whole_import=True,
+            expected_state_fingerprint=JsonReviewStore.state_fingerprint(state),
+            occurred_at=OCCURRED_AT,
+        )
+    before = state.model_dump_json()
+    for exporter in (export_html, export_markdown):
+        text = exporter(state)
+        assert "UnlinkedClass" not in text and "<Basket>" not in text
+        assert text.count("Basket") == text.count("Profile") == (2 if reassign else 1)
+        assert "Unassigned cases" in text
+    _, rows = csv_rows(state)
+    for criterion in ("AC-01", "AC-02"):
+        cases = json.loads(rows[criterion]["junit_mapped_cases"])
+        assert "class_name" not in cases[0]
+        sample, = [case for case in cases if case["import_id"] == report.import_id]
+        basket = (criterion == "AC-01") != reassign
+        assert sample["class_name"] == ("<Basket>" if basket else "Profile")
+        assert sample["test_name"] == "test_save"
+        assert sample["test_case_id"] == (CASE1 if basket else CASE2)
+    assert state.model_dump_json() == before
+
+
+@pytest.mark.parametrize("exporter", [export_html, export_markdown])
+def test_cross_import_notice_reproduces_active_links_without_unassigned_names(exporter):
+    from scopeproof_core.schemas.models import ReviewState
+    from tests.junit_audit_fixture import overlapping_junit_reports
+    from tests.reviews.test_junit_audit_comparison import _withdraw
+
+    initial = overlapping_junit_reports()
+    heading = "Different results across active JUnit imports"
+    original = exporter(initial)
+    assert original.count(heading) == 1
+    assert f"Group 1 · {IMPORT_ID} · {CASE2} · failure · AC-02" in original
+    assert f"Group 1 · additional-report · {CASE2} · passed · Unassigned" in original
+    assert "private-unassigned-title" not in original
+    assert "cannot establish retries" in original
+    state = correct(initial, mappings(("AC-01", [CASE1, CASE2])))
+    before = state.model_dump_json()
+    updated = exporter(state)
+    assert f"Group 1 · {IMPORT_ID} · {CASE2} · failure · AC-01" in updated
+    assert f"Group 1 · {IMPORT_ID} · {CASE2} · failure · AC-02" not in updated
+    assert updated == exporter(ReviewState.model_validate_json(export_json(state)))
+    retired = exporter(_withdraw(state))
+    assert heading not in retired and IMPORT_ID in retired
+    assert state.model_dump_json() == before
+
+
+@pytest.mark.parametrize("exporter", [export_html, export_markdown])
+def test_repeated_pass_check_keeps_its_import_and_assignment_in_handoffs(exporter):
+    from tests.junit_audit_fixture import repeated_zero_assertion_report
+
+    state = repeated_zero_assertion_report()
+    before = state.model_dump_json()
+    text = exporter(state)
+    checked = f"{CASE2} · passed · AC-01 · Reported zero assertions"
+    assert f"Group 1 · check-counts · {checked}" in text
+    assert f"Group 1 · {checked}" in text
+    assert f"{CASE2} · failure · AC-02 · Reported zero assertions" not in text
+    assert state.model_dump_json() == before
+
+
+@pytest.mark.parametrize("exporter", [export_html, export_markdown])
+def test_repeated_label_warning_tracks_corrected_links_and_retired_imports(exporter):
+    from tests.reviews.test_junit_audit_comparison import _withdraw
+
+    xml = (
+        b'<testsuite name="jobs"><testcase name="check"/>'
+        b'<testcase name="check"><failure/></testcase>'
+        b'<testcase name="private-title"><error/></testcase>'
+        b'<testcase name="private-title"><skipped/></testcase></testsuite>'
+    )
+    state = correction_state(xml)
+    active = exporter(state)
+    heading = "Repeated labels with different results"
+    assert active.count(heading) == 1
+    assert f"Group 1 · {CASE1} · passed · AC-01" in active
+    assert f"Group 1 · {CASE2} · failure · AC-02" in active
+    assert f"Group 2 · {CASE3} · error · Unassigned" in active
+    assert "Group 2 · suite-0001-case-0004 · skipped · Unassigned" in active
+    assert "private-title" not in active
+    changed = correct(state, mappings(("AC-03", [CASE1])))
+    corrected = exporter(changed)
+    assert f"Group 1 · {CASE1} · passed · AC-03" in corrected
+    assert f"Group 1 · {CASE2} · failure · Unassigned" in corrected
+    assert f"Group 1 · {CASE2} · failure · AC-02" not in corrected
+    withdrawn = _withdraw(changed)
+    before = withdrawn.model_dump_json()
+    retired = exporter(withdrawn)
+    assert heading not in retired
+    assert "Repeated labels at withdrawal" in retired
+    assert f"Group 1 · {CASE1} · passed · AC-03" in retired
+    assert "private-title" not in retired
+    assert withdrawn.model_dump_json() == before

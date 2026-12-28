@@ -165,6 +165,11 @@ def test_source_contradiction_blocks_old_ready_exports_and_survives_reopen(contr
     assert app.session_state["review_state"] == state
     assert path.read_bytes() == saved
     assert not guard.allows(state)
+    assert any(
+        app.button(key="load_demo").label in w.value
+        and app.button(key="fetch_pr").label not in w.value
+        for w in app.warning
+    )
     assert not any("**Review status: Ready**" in m.value for m in app.markdown)
     assert any("Refresh required" in m.value for m in app.markdown)
     assert all(b.disabled for b in app.download_button if b.key.startswith("download_"))

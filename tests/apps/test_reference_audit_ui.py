@@ -218,11 +218,16 @@ def test_final_acceptance_requires_revocation_before_reference_action(action):
     app = reopen(state.review.review_id)
     assert app.session_state["review_state"].review.final_acceptance
     before = app.session_state["review_state"]
-    app = app.selectbox(key="selected_reference_action").set_value(action).run()
-    assert not app.exception
+    assert not any(w.key == "selected_reference_action" for w in app.selectbox)
+    assert not any(w.key == "selected_reference_source" for w in app.selectbox)
     assert any("Revoke final acceptance" in c.value for c in app.caption)
-    assert not any(b.key == "save_selected_reference" and not b.disabled for b in app.button)
+    assert not any(b.key == "save_selected_reference" for b in app.button)
     assert app.session_state["review_state"] == before
+    app.button(key="revoke_final_acceptance").click().run()
+    app.selectbox(key="selected_reference_action").set_value(action).run()
+    assert not app.exception
+    assert not app.session_state["review_state"].review.final_acceptance
+    assert not any(b.key == "save_selected_reference" and not b.disabled for b in app.button)
 
 
 def test_target_change_clears_staged_source_and_action_inputs_before_queued_save():

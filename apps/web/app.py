@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
@@ -14,11 +15,41 @@ from uuid import uuid4
 import streamlit as st
 
 from apps.pilot.storage import workbench_store
-from apps.web.ci_discovery import render_linked_requirements
+from apps.web.check_ideas import render_check_ideas
+from apps.web.ci_attempt_search import render_attempt_search
+from apps.web.ci_discovery import (
+    criterion_editor_values,
+    render_linked_requirements,
+    render_pr_requirements,
+    review_description_update,
+    stage_description,
+)
+from apps.web.ci_note import (
+    apply_note_reference,
+    choose_note_test,
+    decision_input_fingerprint,
+    evidence_for_note,
+    insert_note_reference,
+    offer_note_refresh,
+    offer_note_replacement,
+    render_decision_checks,
+    render_draft_references,
+    render_note_evidence,
+)
 from apps.web.ci_status import render_criterion_ci_status, retire_ci_snapshot_download
-from apps.web.dashboard import CI_REVIEW_LINK, render_dashboard, render_intake_guide
+from apps.web.criteria_comparison import DefinitionBaseline
+from apps.web.dashboard import (
+    CI_REVIEW_LINK,
+    RECHECK_LINK,
+    render_dashboard,
+    render_intake_guide,
+)
 from apps.web.decision_context_comparison import render_decision_context_comparison
-from apps.web.deferred_exports import deferred_review_export, deferred_saved_comparison_export
+from apps.web.deferred_exports import (
+    deferred_reanalysis_export,
+    deferred_review_export,
+    deferred_saved_comparison_export,
+)
 from apps.web.final_acceptance_comparison import render_final_acceptance_comparison
 from apps.web.historical_analysis import (
     clear_historical_analysis_selection,
@@ -26,10 +57,12 @@ from apps.web.historical_analysis import (
 )
 from apps.web.junit_audit import (
     clear_junit_withdrawal_draft,
+    junit_case_label,
     junit_withdrawal_draft_pending,
     prepare_junit_withdrawal_context,
     render_junit_import_audit,
     render_junit_withdrawal,
+    render_saved_junit_results,
 )
 from apps.web.junit_correction import (
     clear_junit_correction_draft,
@@ -37,9 +70,19 @@ from apps.web.junit_correction import (
     prepare_junit_correction_context,
     render_junit_correction,
 )
-from apps.web.junit_mapping import clear_junit_mapping_draft, render_junit_mapping_draft
+from apps.web.junit_mapping import (
+    clear_junit_mapping_draft,
+    render_junit_mapping_draft,
+    save_junit_import_requested,
+)
 from apps.web.launcher import WORKBENCH_STORAGE_ENV
 from apps.web.reverification import render_reverification_guide
+from apps.web.review_queue import (
+    queue_context,
+    render_plan_attempts,
+    render_plan_changes,
+    render_review_queue,
+)
 from apps.web.review_transfer import render_review_transfer
 from apps.web.saved_comparison import (
     clear_saved_comparison_selection,
@@ -66,6 +109,8 @@ from apps.web.scope_file_preview import (
 from apps.web.selected_reference_comparison import render_selected_reference_comparison
 from apps.web.selected_references import (
     clear_selected_reference_draft,
+    render_decision_markers,
+    render_plan_sources,
     render_selected_reference_records,
     render_selected_references,
     selected_reference_draft_pending,
@@ -103,10 +148,12 @@ from scopeproof_core.criteria.checklist import parse_checklist
 from scopeproof_core.criteria.confirmation import (
     build_criteria_source_provenance,
     canonical_criteria_sha256,
+    pr_description_changed,
     source_text_sha256,
 )
 from scopeproof_core.criteria.service import (
     add_criterion,
+    has_crossed_out_wording,
     parse_criteria,
     remove_criterion,
     reorder_criteria,
@@ -127,6 +174,7 @@ from scopeproof_core.github.client import (
 from scopeproof_core.importers.junit import (
     MAX_JUNIT_BYTES,
     JUnitImportError,
+    JUnitRetryError,
     parse_junit_artifact,
 )
 from scopeproof_core.presentation import (
@@ -136,7 +184,9 @@ from scopeproof_core.presentation import (
     comparison_candidate_label,
     criterion_coverage_rows,
     evidence_status_text,
+    linked_verification_level,
     review_status_label,
+    verification_level_label,
 )
 from scopeproof_core.reporting.exporters import (
     export_comparison_json,
@@ -152,6 +202,7 @@ from scopeproof_core.retrieval.engine import (
     retrieve_evidence_with_diagnostics,
 )
 from scopeproof_core.reviews.comparison import (
+    CITED_LEVEL_GUIDE,
     GATE_REASON_COMPARISON_BOUNDARY,
     GATE_REASON_COMPARISON_UNAVAILABLE,
     EvidenceReference,
@@ -174,20 +225,29 @@ from scopeproof_core.reviews.lifecycle import (
     append_file_scope_decision,
     append_junit_evidence_import,
     append_resolution,
+    append_runtime_change_request,
     attach_analysis,
     below_required_manual_verification_ids,
     confirm_criteria,
     final_acceptance_blockers,
     new_review_state,
-    resolution_event_statuses,
     revise_criteria,
 )
 from scopeproof_core.reviews.reference_audit import active_references
+from scopeproof_core.reviews.related_source import (
+    automatic_implementation_gaps,
+    automatic_test_gaps,
+    uncited_identifiers,
+)
 from scopeproof_core.reviews.resolution_history import (
     LEGACY_RUNTIME_LINK,
     RESOLUTION_HISTORY_BOUNDARY,
     RESOLUTION_HISTORY_EMPTY,
-    resolution_history_event_fields,
+    acceptance_order_warning,
+    current_change_observation,
+    current_recheck_warnings,
+    recheck_cautions,
+    resolution_history_rows,
 )
 from scopeproof_core.reviews.source_attachment import (
     attach_saved_pending_analysis,
@@ -226,10 +286,14 @@ from scopeproof_core.storage.json_store import (
     UnsupportedRecordVersion,
     default_local_review_directory,
 )
+from scopeproof_core.verification.plan import current_decision_cautions, verification_plan
 from scopeproof_core.verification.service import build_findings
 
 st.set_page_config(page_title="ScopeProof", page_icon="🔎", layout="wide")
 retire_ci_snapshot_download()
+prior_reanalysis_download = st.session_state.pop("reanalysis_download_expired", None)
+if prior_reanalysis_download is not None:
+    prior_reanalysis_download.set()
 st.markdown(
     """
     <style>
@@ -440,6 +504,8 @@ def _retire_current_review_downloads() -> None:
 
 def _reset_analysis() -> None:
     _retire_current_review_downloads()
+    st.session_state.pop("ci_junit_mapping_draft", None)
+    st.session_state.pop("ci_archive_confirmation", None)
     clear_source_attachment()
     clear_saved_comparison_selection()
     clear_historical_analysis_selection()
@@ -465,6 +531,7 @@ def _reset_analysis() -> None:
 def _remember_criteria_source_draft() -> None:
     """Preserve raw source fields across reruns that occur before their widgets render."""
 
+    st.session_state["staged_requirements_pr"] = None
     if st.session_state.get("alpha_feedback_mode", False):
         source_reference = str(
             st.session_state.get("requirements_source_url", "")
@@ -502,6 +569,7 @@ def _apply_criteria_update(
             "Verify the edit and try again."
         )
     else:
+        st.session_state["staged_requirements_pr"] = None
         st.session_state["criteria"] = updated_criteria
         if consumed_input_keys:
             st.session_state["criteria_authoring_reset_keys"] = consumed_input_keys
@@ -515,17 +583,44 @@ def _review_state_fingerprint(state: ReviewState) -> str:
     return JsonReviewStore.state_fingerprint(state)
 
 
+def _history_positions(state: ReviewState, fingerprint: str, reviewer: str) -> set[int] | None:
+    """Filter display only. Comparisons still use the complete recorded history."""
+    if len(state.resolution_events) < 2:
+        return None
+    targets: dict[str, set[int]] = {}
+    individual: dict[str, set[int]] = {}
+    for position, event in enumerate(state.resolution_events, 1):
+        criterion = event.criterion_id
+        group = "Final decisions" if criterion is None else f"Criterion {criterion}"
+        targets.setdefault(group, set()).add(position)
+        target = "Final acceptance" if criterion is None else criterion
+        label = f"Event {position} · revision {event.criteria_revision_number} · {target}"
+        individual[label] = {position}
+    selected = st.selectbox(
+        "Show resolution events", ["All events", *targets, *reversed(individual)],
+        key=f"history_view_{fingerprint}_{source_text_sha256(reviewer)}",
+        help="Search by event number or criterion ID across revisions. "
+        "Filtering keeps the original event numbers and comparisons.",
+    )
+    return targets.get(selected) or individual.get(selected)
+
+
 def _clear_final_acceptance_note() -> None:
     st.session_state["final_acceptance_note"] = ""
     st.session_state.pop("final_acceptance_note_context", None)
-    st.session_state.pop("ci_advisory_before_note", None)
+    st.session_state.pop("ci_note_insert", None)
+    st.session_state.pop("ci_note_block_digest", None)
+    st.session_state.pop("ci_note_snapshot", None)
+    st.session_state.pop("ci_note_display", None)
+    st.session_state.pop("ci_note_reference_warning", None)
     st.session_state.pop("final_acceptance_export_expired", None)
 
 
 def _open_final_acceptance_note(state: ReviewState | None, reviewer: str) -> None:
     """Open a draft for the review and reviewer shown beside the action."""
     if state is not None and not (
-        scope_draft_pending() or st.session_state["review_save_conflict"]
+        scope_draft_pending() or selected_reference_draft_pending()
+        or st.session_state["review_save_conflict"]
     ):
         st.session_state.setdefault("final_acceptance_export_expired", Event()).set()
         st.session_state["final_acceptance_note_context"] = (
@@ -849,6 +944,18 @@ def _saved_requirements_for_refresh(
     return saved.criteria_revision
 
 
+def _checklist_sources(text: str, criteria: list[Criterion]) -> dict[str, Criterion]:
+    """Only quote parsed checklist items with both the original ID and line anchor."""
+    if text != st.session_state["source_text"] or not any(c.source_span for c in criteria):
+        return {}
+    try:
+        parsed = parse_checklist(text)
+    except ValueError:
+        return {}
+    anchors = {(c.criterion_id, c.source_span) for c in criteria}
+    return {c.criterion_id: c for c in parsed if (c.criterion_id, c.source_span) in anchors}
+
+
 def _prepare_from_text(text: str, checklist: list[Criterion] | None = None) -> None:
     st.session_state["staged_requirements_pr"] = None
     st.session_state["criteria"] = checklist if checklist is not None else [
@@ -867,9 +974,11 @@ def _hydrate_reopened_review(state: ReviewState) -> None:
     clear_historical_analysis_selection()
     _clear_runtime_evidence_draft()
     st.session_state["snapshot"] = None
+    st.session_state.pop("invalidated_requirements_pr", None)
     st.session_state["staged_requirements_pr"] = None
     st.session_state["criteria"] = state.criteria_revision.criteria
     _clear_criteria_draft(state.criteria_revision.criteria)
+    _clear_criteria_authoring_drafts(("new_criterion_text", "split_criterion_text"))
     st.session_state["criteria_confirmed"] = state.review.criteria_confirmed
     st.session_state["bundle"] = state.bundle
     st.session_state["source_text"] = state.criteria_revision.source_text
@@ -982,6 +1091,13 @@ def _status_label(value: str) -> str:
     return value.replace("_", " ").title()
 
 
+def _request_inspection(
+    fingerprint: str, criterion_id: str, *, context: str | None = None,
+) -> None:
+    # The event can arrive in the same interaction as new draft fields or a changed upload.
+    st.session_state["criterion_inspection_request"] = (fingerprint, criterion_id, context)
+
+
 def _request_overview_blocker(fingerprint: str, criterion_id: str) -> None:
     st.session_state["decision_overview_blocker_request"] = (fingerprint, criterion_id)
 
@@ -1089,21 +1205,23 @@ def _render_comparison_reference(
 
 def _criteria_draft_pending(criteria: list[Criterion]) -> bool:
     return any(
-        not str(
-            st.session_state.get(f"criterion_text_{item.criterion_id}", item.text)
-        ).strip()
-        or st.session_state.get(f"criterion_text_{item.criterion_id}", item.text)
-        != item.text
-        or st.session_state.get(
-            f"criterion_priority_{item.criterion_id}", item.priority
-        )
-        != item.priority
-        or st.session_state.get(
-            f"criterion_level_{item.criterion_id}", item.required_evidence_level
-        )
-        != item.required_evidence_level
+        criterion_editor_values(item) != (item.text, item.priority, item.required_evidence_level)
         for item in criteria
     )
+
+
+def _discard_staged_key(target: str, text: str, criteria: list[Criterion]) -> str:
+    """Bind discard consent to the target and the edits the reviewer can see."""
+    draft = (
+        target, text, canonical_criteria_sha256(criteria),
+        st.session_state["criteria_source_draft"],
+        st.session_state.get("new_criterion_text", ""),
+        st.session_state.get("split_criterion_text", ""),
+        st.session_state.get("split_criterion_id") if st.session_state.get("split_criterion_text")
+        else None,
+        [criterion_editor_values(item) for item in criteria],
+    )
+    return "discard_staged_" + source_text_sha256(json.dumps(draft, sort_keys=True))
 
 
 def _clear_criteria_draft(criteria: list[Criterion]) -> None:
@@ -1232,12 +1350,50 @@ def _criterion_detail_draft_pending(
     )
 
 
+def _replacement_context(state: ReviewState) -> str:
+    """Bind permission to discard unsaved work to the edits and targets shown."""
+    fields = (
+        "pr_url", "candidate_paths", "saved_reopen_review_id", "reopen_review_id",
+        "selected_criterion", "decision_reviewer", "resolution_decision", "resolution_note",
+        "manual_evidence_level", "selected_reference_action", "selected_reference_target",
+        "selected_reference_reason", "selected_reference_source", "selected_reference_line",
+        "selected_reference_query", "selected_reference_reviewer", "selected_reference_rationale",
+        "junit_importer", "junit_limitations", "junit_mapping_target", "junit_mapping_scopes",
+        "junit_mapping_remove_criterion", "junit_mapping_remove_cases",
+        "junit_withdrawal_target", "junit_withdrawal_reviewer",
+        "junit_withdrawal_reason", "junit_correction_target", "junit_correction_criterion",
+        "junit_correction_cases", "junit_correction_remove", "junit_correction_reviewer",
+        "junit_correction_reason", "junit_correction_confirm",
+    )
+    edits = {field: st.session_state.get(field) for field in fields}
+    form_id = st.session_state["runtime_verification_form_id"]
+    for field in (*RUNTIME_TEXT_FIELDS, "runtime_evidence_level"):
+        edits[field] = st.session_state.get(_runtime_widget_key(field, form_id))
+    # A newly previewed upload initializes an empty mapping after this checkbox.
+    mapping = st.session_state.get("junit_mapping_draft")
+    if mapping is not None and mapping.selections:
+        edits["mapping"] = mapping.model_dump_json()
+    correction = st.session_state.get("junit_correction_draft")
+    if correction is not None and st.session_state.get("junit_correction_dirty"):
+        edits["correction"] = correction.model_dump_json()
+    # The upload ID distinguishes replacement files without reading their contents.
+    upload = st.session_state.get(_junit_artifact_upload_key())
+    edits["upload_id"] = upload.file_id if upload is not None else None
+    edits["review"] = _review_state_fingerprint(state)
+    return _discard_staged_key(
+        json.dumps(edits, sort_keys=True), st.session_state["requirements_input"],
+        st.session_state["criteria"],
+    )
+
+
 def _clear_runtime_evidence_draft() -> None:
     # A retired widget payload must never populate a later form, even on the same criterion.
     st.session_state["runtime_verification_form_id"] = str(uuid4())
 
 
 def _clear_resolution_draft() -> None:
+    st.session_state.pop("disabled_resolution_draft", None)
+    st.session_state.pop("enabled_criterion_resolution", None)
     st.session_state["resolution_decision"] = None
     st.session_state["resolution_note"] = ""
     st.session_state.pop("manual_evidence_level", None)
@@ -1425,6 +1581,16 @@ if runtime_form_id is None or (
 ):
     # A rerun may interrupt Save after the record has been appended in session.
     _clear_runtime_evidence_draft()
+previous_verification = st.session_state.pop("enabled_runtime_verification", None)
+previous_resolution = st.session_state.pop("enabled_criterion_resolution", None)
+prior_disabled_draft = st.session_state.pop("disabled_resolution_draft", (None, ""))
+if previous_resolution is None and st.session_state.get("save_resolution"):
+    # A delayed click can carry old field values even after the button became disabled.
+    # Restore the last incomplete draft before any pending-input or save checks.
+    st.session_state["resolution_decision"], st.session_state["resolution_note"] = (
+        prior_disabled_draft
+    )
+previous_decision = st.session_state.pop("enabled_final_decision", None)
 acceptance_note_context = st.session_state.get("final_acceptance_note_context")
 has_pending_acceptance_note = acceptance_note_context is not None
 acceptance_note_expired = has_pending_acceptance_note and (
@@ -1438,9 +1604,8 @@ if acceptance_note_expired:
     _clear_final_acceptance_note()
     has_pending_acceptance_note = False
 if not has_pending_acceptance_note:
-    # The note callback runs before this render. Only its matching draft can keep
-    # the prior advisory when attachments become unavailable.
-    st.session_state.pop("ci_advisory_before_note", None)
+    # Only the immediately preceding eligible render can provide this note's evidence.
+    st.session_state.pop("ci_note_snapshot", None)
 prepare_junit_withdrawal_context(current_review_state, st.session_state.get("selected_criterion"))
 prepare_junit_correction_context(current_review_state, st.session_state.get("selected_criterion"))
 has_pending_criteria_draft = _criteria_draft_pending(st.session_state["criteria"])
@@ -1557,9 +1722,14 @@ explicit_draft_resolution_required = has_pending_acceptance_note or has_pending_
 if explicit_draft_resolution_required:
     st.session_state["replace_unsaved_review_confirmed"] = False
     replace_unsaved_review_confirmed = False
-elif has_unsaved_review:
+elif has_unsaved_review and current_review_state is not None:
+    replacement_context = _replacement_context(current_review_state)
+    if st.session_state.get("replacement_context") != replacement_context:
+        st.session_state["replace_unsaved_review_confirmed"] = False
+        st.session_state["replacement_context"] = replacement_context
     st.warning(
-        "The current review has unsaved changes. Replacing it will discard unsaved changes."
+        "The current review has unsaved changes. Replacing it will discard unsaved changes. "
+        "Editing the draft or changing the target clears your permission."
     )
     replace_unsaved_review_confirmed = st.checkbox(
         "Allow replacing the unsaved current review",
@@ -1611,9 +1781,23 @@ pr_url = public_entry.text_input(
     placeholder="https://github.com/owner/repository/pull/123",
     key="pr_url",
 )
-pr_url_is_valid = False
+target_pr = None
 switching_source = False
 discard_staged_required = False
+demo_source = st.session_state["criteria_source_mode"] == "demo"
+staged_text = st.session_state["requirements_input"]
+staged_criteria = st.session_state["criteria"]
+protect_draft = False
+if current_review_state is None:
+    protect_draft = has_pending_review_drafts or bool(
+        (staged_text or staged_criteria) and not st.session_state["staged_requirements_pr"]
+    )
+    if demo_source and not has_pending_review_drafts:
+        sample = load_demo_labels()
+        protect_draft = (
+            staged_text != sample["source_text"]
+            or staged_criteria != [Criterion.model_validate(c) for c in sample["criteria"]]
+        )
 if pr_url.strip():
     try:
         target_owner, target_repo, target_number = parse_pr_url(pr_url)
@@ -1623,34 +1807,22 @@ if pr_url.strip():
             "`https://github.com/OWNER/REPO/pull/NUMBER`."
         )
     else:
-        pr_url_is_valid = True
+        target_pr = (f"{target_owner}/{target_repo}".casefold(), target_number)
         previous_snapshot = st.session_state["snapshot"]
-        demo_source = st.session_state["criteria_source_mode"] == "demo"
-        switching_source = demo_source or (
-            previous_snapshot is not None and (
-                previous_snapshot.repository.casefold(), previous_snapshot.pr_number,
-            ) != (f"{target_owner}/{target_repo}".casefold(), target_number)
+        prior_source = previous_snapshot
+        if prior_source is None and current_review_state is not None:
+            prior_source = current_review_state.review
+        previous_pr = (
+            (prior_source.repository.casefold(), prior_source.pr_number)
+            if prior_source is not None
+            else st.session_state.get("invalidated_requirements_pr")
         )
+        switching_source = demo_source or (previous_pr is not None and previous_pr != target_pr)
         if switching_source and current_review_state is None:
-            staged_text = st.session_state["requirements_input"]
-            staged_criteria = st.session_state["criteria"]
-            has_unsaved_source = bool(
-                (staged_text or staged_criteria) and not st.session_state["staged_requirements_pr"]
-            )
-            if demo_source:
-                sample = load_demo_labels()
-                has_unsaved_source = (
-                    staged_text != sample["source_text"]
-                    or staged_criteria != [Criterion.model_validate(c) for c in sample["criteria"]]
-                )
-            if has_pending_review_drafts or has_unsaved_source:
+            if protect_draft:
                 discard_staged_required = not public_entry.checkbox(
                     "Discard the staged requirements when the new pull request loads",
-                    key=(
-                        f"discard_staged_{source_text_sha256(pr_url)}_"
-                        f"{source_text_sha256(staged_text)}_"
-                        f"{canonical_criteria_sha256(staged_criteria)}"
-                    ),
+                    key=_discard_staged_key(pr_url, staged_text, staged_criteria),
                 )
             else:
                 public_entry.caption("The new pull request starts with its own requirements.")
@@ -1663,15 +1835,23 @@ with sample_entry.container(border=True):
         "Practice with four CSV export criteria offline. Saved records remain "
         "constructed-demo-tagged and segregated from genuine review claims."
     )
+    demo_blocked = replacement_blocked or alpha_feedback_mode
+    if protect_draft and not demo_blocked:
+        demo_blocked = not st.checkbox(
+            "Discard my draft when loading the demo",
+            key=_discard_staged_key("demo", staged_text, staged_criteria),
+        )
+    demo_action_label = "Load deliberately constructed demo"
     if st.button(
-        "Load deliberately constructed demo",
+        demo_action_label,
         key="load_demo",
-        disabled=replacement_blocked or alpha_feedback_mode,
+        disabled=demo_blocked,
         use_container_width=True,
-    ) and not has_pending_scope_draft:
+    ) and not demo_blocked:
         labels = load_demo_labels()
         snapshot = load_demo_snapshot()
         _record_reopened_source_reload(snapshot)
+        st.session_state.pop("invalidated_requirements_pr", None)
         st.session_state["snapshot"] = snapshot
         st.session_state["staged_requirements_pr"] = None
         st.session_state["source_text"] = labels["source_text"]
@@ -1680,6 +1860,7 @@ with sample_entry.container(border=True):
             Criterion.model_validate(item) for item in labels["criteria"]
         ]
         _clear_criteria_draft(st.session_state["criteria"])
+        _clear_criteria_authoring_drafts(("new_criterion_text", "split_criterion_text"))
         st.session_state["candidate_files"] = []
         st.session_state["criteria_source_mode"] = "demo"
         st.session_state["criteria_source_reference"] = (
@@ -1761,7 +1942,7 @@ alpha_qualification: AlphaQualification | None = None
 if alpha_feedback_mode:
     alpha_qualification_ready = False
     if (
-        pr_url_is_valid
+        target_pr is not None
         and requirements_source_url.strip()
         and source_owner_confirmed
         and no_confidential_information
@@ -1798,34 +1979,33 @@ if alpha_feedback_mode:
 else:
     st.caption("Standard review mode does not create participant research records.")
 
-reopened_review: ReviewState | None = st.session_state["review_state"]
 checking_reopened_review = (
-    reopened_review is not None
-    and st.session_state["reopened_review_id"] == reopened_review.review.review_id
+    current_review_state is not None
+    and st.session_state["reopened_review_id"] == current_review_state.review.review_id
 )
+fetch_action_label = "Check current head" if checking_reopened_review else "Fetch public PR"
 if fetch_action_placeholder.button(
-    "Check current head" if checking_reopened_review else "Fetch public PR",
+    fetch_action_label,
     key="fetch_pr",
     disabled=(
-        not pr_url_is_valid
+        target_pr is None
         or not alpha_qualification_ready
         or discard_staged_required
         or replacement_blocked
     ),
     use_container_width=True,
-) and not (has_pending_scope_draft or discard_staged_required):
+) and target_pr is not None and not (replacement_blocked or discard_staged_required):
+    # A fresh contradiction applies to the active analysis even before its first reopen.
     head_check_state = None
     if (
-        checking_reopened_review
-        and reopened_review is not None
-        and reopened_review.review.input_origin is ReviewInputOrigin.LIVE_PUBLIC_GITHUB
+        current_review_state is not None
+        and current_review_state.review.input_origin is ReviewInputOrigin.LIVE_PUBLIC_GITHUB
+        and target_pr == (
+            current_review_state.review.repository.casefold(),
+            current_review_state.review.pr_number,
+        )
     ):
-        owner, repository, pr_number = parse_pr_url(pr_url)
-        if (
-            f"{owner}/{repository}".casefold() == reopened_review.review.repository.casefold()
-            and pr_number == reopened_review.review.pr_number
-        ):
-            head_check_state = reopened_review
+        head_check_state = current_review_state
     snapshot = None
     try:
         client = GitHubClient(token=github_token or None)
@@ -1843,7 +2023,8 @@ if fetch_action_placeholder.button(
                 allow_missing=True,
             )
         saved_requirements = _saved_requirements_for_refresh(
-            None if alpha_feedback_mode else head_check_state, snapshot, review_store,
+            head_check_state if checking_reopened_review and not alpha_feedback_mode else None,
+            snapshot, review_store,
         )
         if saved_requirements is not None:
             assert head_check_state is not None
@@ -1857,6 +2038,7 @@ if fetch_action_placeholder.button(
             else None
         )
         staged_pr = st.session_state["staged_requirements_pr"]
+        retained_source = {}
         if (
             checking_reopened_review or switching_source
             or (staged_pr is not None and staged_pr != loaded_pr)
@@ -1871,7 +2053,19 @@ if fetch_action_placeholder.button(
             st.session_state["requirements_input"] = source_text
             _clear_criteria_draft(criteria)
             _clear_criteria_authoring_drafts(("new_criterion_text", "split_criterion_text"))
+        elif (
+            loaded_pr is not None
+            and loaded_pr == previous_pr
+            and (
+                previous_snapshot is None
+                or previous_snapshot.repository_visibility is RepositoryVisibility.VERIFIED_PUBLIC
+            )
+            and (st.session_state["requirements_input"] or st.session_state["criteria"])
+        ):
+            # Refreshing the PR does not re-read the issue or confirm its revision.
+            retained_source = st.session_state["criteria_source_draft"] or {}
         _record_reopened_source_reload(snapshot)
+        st.session_state.pop("invalidated_requirements_pr", None)
         st.session_state["snapshot"] = snapshot
         st.session_state["candidate_files"] = candidate_files
         st.session_state["alpha_case_id"] = None
@@ -1881,21 +2075,30 @@ if fetch_action_placeholder.button(
         )
         source_draft = {
             "criteria_source_reference": (
-                previous_provenance.source_uri if previous_provenance is not None else ""
+                previous_provenance.source_uri if previous_provenance is not None
+                else retained_source.get("criteria_source_reference", "")
             ),
             "criteria_source_revision": (
-                previous_provenance.source_revision or "" if previous_provenance is not None else ""
+                previous_provenance.source_revision or "" if previous_provenance is not None
+                else retained_source.get("criteria_source_revision", "")
             ),
             "criteria_source_confirmer": "",
         }
         st.session_state.update(source_draft)
         st.session_state["criteria_source_draft"] = source_draft
         _reset_analysis()
-        source_load_notice = (
-            "Public PR loaded. Saved requirements and source details are staged for confirmation."
-            if saved_requirements is not None
-            else "Public PR loaded. Add and confirm criteria before analysis."
-        )
+        if saved_requirements is not None:
+            source_load_notice = (
+                "Public PR loaded. Saved requirements and source details are staged "
+                "for confirmation."
+            )
+        elif retained_source.get("criteria_source_reference"):
+            source_load_notice = (
+                "Public PR refreshed. Check the retained source and revision before confirming "
+                "criteria. Linked issues were not fetched again."
+            )
+        else:
+            source_load_notice = "Public PR loaded. Add and confirm criteria before analysis."
         if len(candidate_files) < len(requested_candidate_paths):
             source_load_notice += (
                 f" The optional source request returned {len(candidate_files)} of "
@@ -1911,8 +2114,8 @@ if fetch_action_placeholder.button(
                 observe_repository_visibility(head_check_state, error)
             if not source_authority_guard().allows(head_check_state):
                 st.session_state["reviewed_source_error"] = (
-                    f"{error} The saved review was preserved. "
-                    "Refresh the source before relying on this analysis."
+                    f"{error} The existing review was preserved. "
+                    "Reload the public PR and review the new source before using this analysis."
                 )
                 st.rerun()
         st.error(
@@ -1925,6 +2128,7 @@ render_source_attachment(
     current_is_saved=(review_store_available and st.session_state["review_state"] is not None
                       and _review_matches_local_save(st.session_state["review_state"])),
     has_pending_inputs=actual_pending_review_input or has_pending_scope_draft,
+    source_conflict=source_observation_conflict,
     token=github_token or None,
     research_mode=alpha_feedback_mode,
 )
@@ -1977,11 +2181,17 @@ with st.expander("Resume a saved review", expanded=False):
         if selected_saved_entry is not None and selected_saved_entry.metadata is not None else None
     )
     render_saved_review_summary(selected_saved_entry)
+    reopen_blocked = not reopen_id or replacement_blocked or not review_store_available
+    if protect_draft and not reopen_blocked:
+        reopen_blocked = not st.checkbox(
+            "Discard my draft when opening this saved review",
+            key=_discard_staged_key(
+                f"saved:{reopen_id}:{expected_saved_fingerprint}", staged_text, staged_criteria,
+            ),
+        )
     if st.button(
-        "Reopen local review",
-        key="reopen_review",
-        disabled=not reopen_id or replacement_blocked or not review_store_available,
-    ) and not has_pending_scope_draft:
+        "Reopen local review", key="reopen_review", disabled=reopen_blocked,
+    ) and not reopen_blocked:
         try:
             reopened_state = load_discovered_review(
                 review_store, reopen_id, expected_fingerprint=expected_saved_fingerprint,
@@ -2120,7 +2330,26 @@ if (
     and not requirements_submission_blocked
     and current_review_state is None
 ):
-    render_linked_requirements(loaded_snapshot)
+    pr_update = render_pr_requirements(loaded_snapshot)
+    issue_update = render_linked_requirements(loaded_snapshot)
+    # Only the preview matching the staged source reference can offer a revision.
+    description_update = pr_update or issue_update
+    if description_update is not None:
+        revision_key = _discard_staged_key(
+            f"{loaded_snapshot.base_sha}:{loaded_snapshot.head_sha}:"
+            f"{description_update.model_dump_json()}", staged_text, staged_criteria,
+        )
+        retained = review_description_update(description_update, staged_text, revision_key)
+        if retained is not None:
+            if not retained and description_update.body != staged_text:
+                _clear_criteria_draft(staged_criteria)
+                _clear_criteria_authoring_drafts(("new_criterion_text", "split_criterion_text"))
+            st.session_state["criteria"] = retained
+            st.session_state["source_text"] = description_update.body if retained else ""
+            st.session_state["staged_requirements_pr"] = None
+            stage_description(description_update)
+            _reset_analysis()
+            st.rerun()
 
 requirements_text = st.text_area(
     "Product requirements or acceptance criteria",
@@ -2137,6 +2366,12 @@ if has_pending_requirements_draft and st.button(
     "Discard unprepared requirements changes",
     key="discard_requirements_draft",
 ):
+    if not st.session_state["criteria"] and not st.session_state["source_text"]:
+        # The copied description has no prepared requirements to restore its source to.
+        st.session_state["criteria_source_draft"] = None
+        for field in ("criteria_source_reference", "criteria_source_revision",
+                      "criteria_source_confirmer"):
+            st.session_state.pop(field, None)
     st.session_state["requirements_draft_reset_pending"] = True
     st.session_state["requirements_draft_discard_notice"] = (
         "Unprepared requirements changes discarded without changing the review."
@@ -2162,6 +2397,16 @@ if checklist_mode:
     except ValueError as error:
         st.warning(str(error))
     else:
+        crossed_out = [
+            f"{item.criterion_id} ({item.source_span})" for item in checklist_preview
+            if has_crossed_out_wording(item.text)
+        ]
+        if crossed_out:
+            st.warning(
+                f"Check crossed-out wording in {', '.join(crossed_out)}. "
+                "Preparation keeps the original wording. Edit or remove withdrawn items "
+                "before confirming."
+            )
         st.caption(
             f"Review {len(checklist_preview)} proposed items and their source lines. "
             "Only the rows below become criteria. The full source remains attached. "
@@ -2200,6 +2445,7 @@ st.header("2 · Confirm Criteria")
 criteria: list[Criterion] = st.session_state["criteria"]
 edited_criteria = criteria
 criteria_edits_pending = False
+stale_pr_revision = False
 analysis_continuation_placeholder = None
 if not criteria:
     st.info("Load the demo or prepare at least one criterion to continue.")
@@ -2252,6 +2498,9 @@ else:
             "Confirmation binds the exact source text and ordered normalized criteria to "
             "this source snapshot."
         )
+    stale_pr_revision = loaded_snapshot is not None and pr_description_changed(
+        loaded_snapshot, criteria_source_reference, criteria_source_revision,
+    )
     criteria_summary_placeholder = st.empty()
     criteria_validation_placeholder = st.container()
     confirm_action_placeholder = st.empty()
@@ -2263,7 +2512,7 @@ else:
             "Add criterion",
             key="add_criterion_ui",
             disabled=not new_criterion_text.strip() or authoring_submission_blocked,
-        ):
+        ) and not authoring_submission_blocked:
             _apply_criteria_update(
                 partial(add_criterion, criteria, new_criterion_text),
                 "Criterion added. Confirm the updated set before analysis.",
@@ -2285,7 +2534,7 @@ else:
                 len([line for line in split_text.splitlines() if line.strip()]) < 2
                 or authoring_submission_blocked
             ),
-        ):
+        ) and not authoring_submission_blocked:
             split_texts = [line.strip() for line in split_text.splitlines() if line.strip()]
             _apply_criteria_update(
                 partial(split_criterion, criteria, split_target, split_texts),
@@ -2311,6 +2560,7 @@ else:
         st.rerun()
     edited_criteria: list[Criterion] = []
     blank_criterion_ids: list[str] = []
+    checklist_sources = _checklist_sources(requirements_text, criteria)
     for position, criterion in enumerate(criteria):
         displayed_priority = st.session_state.get(
             f"criterion_priority_{criterion.criterion_id}", criterion.priority
@@ -2323,10 +2573,18 @@ else:
             f"{displayed_level.value}"
         )
         with st.expander(editor_label, expanded=False):
-            st.caption(
+            requirement_label = (
                 "Confirmed requirement" if st.session_state["criteria_confirmed"]
                 else "Draft requirement"
             )
+            if original_item := checklist_sources.get(criterion.criterion_id):
+                origin_label = f"Prepared checklist · {original_item.source_span}"
+                if original_item.text == criterion.text:
+                    requirement_label += f" · {origin_label}"
+                else:
+                    st.caption(origin_label)
+                    st.text(original_item.text)
+            st.caption(requirement_label)
             st.text(criterion.text)
             text_column, priority_column, level_column, actions_column = st.columns(
                 [5, 2, 2, 2]
@@ -2367,7 +2625,7 @@ else:
                     f"Remove {criterion.criterion_id}",
                     key=f"remove_{criterion.criterion_id}",
                     disabled=replacement_blocked,
-                ):
+                ) and not replacement_blocked:
                     _apply_criteria_update(
                         partial(remove_criterion, criteria, criterion.criterion_id),
                         "Criterion removed. Confirm the updated set before analysis.",
@@ -2376,7 +2634,7 @@ else:
                     f"Move {criterion.criterion_id} up",
                     key=f"move_up_{criterion.criterion_id}",
                     disabled=replacement_blocked,
-                ):
+                ) and not replacement_blocked:
                     order = [item.criterion_id for item in criteria]
                     order[position - 1], order[position] = order[position], order[position - 1]
                     _apply_criteria_update(
@@ -2435,6 +2693,7 @@ else:
             bool(blank_criterion_ids)
             or has_pending_requirements_draft
             or explicit_draft_resolution_required
+            or stale_pr_revision
             or not criteria_source_reference
             or not criteria_source_confirmer
             or (
@@ -2460,7 +2719,10 @@ else:
             "Unconfirmed criteria edits discarded without changing the review."
         )
         st.rerun()
-    if confirm_clicked and not has_pending_scope_draft and not has_pending_requirements_draft:
+    if (
+        confirm_clicked and not explicit_draft_resolution_required
+        and not has_pending_requirements_draft and not stale_pr_revision
+    ):
         state: ReviewState | None = st.session_state["review_state"]
         alpha_case = None
         try:
@@ -2560,7 +2822,12 @@ alpha_case_notice = st.session_state.pop("alpha_case_notice", None)
 if alpha_case_notice is not None:
     st.success(alpha_case_notice)
 
-if has_missing_active_provenance:
+if stale_pr_revision:
+    st.warning(
+        "Confirmation and analysis are paused. Review the updated PR description above "
+        "or supply a different requirements source and its revision. Your edits are preserved."
+    )
+elif has_missing_active_provenance:
     st.warning(
         "This legacy review has no criteria source provenance. Enter the source reference "
         "and confirmer, then reconfirm before analysis, export, or final acceptance."
@@ -2600,6 +2867,7 @@ if active_criteria_source is not None:
 
 analysis_disabled = not (
     st.session_state["snapshot"] is not None
+    and not stale_pr_revision
     and st.session_state["criteria_confirmed"]
     and bool(st.session_state["criteria"])
     and not criteria_edits_pending
@@ -2678,18 +2946,19 @@ review_matches_local_save = bool(
     and not has_pending_review_input
 )
 review_save_notice = st.session_state.pop("review_save_notice", None)
+inspection_request = st.session_state.pop("criterion_inspection_request", None)
 overview_blocker_request = st.session_state.pop("decision_overview_blocker_request", None)
 overview_selection_to_restore = st.session_state.pop("decision_overview_restore_selection", None)
 st.header("3 · Decision Progress")
 decision_overview = st.empty() if bundle is not None else None
-render_historical_analysis_selector(
+retained_definitions = render_historical_analysis_selector(
     review_state, store=review_store,
     current_is_saved=(
         review_store_available and review_state is not None
         and _review_matches_local_save(review_state)
     ),
 )
-saved_comparison, saved_comparison_selection = render_saved_comparison_selector(
+saved_comparison, saved_comparison_selection, saved_definitions = render_saved_comparison_selector(
     review_state,
     store=review_store,
     saved_review_ids=visible_saved_review_ids,
@@ -2750,7 +3019,12 @@ else:
                 "request, exact head identity, confirmed criteria, or criteria source changed. "
                 "No prior decisions were carried forward."
             )
-    if comparison is not None and not source_observation_conflict:
+    comparison_visible = (
+        comparison is not None and not source_observation_conflict
+        and not st.session_state["review_save_conflict"]
+    )
+    if comparison_visible:
+        assert comparison is not None
         st.markdown("### Re-review comparison")
         render_reverification_guide(comparison, bundle)
         st.caption("Automatic candidates and recorded selected-reference context stay separate.")
@@ -2781,66 +3055,29 @@ else:
             "Candidate comparison does not prove criterion satisfaction. Review the current "
             "evidence before recording a new decision."
         )
+        if levels := comparison.cited_level_changes():
+            for cid, delta in levels.items():
+                st.text(f"{cid} · Cited static evidence · {delta}")
+            st.caption(CITED_LEVEL_GUIDE)
         render_file_scope_comparison(comparison.file_scope)
         render_selected_reference_comparison(comparison.selected_reference_comparison)
         render_decision_context_comparison(comparison.decision_context_comparison)
         render_final_acceptance_comparison(comparison.final_acceptance_comparison)
-        comparison_markdown_column, comparison_json_column = st.columns(2)
-        with comparison_markdown_column:
-            st.download_button(
-                "Download comparison Markdown",
-                (
-                    deferred_saved_comparison_export(
-                        saved_comparison_selection, export_comparison_markdown,
-                        store=review_store,
-                        lease=st.session_state["saved_comparison_export_lease"],
-                    )
-                    if saved_comparison_selection is not None
-                    else export_comparison_markdown(comparison)
-                ),
-                file_name=(
-                    f"scopeproof-pr-{bundle.review.pr_number}-comparison.md"
-                ),
-                mime="text/markdown",
-                key="download_comparison_markdown",
-                on_click="ignore" if saved_comparison_selection is not None else "rerun",
-            )
-        with comparison_json_column:
-            st.download_button(
-                "Download comparison JSON",
-                (
-                    deferred_saved_comparison_export(
-                        saved_comparison_selection, export_comparison_json,
-                        store=review_store,
-                        lease=st.session_state["saved_comparison_export_lease"],
-                    )
-                    if saved_comparison_selection is not None
-                    else export_comparison_json(comparison)
-                ),
-                file_name=(
-                    f"scopeproof-pr-{bundle.review.pr_number}-comparison.json"
-                ),
-                mime="application/json",
-                key="download_comparison_json",
-                on_click="ignore" if saved_comparison_selection is not None else "rerun",
-            )
-        changed_evidence = [
-            change
-            for change in comparison.evidence_changes
-            if change.kind.value != "unchanged"
-        ]
-        unchanged_evidence = [
-            change
-            for change in comparison.evidence_changes
-            if change.kind.value == "unchanged"
-        ]
-        for evidence_change in changed_evidence:
+        comparison_download_panel = st.container()
+        unchanged_evidence = []
+        for evidence_change in comparison.evidence_changes:
+            citation_change = evidence_change.finding_citation_change(comparison.file_scope)
+            if evidence_change.kind.value == "unchanged" and not citation_change:
+                unchanged_evidence.append(evidence_change)
+                continue
             with st.container(border=True):
                 st.markdown(
                     f"**{evidence_change.criterion_id} · "
                     f"{_status_label(evidence_change.kind.value)}**"
                 )
                 st.caption(evidence_change.reason)
+                if citation_change:
+                    st.text(citation_change)
                 _render_comparison_reference(
                     "Previous candidate", evidence_change.previous,
                     show_context=evidence_change.context_changed,
@@ -2872,6 +3109,8 @@ else:
             st.markdown("**Imported external test result changes**")
             st.caption(JUNIT_EVIDENCE_BOUNDARY_DESCRIPTION)
             st.caption("No prior decision was carried forward.")
+            if summary := comparison.junit_count_warning_summary():
+                st.text(summary)
             for junit_change in comparison.junit_import_changes:
                 with st.container(border=True):
                     st.text(
@@ -2879,6 +3118,10 @@ else:
                         f"{_status_label(junit_change.kind.value)}"
                     )
                     st.code(junit_change.artifact_sha256)
+                    if details := junit_change.result_comparison_lines():
+                        st.warning(details[0])
+                        for detail in details[1:]:
+                            st.text(detail)
                     transitions = junit_change.active_mapping_changes()
                     if transitions is None:
                         st.caption("Cannot compare active mappings without import status.")
@@ -2888,6 +3131,7 @@ else:
                             st.text(
                                 f"{transition.previous} → {transition.current} · "
                                 + ", ".join(transition.case_ids)
+                                + f" · {transition.result_label()}"
                             )
                     for label, reference in (
                         ("Previous import", junit_change.previous),
@@ -2903,6 +3147,8 @@ else:
                         st.text(
                             reference.status.title() if reference.status else "Status unavailable"
                         )
+                        for warning_label in reference.parser_warning_labels():
+                            st.text(warning_label)
                         if reference.withdrawal_event is not None:
                             for field, value in junit_withdrawal_fields(reference.withdrawal_event):
                                 st.caption(field)
@@ -2963,14 +3209,14 @@ else:
             else "Ruleset unchanged between reviews."
         )
     finding_by_id = {finding.criterion_id: finding for finding in bundle.findings}
+    can_suggest_verification = not (
+        source_observation_conflict
+        or st.session_state["review_save_conflict"]
+        or st.session_state["deleted_review_save_fingerprint"] is not None
+        or _junit_audit_draft_pending()
+    )
     next_action_by_id = criterion_next_actions(
-        bundle,
-        suggest_external_verification=not (
-            source_observation_conflict
-            or st.session_state["review_save_conflict"]
-            or st.session_state["deleted_review_save_fingerprint"] is not None
-            or _junit_audit_draft_pending()
-        ),
+        bundle, suggest_external_verification=can_suggest_verification,
     )
     diagnostic_by_id = {
         diagnostic.criterion_id: diagnostic
@@ -3006,65 +3252,39 @@ else:
         _clear_matrix_view()
         st.session_state.pop("selected_criterion", None)
         overview_selection_to_restore = None
+    assert review_state is not None
+    inspection_fingerprint = _review_state_fingerprint(review_state)
+    inspection_paused = has_pending_current_review or st.session_state["review_save_conflict"]
     recorded_decisions = len(bundle.criteria) - len(unresolved_ids)
     st.markdown("### Decision progress")
     st.caption(
         f"Decisions recorded: {recorded_decisions} of {len(bundle.criteria)}."
     )
-    if unresolved_ids:
-        st.markdown("### Unresolved criteria queue")
-        st.caption(
-            "Review candidate evidence and record an explicit human decision for each item."
-        )
-        for criterion_id in unresolved_ids:
-            st.markdown(f"[Review {criterion_id}](#review-{criterion_id.lower()})")
-        for criterion_id in unresolved_ids:
-            criterion = next(
-                item for item in bundle.criteria if item.criterion_id == criterion_id
-            )
-            with st.container(border=True):
-                st.markdown(f"#### Review {criterion_id}")
-                st.text(criterion.text)
-                evidence_status = evidence_status_text(
-                    coverage_by_id[criterion_id].evidence_status
-                )
-                st.caption(
-                    f"Candidate evidence: {evidence_status}"
-                )
-                st.caption(
-                    "Observed runtime evidence and the human acceptance decision remain "
-                    "separate from static implementation or test candidates."
-                )
-                st.text(next_action_by_id[criterion_id])
-                if st.button(
-                    f"Open {criterion_id} decision controls",
-                    key=f"inspect_queue_{criterion_id}",
-                ):
-                    st.session_state["selected_criterion"] = criterion_id
-    else:
+    # Fill after validating the saved review and reading this render's CI inputs.
+    queue_panel = st.container()
+    if not unresolved_ids:
         st.success("A current human decision is recorded for every active criterion.")
     st.header("4 · Criterion Review")
     if source_observation_conflict:
         st.warning(
             "Saving decisions and evidence requires matching reviewed source or a fresh review."
         )
-    assert review_state is not None
     final_acceptance_recorded = review_state.review.final_acceptance
     if overview_selection_to_restore is not None:
         st.session_state["selected_criterion"] = overview_selection_to_restore[0]
     overview_previous_selection = None
+    criterion_ids = [criterion.criterion_id for criterion in bundle.criteria]
+    if overview_blocker_ids and overview_blocker_request == (
+        inspection_fingerprint, overview_blocker_ids[0],
+    ):
+        inspection_request = (*overview_blocker_request, None)
     if (
-        overview_blocker_request is not None
-        and overview_blocker_ids
-        and not has_pending_review_input
-        and not has_pending_scope_draft
-        and not st.session_state["review_save_conflict"]
-        and overview_blocker_request
-        == (_review_state_fingerprint(review_state), overview_blocker_ids[0])
+        inspection_request is not None and not inspection_paused
+        and inspection_request[0] == inspection_fingerprint
+        and inspection_request[1] in criterion_ids
     ):
         overview_previous_selection = (st.session_state.get("selected_criterion"),)
-        st.session_state["selected_criterion"] = overview_blocker_ids[0]
-    criterion_ids = [criterion.criterion_id for criterion in bundle.criteria]
+        st.session_state["selected_criterion"] = inspection_request[1]
     selected_criterion = st.session_state.get("selected_criterion")
     if selected_criterion not in criterion_ids:
         st.session_state["selected_criterion"] = default_criterion_detail_id(
@@ -3163,6 +3383,67 @@ else:
             st.text(", ".join(selected_diagnostic.searched_terms) or "None")
             st.caption("Exact identifiers")
             st.text(", ".join(selected_diagnostic.exact_identifiers) or "None")
+            if missing := uncited_identifiers(bundle, selected_id):
+                st.text("Uncited in automatic candidate lines: " + ", ".join(missing))
+                st.caption(
+                    "Check these names separately. When source is available, use "
+                    "Find related code and test definitions below."
+                )
+            code_gaps = automatic_implementation_gaps(bundle, selected_id)
+            if code_gaps.support_matches:
+                st.text(
+                    "Check implementation outside support files · "
+                    + ", ".join(code_gaps.support_matches)
+                )
+                st.caption(
+                    "A fixture, mock or dependency can match the requirement. "
+                    "Inspect the application code separately."
+                )
+            if code_gaps.comments_only:
+                st.text(
+                    "Implementation matches only in comments · "
+                    + ", ".join(code_gaps.comments_only)
+                )
+                st.caption(
+                    "A comment cannot establish implementation. Use Find related code and "
+                    "test definitions to inspect the source when available."
+                )
+            if code_gaps.absent:
+                st.text(
+                    "Exact names absent from automatic implementation lines · "
+                    + ", ".join(code_gaps.absent)
+                )
+                st.caption(
+                    "Other candidates mention these names. Inspect the implementation separately "
+                    "with Find related code and test definitions when source is available."
+                )
+            test_gaps = automatic_test_gaps(bundle, selected_id)
+            if test_gaps.test_declarations:
+                st.text(
+                    "Check test titles or disabled declarations · "
+                    + ", ".join(test_gaps.test_declarations)
+                )
+                st.caption(
+                    "A title or disabled declaration cannot show that a test ran. "
+                    "Inspect the assertion and verify the reported result separately."
+                )
+            if test_gaps.comments_only:
+                st.text(
+                    "Test matches only in comments · "
+                    + ", ".join(test_gaps.comments_only)
+                )
+                st.caption(
+                    "A comment cannot establish test coverage. Inspect the test definition "
+                    "and check the reported execution separately."
+                )
+            if test_gaps.absent:
+                st.text(
+                    "Exact names absent from automatic test lines · " + ", ".join(test_gaps.absent)
+                )
+                st.caption(
+                    "Other candidates mention these names. Tests may use different names. "
+                    "Inspect the test source separately before judging coverage."
+                )
             st.caption("Searched evidence types")
             st.text(
                 ", ".join(
@@ -3193,12 +3474,17 @@ else:
                 "Search diagnostics explain retrieval; they are not evidence that the criterion "
                 "is satisfied or missing from the repository."
             )
+        if selected_finding.contradictions:
+            st.markdown("**Recorded contradictions**")
+            for conflict in selected_finding.contradictions:
+                st.text(conflict)
         if selected_finding.missing_evidence:
             st.markdown("**Missing evidence**")
             for missing in selected_finding.missing_evidence:
                 st.text(missing)
         st.markdown("**Recommended next action**")
         st.code(next_action_by_id[selected_id], language=None)
+        check_plan_panel = st.container()
         st.markdown("### Candidate evidence")
         evidence_by_id = {item.evidence_id: item for item in bundle.evidence}
         if not selected_finding.evidence_ids:
@@ -3249,6 +3535,11 @@ else:
         reference_state = render_selected_references(
             review_state, st.session_state["snapshot"], selected_id,
             unchanged_files=st.session_state["candidate_files"],
+            note_pending=has_pending_acceptance_note,
+            source_conflict=(
+                source_observation_conflict or st.session_state["review_save_conflict"]
+                or st.session_state["deleted_review_save_fingerprint"] is not None
+            ),
             blocked=(
                 has_pending_criteria_draft or has_pending_criteria_authoring_draft
                 or has_pending_requirements_draft or has_pending_criteria_source
@@ -3274,6 +3565,7 @@ else:
         st.markdown("### Criterion resolution")
         st.caption("This decision will be recorded for the selected criterion above.")
         st.caption("It does not record final review acceptance.")
+        decision_markers = st.container()
         if final_acceptance_recorded:
             st.caption(REVOKE_BEFORE_CRITERION_WRITE)
         decision_reviewer = st.text_input(
@@ -3325,21 +3617,28 @@ else:
         resolution_note_ready = bool(resolution_note.strip()) or not acceptance_below_required
         if resolution_save_notice is not None:
             st.success(resolution_save_notice)
-        if st.button(
-            "Save resolution",
-            key="save_resolution",
-            disabled=(
-                final_acceptance_recorded
-                or decision is None
-                or not decision_reviewer_ready
-                or not resolution_note_ready
-                or source_observation_conflict
-                or _junit_audit_draft_pending()
-            ),
-        ) and not (
-            final_acceptance_recorded or source_observation_conflict or _junit_audit_draft_pending()
+        enabled_resolution = None
+        if (
+            not final_acceptance_recorded and decision is not None and decision_reviewer_ready
+            and resolution_note_ready and not source_observation_conflict
+            and not _junit_audit_draft_pending()
         ):
-            if review_state is None:
+            enabled_resolution = (
+                inspection_fingerprint, selected_id, decision_reviewer.strip(), decision,
+                source_text_sha256(resolution_note),
+            )
+            st.session_state["enabled_criterion_resolution"] = enabled_resolution
+        elif decision is not None or resolution_note:
+            st.session_state["disabled_resolution_draft"] = (decision, resolution_note)
+        if st.button(
+            "Save resolution", key="save_resolution", disabled=enabled_resolution is None,
+        ):
+            if enabled_resolution is None or previous_resolution != enabled_resolution:
+                st.warning(
+                    "No resolution was saved. Check the current requirement, reviewer, decision "
+                    "and note before submitting again."
+                )
+            elif review_state is None:
                 st.error("Run analysis before recording a human resolution.")
             else:
                 assert decision is not None
@@ -3422,6 +3721,8 @@ else:
                 else:
                     try:
                         parsed_junit = parse_junit_artifact(uploaded_junit.getvalue())
+                    except JUnitRetryError as error:
+                        st.error(str(error))
                     except (JUnitImportError, TypeError, ValueError):
                         st.error(
                             "JUnit artifact could not be inspected. It is malformed, "
@@ -3446,10 +3747,7 @@ else:
                             st.text(scope_labels[suite.suite_id])
                             for case in suite.test_cases:
                                 available_scope_ids.append(case.test_case_id)
-                                scope_labels[case.test_case_id] = (
-                                    f"{case.test_case_id} · {case.status.value} · "
-                                    f"{case.test_name}"
-                                )
+                                scope_labels[case.test_case_id] = junit_case_label(case)
                                 st.text(scope_labels[case.test_case_id])
                         if parsed_junit.parser_warnings:
                             st.caption("Parser warnings")
@@ -3481,15 +3779,10 @@ else:
                     append_junit_evidence_import(review_state, junit_import_candidate)
                 except (JUnitImportError, TypeError, ValueError):
                     junit_import_candidate = None
-            if st.button(
-                "Save imported JUnit results",
-                key="save_junit_import",
-                disabled=(
-                    junit_import_candidate is None
-                    or source_observation_conflict
-                    or _junit_audit_draft_pending()
-                ),
-            ) and not (source_observation_conflict or _junit_audit_draft_pending()):
+            if save_junit_import_requested(
+                junit_import_candidate,
+                disabled=source_observation_conflict or _junit_audit_draft_pending(),
+            ):
                 assert review_state is not None
                 assert junit_import_candidate is not None
                 try:
@@ -3634,10 +3927,7 @@ else:
                     st.caption("Explicitly mapped sanitized test cases")
                     for case_id in mapping.test_case_ids:
                         case = cases_by_id[case_id]
-                        st.text(
-                            f"{case.test_case_id} · {case.status.value} · "
-                            f"{case.test_name}"
-                        )
+                        st.text(junit_case_label(case))
                     if evidence_import.parser_warnings:
                         st.caption("Parser warnings")
                         for warning in evidence_import.parser_warnings:
@@ -3650,21 +3940,56 @@ else:
         if runtime_evidence_save_notice is not None:
             st.success(runtime_evidence_save_notice)
 
+        selected_runtime = [
+            item for item in bundle.runtime_evidence if item.criterion_id == selected_id
+        ]
+        runtime_resolution = resolution_by_id.get(selected_id)
+        change_observation = current_change_observation(bundle, selected_id)
         with st.expander(
             EXTERNAL_VERIFICATION_LABEL,
-            expanded=False,
+            expanded=change_observation is not None,
         ):
             runtime_form_id = st.session_state["runtime_verification_form_id"]
             runtime_key = partial(_runtime_widget_key, form_id=runtime_form_id)
             st.caption(
                 "Record a human-supplied observation only. ScopeProof does not run PR code or "
-                "infer runtime results. Saving records runtime evidence and its "
-                "manual-verification decision atomically."
+                "infer runtime results. Choose whether the observation supports verification "
+                "or requires changes."
             )
             st.caption("This record will be attached to the selected criterion.")
             st.caption(
                 "Runtime evidence identity is bound automatically to the active review."
             )
+            if change_observation is not None:
+                st.caption("Previous observation · Current change request")
+                st.text(change_observation.result)
+                st.caption(
+                    "Recheck the scenario and confirm the environment. Enter a fresh artifact, "
+                    "result, reviewer and any limitations. The previous decision stays in effect."
+                )
+                can_recheck = (
+                    can_suggest_verification and decision_reviewer_ready
+                    and not inspection_paused and not final_acceptance_recorded
+                )
+                recheck_context = source_text_sha256(json.dumps((
+                    inspection_fingerprint, selected_id, runtime_form_id,
+                    decision_reviewer.strip(), can_recheck,
+                )))
+                if st.button(
+                    "Reuse scenario and environment",
+                    key=f"start_runtime_recheck_{recheck_context}",
+                    disabled=not can_recheck,
+                ) and can_recheck:
+                    # Rotate the form before seeding it, retiring any old submit payload.
+                    _clear_runtime_evidence_draft()
+                    new_form = st.session_state["runtime_verification_form_id"]
+                    st.session_state[_runtime_widget_key("runtime_scenario", new_form)] = (
+                        change_observation.scenario
+                    )
+                    st.session_state[_runtime_widget_key("runtime_environment", new_form)] = (
+                        change_observation.environment
+                    )
+                    st.rerun()
             runtime_artifact = st.text_input(
                 "Artifact or URL (required)", key=runtime_key("runtime_artifact_reference"),
                 disabled=final_acceptance_recorded,
@@ -3677,6 +4002,12 @@ else:
                 "Environment (required)", key=runtime_key("runtime_environment"),
                 disabled=final_acceptance_recorded,
             )
+            if change_observation is not None:
+                for caution in recheck_cautions(
+                    change_observation, artifact_reference=runtime_artifact,
+                    scenario=runtime_scenario, environment=runtime_environment,
+                ):
+                    st.warning(caution)
             runtime_result = st.text_input(
                 "Observed result (required)", key=runtime_key("runtime_result"),
                 disabled=final_acceptance_recorded,
@@ -3697,9 +4028,10 @@ else:
                 disabled=final_acceptance_recorded,
             )
             st.caption(
-                "E3 means manually recorded external runtime verification. "
-                "E4 means explicit human acceptance. Saving resolves this criterion as manually "
-                "verified but does not record final review acceptance. "
+                "E3 records an external observation. E4 means explicit human acceptance. "
+                "Save external verification marks this criterion manually verified. "
+                "Requesting changes at E3 blocks final acceptance, even for E4 requirements. "
+                "Neither action records final review acceptance. "
                 "Artifact, scenario, environment, observed result, and reviewer are required. "
                 "Limitations are optional."
             )
@@ -3721,27 +4053,49 @@ else:
                     "This criterion requires E4. Select E4 only when you have explicit "
                     "human acceptance for the reviewed commit."
                 )
-            runtime_evidence_ready = not missing_runtime_fields and runtime_level_sufficient
             if missing_runtime_fields and not final_acceptance_recorded:
                 st.caption(
                     "Complete required fields to enable Save: "
                     + ", ".join(missing_runtime_fields)
                     + "."
                 )
-            if st.button(
+            enabled_verification = None
+            if (
+                not missing_runtime_fields and not final_acceptance_recorded
+                and not source_observation_conflict and not _junit_audit_draft_pending()
+            ):
+                # A click on an E3 form cannot also promote its contents to E4.
+                enabled_verification = (
+                    inspection_fingerprint, selected_id, runtime_form_id, runtime_level,
+                    source_text_sha256(json.dumps((required_runtime_fields, runtime_limitations))),
+                )
+                st.session_state["enabled_runtime_verification"] = enabled_verification
+            can_verify = enabled_verification is not None and runtime_level_sufficient
+            can_request_changes = (
+                enabled_verification is not None and runtime_level is EvidenceLevel.E3
+            )
+            save_verification = st.button(
                 "Save external verification",
                 key=runtime_key("save_runtime_evidence"),
-                disabled=(
-                    final_acceptance_recorded
-                    or not runtime_evidence_ready
-                    or source_observation_conflict
-                    or _junit_audit_draft_pending()
-                ),
-            ) and runtime_evidence_ready and not (
-                final_acceptance_recorded or source_observation_conflict
-                or _junit_audit_draft_pending()
-            ):
-                if review_state is None:
+                disabled=not can_verify,
+            )
+            request_changes = st.button(
+                "Save observation and request changes",
+                key=runtime_key("request_runtime_changes"),
+                disabled=not can_request_changes,
+            )
+            if save_verification or request_changes:
+                if (
+                    (save_verification and request_changes)
+                    or previous_verification != enabled_verification
+                    or (save_verification and not can_verify)
+                    or (request_changes and not can_request_changes)
+                ):
+                    st.warning(
+                        "No external verification was saved. Check the current requirement, "
+                        "observation, reviewer and evidence level before submitting again."
+                    )
+                elif review_state is None:
                     st.error("Run analysis before recording external verification.")
                 else:
                     try:
@@ -3763,45 +4117,66 @@ else:
                                 if line.strip()
                             ],
                         )
-                        verification_event = ResolutionEvent(
-                            criterion_id=selected_id,
-                            decision=HumanDecision.MANUALLY_VERIFIED,
-                            comment=f"Externally observed result: {runtime_result.strip()}",
-                            claimed_evidence_level=runtime_level,
-                            runtime_evidence_id=runtime_form_id,
-                            reviewer=normalized_runtime_reviewer,
-                        )
-                        review_state = append_external_verification(
-                            review_state, runtime_evidence, verification_event
-                        )
+                        if request_changes:
+                            review_state = append_runtime_change_request(
+                                review_state, runtime_evidence,
+                                comment=f"Changes requested. {runtime_result.strip()}",
+                            )
+                        else:
+                            verification_event = ResolutionEvent(
+                                criterion_id=selected_id,
+                                decision=HumanDecision.MANUALLY_VERIFIED,
+                                comment=f"Externally observed result: {runtime_result.strip()}",
+                                claimed_evidence_level=runtime_level,
+                                runtime_evidence_id=runtime_form_id,
+                                reviewer=normalized_runtime_reviewer,
+                            )
+                            review_state = append_external_verification(
+                                review_state, runtime_evidence, verification_event
+                            )
                         st.session_state["review_state"] = review_state
                         st.session_state["bundle"] = review_state.bundle
                         bundle = review_state.bundle
                         _clear_runtime_evidence_draft()
                         st.session_state["runtime_evidence_save_notice"] = (
+                            "Observation saved and changes requested. Final acceptance is blocked."
+                            if request_changes else
                             "External verification and reviewer decision recorded together."
                         )
                         st.rerun()
                     except ValueError:
                         st.error(
+                            "Change request could not be saved. "
+                            "Check required fields and select E3."
+                            if request_changes else
                             "External verification could not be saved. Check every required "
                             "field and select E3 or E4."
                         )
-        selected_runtime = [
-            item for item in bundle.runtime_evidence if item.criterion_id == selected_id
-        ]
         with st.expander(
             f"Recorded runtime evidence ({len(selected_runtime)})",
             expanded=False,
         ):
             if not selected_runtime:
                 st.caption("No runtime evidence has been recorded for this criterion.")
+            current_runtime_id = (
+                runtime_resolution.runtime_evidence_id if runtime_resolution
+                and runtime_resolution.decision is HumanDecision.MANUALLY_VERIFIED else None
+            )
             for item in selected_runtime:
                 recorded_at = item.model_dump(mode="json")["timestamp"]
                 with st.container(border=True):
                     if item.runtime_evidence_id is None:
-                        st.warning("Legacy unlinked; re-record at the active head")
+                        st.warning(LEGACY_RUNTIME_LINK)
                     else:
+                        if item.runtime_evidence_id == current_runtime_id:
+                            level = verification_level_label(
+                                item.evidence_level, selected_criterion.required_evidence_level,
+                            )
+                            st.caption(f"Linked to current decision · {level}")
+                        elif item is change_observation:
+                            st.caption("Linked to current change request · E3 observation")
+                        else:
+                            st.caption("Historical observation · No current decision link")
                         st.caption("Runtime evidence ID")
                         st.code(item.runtime_evidence_id, language=None)
                         st.caption("Bound repository and pull request")
@@ -3912,23 +4287,15 @@ else:
         if blocking_only and criterion.criterion_id not in blocking_criteria:
             continue
         resolution = resolution_by_id.get(criterion.criterion_id)
-        # The validated bundle binds each linked decision to its runtime record at this head.
-        verification_level = (
-            resolution.claimed_evidence_level
-            if resolution is not None and resolution.runtime_evidence_id is not None
-            else None
-        )
+        verification_level = linked_verification_level(resolution)
         if evidence_level_filter and not (
             finding.evidence_level in evidence_level_filter
             or verification_level in evidence_level_filter
         ):
             continue
-        verification_label = ""
-        if verification_level is not None:
-            verification_label = verification_level.value
-            required_level = criterion.required_evidence_level
-            if verification_level.rank < required_level.rank:
-                verification_label += f" (below required {required_level.value})"
+        verification_label = verification_level_label(
+            verification_level, criterion.required_evidence_level,
+        )
         matrix.append(
             {
                 "Criterion": criterion.criterion_id,
@@ -3942,6 +4309,7 @@ else:
                 "Candidate count": len(finding.evidence_ids),
                 "Rationale": finding.reason,
                 "Missing evidence": finding.missing_evidence,
+                "Recorded contradictions": finding.contradictions,
                 "Recommended action": next_action_by_id[criterion.criterion_id],
             }
         )
@@ -3968,6 +4336,10 @@ else:
                 st.caption(f"Candidate count: {row['Candidate count']}")
                 st.caption("Why ScopeProof classified it this way")
                 st.text(row["Rationale"])
+                if row["Recorded contradictions"]:
+                    st.caption("Recorded contradictions")
+                    for conflict in row["Recorded contradictions"]:
+                        st.text(conflict)
                 if row["Missing evidence"]:
                     st.caption("Missing evidence")
                     for missing in row["Missing evidence"]:
@@ -3977,11 +4349,8 @@ else:
                 st.button(
                     "Inspect this criterion",
                     key=f"inspect_matrix_{row['Criterion']}",
-                    on_click=partial(
-                        st.session_state.__setitem__,
-                        "selected_criterion",
-                        row["Criterion"],
-                    ),
+                    disabled=inspection_paused, on_click=_request_inspection,
+                    args=(inspection_fingerprint, row["Criterion"]),
                 )
 
     st.markdown("### Changed-file scope")
@@ -4158,7 +4527,10 @@ else:
     )
 
     st.markdown("### Final review acceptance")
+    if order_warning := acceptance_order_warning(review_state):
+        st.warning(order_warning)
     acceptance_ci_notice = st.empty()
+    decision_input_check = st.empty()
     st.caption(
         "This records a review-level acceptance event. It does not resolve individual criteria "
         "or override the deterministic gate. Review every criterion and its evidence before "
@@ -4185,7 +4557,17 @@ else:
             "head."
         )
     if source_observation_conflict:
-        st.caption("Load matching reviewed source or check the current head before continuing.")
+        review_action = (
+            demo_action_label
+            if bundle.review.input_origin is ReviewInputOrigin.CONSTRUCTED_DEMO
+            else fetch_action_label
+        )
+        recovery_guidance = (
+            "Use **Load matching reviewed source** to check for an exact match. "
+            f"If the source has changed, use **{review_action}**, confirm the criteria "
+            "and run a new analysis."
+        )
+        st.caption(recovery_guidance)
         if has_pending_scope_draft or has_pending_review_drafts:
             st.caption("Clear pending review inputs before refreshing the review.")
     else:
@@ -4215,14 +4597,23 @@ else:
     elif acceptance_save_conflict:
         st.caption("Reopen the saved review before changing final acceptance.")
     acceptance_action: bool | None = None
+    insert_reference = False
+    reference_control = None
+    refresh_control = None
+    trace_control = None
     acceptance_note = ""
     record_blocked = acceptance_input_blocked or not decision_reviewer_ready
+    before_note = None
     if has_pending_acceptance_note:
+        apply_note_reference(acceptance_note_context)
+        # Commit editor changes to this session independently of the decision form.
+        # Otherwise changing a CI input can discard the form's buffered rationale.
+        acceptance_note = st.text_area(
+            "Final acceptance note (optional)", key="final_acceptance_note",
+            help="Edits stay in this session for this review and reviewer. "
+            "Only recording or revoking acceptance adds the note to review history.",
+        ).strip()
         with st.form("final_acceptance_note_form", enter_to_submit=False, border=False):
-            acceptance_note = st.text_area(
-                "Final acceptance note (optional)", key="final_acceptance_note",
-                help="Recorded with the selected acceptance event.",
-            ).strip()
             if final_acceptance_recorded:
                 if st.form_submit_button(
                     "Revoke final acceptance", key="revoke_final_acceptance",
@@ -4234,14 +4625,40 @@ else:
                 disabled=record_blocked or not final_acceptance_eligible,
             ):
                 acceptance_action = True
+            trace_control = st.empty()
+            # Submit plain text to this session without creating an event or adding CI hashes.
+            if st.form_submit_button(
+                "Keep draft in this session", key="keep_acceptance_draft",
+                disabled=record_blocked,
+                help="Apply the selected test trace and check the current draft. "
+                "Closing this session or switching reviewers clears the draft.",
+            ):
+                acceptance_action = None
+                st.caption("Draft kept in this session. No decision was recorded.")
+            refresh_control = st.empty()
+            snapshot_for_note = st.session_state.get("ci_note_snapshot")
+            if snapshot_for_note and snapshot_for_note.can_cite(bundle.review.head_sha):
+                reference_control = st.empty()
+                with reference_control.container():
+                    insert_reference = st.form_submit_button(
+                        "Insert CI fingerprints into note", key="insert_ci_note_reference",
+                        disabled=record_blocked,
+                        help="Adds editable commit and input hashes. Check the note before "
+                        "recording or revoking acceptance. No files or results are included.",
+                    )
         st.button(
             "Clear pending final acceptance note", key="clear_final_acceptance_note",
             on_click=_clear_final_acceptance_note,
         )
     else:
+        can_open_note = not record_blocked and (
+            final_acceptance_eligible or final_acceptance_recorded
+        )
+        if can_open_note:
+            before_note = st.container()
         st.button(
             "Add final acceptance note", key="add_final_acceptance_note",
-            disabled=record_blocked or not (final_acceptance_eligible or final_acceptance_recorded),
+            disabled=not can_open_note,
             on_click=_open_final_acceptance_note, args=(review_state, decision_reviewer.strip()),
         )
         if st.button(
@@ -4253,59 +4670,7 @@ else:
             "Revoke final acceptance", key="revoke_final_acceptance", disabled=record_blocked,
         ):
             acceptance_action = False
-    if acceptance_action is not None:
-        verb = "recorded" if acceptance_action else "revoked"
-        if acceptance_save_conflict:
-            st.error("Reopen the saved review before changing final acceptance.")
-        elif record_blocked or acceptance_note_expired:
-            st.error(
-                f"Final acceptance cannot be {verb} while review inputs are pending. "
-                "Submit or clear them before trying again."
-            )
-        elif review_state is None:
-            st.error("Run analysis before changing final acceptance.")
-        else:
-            try:
-                updated_acceptance = append_resolution(
-                    review_state,
-                    ResolutionEvent(
-                        final_acceptance=acceptance_action,
-                        comment=acceptance_note or f"Reviewer {verb} final acceptance",
-                        reviewer=decision_reviewer.strip(),
-                    ),
-                )
-            except ValueError:
-                st.error(
-                    f"Final acceptance could not be {verb}. The review remains unchanged. "
-                    "Verify the active review state and try again."
-                )
-            else:
-                acceptance_requires_save = (
-                    bool(acceptance_note)
-                    or st.session_state["saved_review_fingerprint"] is not None
-                )
-                if acceptance_requires_save and (
-                    not review_store_available
-                    or not _persist_review_state(updated_acceptance, review_store)
-                ):
-                    if acceptance_note:
-                        st.error(
-                            "The acceptance event could not be saved. Your note is still pending."
-                        )
-                    else:
-                        st.error("The acceptance event could not be saved. Check local storage.")
-                else:
-                    _retire_current_review_downloads()
-                    st.session_state["review_state"] = updated_acceptance
-                    st.session_state["bundle"] = updated_acceptance.bundle
-                    event_label = "Final acceptance" if acceptance_action else (
-                        "Final acceptance revocation"
-                    )
-                    st.session_state["final_acceptance_save_notice"] = (
-                        f"{event_label} appended to the local review history."
-                    )
-                    st.session_state["final_acceptance_note_reset_pending"] = True
-                    st.rerun()
+    decision_feedback = st.empty()
     if final_acceptance_save_notice is not None:
         st.success(final_acceptance_save_notice)
 
@@ -4313,15 +4678,15 @@ else:
         st.markdown("### Resolution history")
         if review_state.resolution_events:
             st.caption(RESOLUTION_HISTORY_BOUNDARY)
-            event_statuses = resolution_event_statuses(
-                review_state.resolution_events,
-                active_revision_number=review_state.criteria_revision.number,
+            visible_positions = _history_positions(
+                review_state, inspection_fingerprint, decision_reviewer.strip(),
             )
-            for position, (event, event_status) in enumerate(zip(
-                review_state.resolution_events, event_statuses, strict=True,
-            ), start=1):
+            for position, event, fields in resolution_history_rows(review_state):
+                if visible_positions is not None and position not in visible_positions:
+                    continue
                 with st.container(border=True, key=f"resolution_history_event_{position}"):
-                    for label, value in resolution_history_event_fields(event, event_status):
+                    st.markdown(f"#### Event {position}")
+                    for label, value in fields:
                         st.caption(label)
                         if label == "Event status":
                             st.text(f"{value} · revision {event.criteria_revision_number}")
@@ -4330,7 +4695,7 @@ else:
                             and event.runtime_evidence_id is None
                         ):
                             st.warning(value)
-                        elif label in {"Event ID", "Target"} or (
+                        elif label in {"Event ID", "Target", "Change request observation"} or (
                             label.startswith("Runtime evidence link")
                             and event.runtime_evidence_id is not None
                         ):
@@ -4348,7 +4713,11 @@ else:
     ) as refresh_workbench:
         review_fingerprint = _review_state_fingerprint(review_state)
         revalidation_failed = st.session_state["review_save_conflict"]
-        if refresh_workbench or (overview_previous_selection is not None and revalidation_failed):
+        # The comparison renders before the final storage check. Remove stale controls
+        # on the first conflict without discarding the reviewer's pending inputs.
+        if refresh_workbench or (
+            revalidation_failed and (comparison_visible or overview_previous_selection is not None)
+        ):
             if overview_previous_selection is not None:
                 st.session_state["decision_overview_restore_selection"] = (
                     overview_previous_selection
@@ -4376,6 +4745,37 @@ else:
             expired_by_acceptance_note=acceptance_export_expired.is_set,
             expired_by_review_draft=draft_export_expired.is_set,
         )
+        if comparison_visible and not has_pending_current_review:
+            if saved_comparison_selection is not None:
+                prepare_comparison = partial(
+                    deferred_saved_comparison_export, saved_comparison_selection,
+                    store=review_store, lease=st.session_state["saved_comparison_export_lease"],
+                )
+            else:
+                assert comparison_base is not None
+                reanalysis_expired = Event()
+                st.session_state["reanalysis_download_expired"] = reanalysis_expired
+                prepare_comparison = partial(
+                    deferred_reanalysis_export,
+                    partial(
+                        prepare_review_download,
+                        expired_by_review_change=review_export_expired.is_set,
+                    ),
+                    comparison_base, lease=reanalysis_expired,
+                )
+            formats = (
+                ("Markdown", "md", "text/markdown", export_comparison_markdown),
+                ("JSON", "json", "application/json", export_comparison_json),
+            )
+            for column, (label, suffix, mime, renderer) in zip(
+                comparison_download_panel.columns(2), formats, strict=True,
+            ):
+                with column:
+                    st.download_button(
+                        f"Download comparison {label}", prepare_comparison(renderer),
+                        file_name=f"scopeproof-pr-{bundle.review.pr_number}-comparison.{suffix}",
+                        mime=mime, key=f"download_comparison_{label.lower()}", on_click="ignore",
+                    )
         assert decision_overview is not None
         with decision_overview.container(border=True):
             _render_decision_overview(
@@ -4391,16 +4791,11 @@ else:
                 store_available=review_store_available,
                 has_pending_inputs=actual_pending_review_input or has_pending_scope_draft,
             )
-            if below_required_verification:
-                st.warning(
-                    "Previously recorded manual verification is below the required evidence "
-                    "level for " + ", ".join(below_required_verification) + ". "
-                    "E4 requires explicit human acceptance for the reviewed commit."
-                )
         st.markdown("### Verification")
         ci_view = render_criterion_ci_status(
-            bundle,
+            bundle, before_note=before_note,
             available=not review_truth_conflict,
+            draft_context=acceptance_note_context if not record_blocked else None,
             prepare_download=(
                 prepare_review_download
                 if export_has_provenance and not has_pending_current_review
@@ -4408,32 +4803,155 @@ else:
             ),
             review_saved=expected_export_fingerprint is not None,
         )
-        ci_advisory = ci_view.review_advisory if ci_view else ""
-        prior_context, prior_notice = st.session_state.get("ci_advisory_before_note", (None, ""))
-        paused_notice = (
-            prior_notice if has_pending_acceptance_note and prior_context == acceptance_note_context
-            and ci_view is None and not review_truth_conflict else ""
+        definitions = tuple(item for item in (
+            retained_definitions,
+            DefinitionBaseline(saved_definitions) if saved_definitions else None,
+        ) if item is not None)
+        queue_key = queue_context(
+            review_fingerprint, decision_reviewer, comparison, ci_view, definitions,
         )
-        if ci_advisory:
-            if not has_pending_current_review and not record_blocked:
-                st.session_state["ci_advisory_before_note"] = (
-                    (review_fingerprint, decision_reviewer.strip()), ci_advisory,
+        if (
+            overview_previous_selection is not None and inspection_request is not None
+            and inspection_request[2] is not None
+            and (review_truth_conflict or inspection_request[2] != queue_key)
+        ):
+            # The CI panel resolves after the criterion picker. Roll back a click
+            # if its displayed evidence disappeared or changed during this rerun.
+            st.session_state["decision_overview_restore_selection"] = overview_previous_selection
+            st.rerun()
+        queue_rows = ()
+        requested_trace = None
+        if not review_truth_conflict:
+            if ci_view and not has_pending_acceptance_note:
+                requested_trace = render_attempt_search(
+                    bundle, ci_view, queue_key,
+                    allow_trace=before_note is not None and not has_pending_current_review,
                 )
-            acceptance_ci_notice.warning(
-                f"{ci_advisory} {CI_REVIEW_LINK} and check the cited runs. "
-                "Supplied results leave the gate and recorded decisions unchanged."
-            )
-        elif paused_notice:
-            acceptance_ci_notice.warning(
-                f"CI shown when this note opened · {paused_notice} "
-                "The earlier results are unavailable while you edit this note. "
-                "To inspect them again, copy your draft, clear the note and reattach the CI input."
-            )
+            with queue_panel:
+                queue_rows = render_review_queue(
+                    bundle, comparison=comparison, definitions=definitions,
+                    ci_view=ci_view, coverage=coverage_by_id,
+                    actions=next_action_by_id, pending=inspection_paused, context=queue_key,
+                    inspect=partial(_request_inspection, inspection_fingerprint, context=queue_key),
+                )
+        if (
+            can_suggest_verification and not review_truth_conflict
+            and st.session_state["deleted_review_save_fingerprint"] is None
+            and (plan := verification_plan(bundle, selected_id))
+        ):
+            with decision_markers:
+                render_decision_markers(plan)
+            with check_plan_panel.expander(
+                f"Plan this check · {selected_id}",
+                key=f"plan_{queue_key}_{selected_id}",
+            ):
+                st.caption(
+                    "Local guidance based on the confirmed wording and requirement type. "
+                    "Copy it for your own check. No observation or decision is recorded."
+                )
+                st.code(plan.text(), language=None, wrap_lines=True)
+                render_plan_changes(queue_rows, plan, queue_key)
+                if plan.saved_junit:
+                    st.markdown("[Inspect saved JUnit results](#final-review-acceptance)")
+                render_plan_sources(bundle, plan, queue_key)
+                render_check_ideas(plan, queue_key, ci_view)
+                if ci_view:
+                    render_plan_attempts(ci_view, plan, bundle, queue_key)
+        queue_count = len(queue_rows)
+        if (
+            review_state is not None and ci_view and not ci_view.pending_rerun
+            and not has_pending_current_review and not review_truth_conflict
+        ):
+            with decision_input_check.container():
+                render_decision_checks(review_state, ci_view, queue_key)
+        ci_advisory = ci_view.review_advisory if ci_view else ""
+        decision_context = (review_fingerprint, decision_reviewer.strip())
+        note_evidence = evidence_for_note(
+            ci_view, context=decision_context,
+            editing=has_pending_acceptance_note, requested_trace=requested_trace,
+            available=not review_truth_conflict and not acceptance_note_conflict and (
+                has_pending_acceptance_note
+                or (not has_pending_current_review and not record_blocked)
+            ),
+        )
+        # An upload callback can discard the snapshot before the form submission runs.
+        prior_display = st.session_state.get("ci_note_display")
+        expired_draft = has_pending_acceptance_note and not note_evidence and bool(prior_display)
+        expired_during_submit = expired_draft and prior_display == "visible"
+        if reference_control is not None and not note_evidence:
+            reference_control.empty()
+        if (
+            refresh_control is not None and not note_evidence and ci_view and not record_blocked
+            and not review_truth_conflict
+        ):
+            with refresh_control.container():
+                offer_note_refresh(
+                    ci_view, acceptance_note_context, bundle.review.head_sha,
+                    initial=not expired_draft,
+                )
+        elif refresh_control is not None and note_evidence and not record_blocked:
+            with refresh_control.container():
+                offer_note_replacement(note_evidence, bundle)
+        traced_test = None
+        if trace_control is not None and note_evidence and not record_blocked:
+            with trace_control.container():
+                traced_test = choose_note_test(note_evidence)
+        if insert_reference:
+            if note_evidence and not record_blocked:
+                insert_note_reference(note_evidence, bundle)
+            else:
+                st.warning("CI inputs changed or became unavailable. No fingerprints were added.")
+        paused_notice = note_evidence.advisory if note_evidence else ""
+        prior_warning = st.session_state.pop("ci_note_reference_warning", None)
+        new_reference_warning = False
+        junit_follow_up = None
+        with acceptance_ci_notice.container():
+            if not review_truth_conflict and not acceptance_note_conflict:
+                for caution in current_recheck_warnings(review_state):
+                    st.warning(caution)
+                if marked := current_decision_cautions(bundle):
+                    count = "1 requirement" if len(marked) == 1 else f"{len(marked)} requirements"
+                    with st.expander(f"Test markers on current sources · {count}"):
+                        st.caption(
+                            "Check these current lines alongside the recorded decisions. "
+                            "Markers alone cannot establish execution or change acceptance."
+                        )
+                        for cid, checks in marked.items():
+                            for check in checks:
+                                st.text(f"{cid} · {check}")
+                junit_follow_up = render_saved_junit_results(bundle, context=decision_context)
+                if has_pending_acceptance_note:
+                    warning = render_draft_references(
+                        bundle, acceptance_note_context, note_evidence, state=review_state,
+                        saved_checks=tuple(
+                            row.criterion_id for row in queue_rows
+                            if row.imports or row.repeated_passes
+                        ),
+                    )
+                    if warning is not None:
+                        st.session_state["ci_note_reference_warning"] = warning
+                        new_reference_warning = warning != prior_warning
+            if note_evidence:
+                st.session_state["ci_note_display"] = "visible"
+                render_note_evidence(note_evidence, bundle, traced_test=traced_test)
+            else:
+                if expired_draft:
+                    st.session_state["ci_note_display"] = "expired"
+                    st.warning(
+                        "The CI snapshot for this draft expired. Your text is unchanged. "
+                        "Treat existing fingerprints as historical."
+                    )
+                if ci_advisory:
+                    st.warning(
+                        f"{ci_advisory} {CI_REVIEW_LINK} and check the cited runs. "
+                        "Supplied results leave the gate and recorded decisions unchanged."
+                    )
         with review_header:
             render_dashboard(
                 bundle, ci_view=ci_view, comparison=comparison,
                 pending=has_pending_current_review, conflict=review_truth_conflict,
-                unresolved=unresolved_ids, blockers=overview_blocker_ids,
+                unresolved=unresolved_ids, blockers=overview_blocker_ids, queue_count=queue_count,
+                junit_follow_up=junit_follow_up,
             )
         st.header("6 · Summary & Export")
         review_status = (
@@ -4450,9 +4968,7 @@ else:
         if source_observation_conflict:
             st.warning(
                 "Fresh source facts conflict with this saved analysis. "
-                "The saved gate is historical; "
-                "load matching reviewed source or use Check current head and re-review before "
-                "relying on current status, final acceptance or exports."
+                "The saved gate is historical. " + recovery_guidance
             )
         elif review_truth_conflict:
             st.warning(
@@ -4463,34 +4979,137 @@ else:
             labels = [_status_label(code) for code in bundle.gate.reason_codes]
             st.write("Gate reasons: " + " · ".join(labels))
         guidance = gate_guidance(
-            bundle.gate, include_final_acceptance=not (ci_advisory or paused_notice),
+            bundle.gate,
+            include_final_acceptance=not (
+                review_truth_conflict or queue_count or ci_advisory
+                or paused_notice or expired_draft or junit_follow_up
+            ),
         )
         if guidance:
             st.markdown("### What to do next")
             for message in guidance:
                 st.text(message)
-        if unresolved_ids:
+        if unresolved_ids and queue_count:
             st.markdown(
                 "[Review next unresolved criterion]"
                 f"(#review-{unresolved_ids[0].lower()})"
             )
+        elif expired_draft:
+            st.markdown("[Check expired CI references in your note](#final-review-acceptance).")
         elif paused_notice:
             st.markdown(
                 "[Review the earlier CI warning beside your note](#final-review-acceptance)."
             )
         elif ci_advisory:
             st.markdown(f"{CI_REVIEW_LINK} · {ci_advisory}")
+        elif junit_follow_up or queue_count:
+            if junit_follow_up:
+                st.markdown(f"{junit_follow_up.link} · {junit_follow_up.summary}")
+            if queue_count:
+                st.markdown(RECHECK_LINK)
         elif final_acceptance_eligible and not record_blocked and not review_truth_conflict:
             st.markdown(
                 "[Record final acceptance after reviewing every criterion]"
                 "(#final-review-acceptance)"
             )
-        elif final_acceptance_recorded and not has_pending_current_review:
+        elif (
+            final_acceptance_recorded and not has_pending_current_review
+            and not review_truth_conflict
+        ):
             st.caption("Save the validated review locally or download an export below.")
         st.caption(
             f"Head SHA {bundle.review.head_sha} · Ruleset {bundle.review.ruleset_version} · "
             "export preserves review inputs; validation uses the installed policy"
         )
+    # A queued click can arrive with a different reviewer or newly enabled controls.
+    # Bind only the action, leaving the optional note editable until submission.
+    enabled_decision = None
+    if (
+        not record_blocked and not review_truth_conflict
+        and (final_acceptance_recorded or final_acceptance_eligible)
+    ):
+        enabled_decision = (
+            review_fingerprint, decision_reviewer.strip(), has_pending_acceptance_note,
+            decision_input_fingerprint(ci_view), not final_acceptance_recorded,
+        )
+        st.session_state["enabled_final_decision"] = enabled_decision
+    # Validate the displayed CI snapshot first. Save only after releasing the review read lock.
+    if acceptance_action is not None and not insert_reference:
+        verb = "recorded" if acceptance_action else "revoked"
+        if acceptance_save_conflict or revalidation_failed or (
+            has_pending_acceptance_note
+            and st.session_state["deleted_review_save_fingerprint"] is not None
+        ):
+            decision_feedback.error("Reopen the saved review before changing final acceptance.")
+        elif record_blocked or acceptance_note_expired:
+            decision_feedback.error(
+                f"Final acceptance cannot be {verb} while review inputs are pending. "
+                "Submit or clear them before trying again."
+            )
+        elif expired_during_submit:
+            decision_feedback.warning(
+                "CI evidence changed or expired during submission. No decision was saved. "
+                "Check the note and its historical references, then submit again."
+            )
+        elif new_reference_warning:
+            decision_feedback.warning(
+                "The draft CI references need review. No decision was saved. "
+                "Check the warning and submit again to keep these historical references."
+            )
+        elif (
+            enabled_decision is None or previous_decision != enabled_decision
+            or acceptance_action != enabled_decision[-1]
+        ):
+            decision_feedback.warning(
+                "The review, reviewer, CI inputs or available action changed. No decision "
+                "was saved. Check the current evidence and reviewer before submitting again."
+            )
+        elif review_state is None:
+            decision_feedback.error("Run analysis before changing final acceptance.")
+        else:
+            try:
+                updated_acceptance = append_resolution(
+                    review_state,
+                    ResolutionEvent(
+                        final_acceptance=acceptance_action,
+                        comment=acceptance_note or f"Reviewer {verb} final acceptance",
+                        reviewer=decision_reviewer.strip(),
+                    ),
+                )
+            except ValueError:
+                decision_feedback.error(
+                    f"Final acceptance could not be {verb}. The review remains unchanged. "
+                    "Verify the active review state and try again."
+                )
+            else:
+                acceptance_requires_save = (
+                    bool(acceptance_note)
+                    or st.session_state["saved_review_fingerprint"] is not None
+                )
+                if acceptance_requires_save and (
+                    not review_store_available
+                    or not _persist_review_state(updated_acceptance, review_store)
+                ):
+                    if acceptance_note:
+                        decision_feedback.error(
+                            "The acceptance event could not be saved. Your note is still pending."
+                        )
+                    else:
+                        decision_feedback.error(
+                            "The acceptance event could not be saved. Check local storage."
+                        )
+                else:
+                    _retire_current_review_downloads()
+                    st.session_state["review_state"] = updated_acceptance
+                    st.session_state["bundle"] = updated_acceptance.bundle
+                    event_label = "Final acceptance" if acceptance_action else (
+                        "Final acceptance revocation"
+                    )
+                    st.session_state["final_acceptance_save_notice"] = (
+                        f"{event_label} appended to the local review history."
+                    )
+                    st.session_state["final_acceptance_note_reset_pending"] = True
+                    st.rerun()
     if has_pending_current_review:
         st.warning(
             "Resolve, submit, discard, or clear pending inputs before exporting the "
@@ -4635,6 +5254,7 @@ has_source = st.session_state["snapshot"] is not None
 has_criteria = bool(st.session_state["criteria"])
 criteria_are_confirmed = (
     st.session_state["criteria_confirmed"]
+    and not stale_pr_revision
     and not criteria_edits_pending
     and not has_pending_criteria_source
     and not has_missing_active_provenance

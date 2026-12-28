@@ -11,6 +11,7 @@ def _render_context():
 
     previous, current = redirected_runtime_pair()
     current.resolutions[0].comment = "Constructed new note, same decision label"
+    current.resolutions[0].evidence_url = "https://example.test/changed"
     current.runtime_evidence[0].limitations = ["Constructed newly observed limitation"]
     render_decision_context_comparison(
         compare_reviews(previous, current).decision_context_comparison
@@ -32,6 +33,30 @@ def _render_empty():
     render_decision_context_comparison(
         compare_reviews(state.bundle, state.bundle).decision_context_comparison
     )
+
+
+def _render_change_request():
+    from apps.web.decision_context_comparison import render_decision_context_comparison
+    from scopeproof_core.reviews.comparison import compare_reviews
+    from scopeproof_core.reviews.lifecycle import append_runtime_change_request
+    from scopeproof_core.schemas.models import EvidenceLevel
+    from tests.reviews.test_lifecycle import scoped_runtime_evidence
+    from tests.reviews.test_runtime_evidence_level import _review_requiring
+
+    state = _review_requiring(EvidenceLevel.E4)
+    evidence = scoped_runtime_evidence(head_sha=state.review.head_sha, result="Extra rows")
+    updated = append_runtime_change_request(state, evidence, comment="Fix filtering.")
+    pair = compare_reviews(state.bundle, updated.bundle)
+    render_decision_context_comparison(pair.decision_context_comparison)
+
+
+def test_change_request_observation_is_visible_without_a_verification_claim():
+    app = AppTest.from_function(_render_change_request).run()
+    assert not app.exception
+    text = _values(app.text)
+    assert "change_required" in text and "Extra rows" in text and "Not claimed" in text
+    assert "Change request observation" in text and "manually_verified" not in text
+    assert [code.value for code in app.code].count("runtime-001") == 2
 
 
 def _render_unlinked_and_unsafe():
@@ -62,6 +87,7 @@ def test_both_sides_show_same_enum_notes_full_identity_and_observation_limitatio
     text = _values(app.text)
     assert 'AC-01 · Decision link · ID "constructed-runtime-1" → ID "constructed-runtime-2"' in text
     assert 'AC-01 · Runtime ID "constructed-runtime-2" · Changed fields · limitations' in text
+    assert "AC-01 · Decision evidence reference · Replaced" in text
     for expected in (
         "saved-comparison-current", "acme/widget", "PR #7", "Criteria revision: 2",
         "Constructed new note, same decision label", "Constructed external observation",

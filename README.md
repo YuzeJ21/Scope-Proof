@@ -630,11 +630,15 @@ does not mutate the saved review.
 
 `resolve` records one human criterion decision and never executes PR code.
 Static candidates never become runtime evidence through `resolve`; accepting below a criterion's
-required evidence level requires a non-empty reviewer note. `verify-runtime` is the only CLI
-command above that
-atomically links a human-supplied E3/E4 runtime record to its manual-verification decision. It
-does not run or independently verify the cited artifact. Final acceptance remains fail-closed
-until the deterministic prerequisites are satisfied; use `--revoke` to append a revocation.
+required evidence level requires a non-empty reviewer note. `verify-runtime` records
+a human-supplied observation and a manual verification decision together.
+When an external check fails, use `verify-runtime --request-changes --level E3`
+with the same required fields and a reviewer note. This records a blocking
+change request linked to the observation, even for a requirement that needs E4.
+The command never interprets the result text or runs the cited artifact.
+Final acceptance remains fail-closed
+until the deterministic prerequisites are satisfied. In development, `--revoke` requires
+active final acceptance in the selected revision. A repeat revocation adds no event.
 On the development line, new manual verification must meet the confirmed evidence level.
 An older E3 decision for an E4 criterion retains its recorded history and verdict. Before
 recording new final acceptance, replace that decision with explicit E4 verification or record
@@ -643,6 +647,11 @@ an acceptance decision with the required reviewer rationale.
 forward, reports imported-artifact and mapping changes separately, and refuses to overwrite an
 existing output file. Changed imported context can require a previous human decision to be
 reviewed again, but it never carries, creates, or changes that decision or either gate.
+
+In development, HTML and Markdown show the required level and the strongest
+cited candidate beside each criterion, including accepted and historical reviews.
+In CSV, read the new `required_evidence_level` column alongside `evidence_level`.
+The latter still describes cited source evidence, which cannot establish test execution.
 
 CSV exports neutralize leading spreadsheet-formula characters in scalar text cells. Fields that
 can contain multiple values (`ingestion_warnings`, `skipped_files`, `evidence_links`,
@@ -825,17 +834,22 @@ retains the same bounded source bytes and permits no extra fetches or changed co
 Observed source contradictions preserve the saved record but make current workbench status
 **Refresh required** and block final acceptance and authoritative downloads, including older
 deferred callbacks. Clearing a draft or reopening the same context does not clear that session
-guard. Explicit matching-source recovery or a new analysis is required. **Check current head**
-is the separate source-replacement and re-review path. It records a contradiction for the same
-public pull request as soon as it is observed, before fetching optional candidate files. If a
-later fetch fails, the saved review remains open with **Refresh required** and the old
-authoritative downloads expire. The decision overview can show the different head that was
-observed, changes in GitHub check details at the same head, or explicit non-public visibility
-for the saved repository. A retry without a specific observation keeps the last explanation for
-that analysis in the current session. Restoring matching source clears it. Save or clear pending
-file-scope inputs before checking.
-After a successful refresh of the same verified public PR, the workbench copies the saved
-requirements, normalized criteria, source reference, and revision into editable drafts.
+guard. In the development workbench, **Load matching reviewed source** is available
+directly on a blocked saved review. If the recorded source matches again, use the new
+download buttons. Earlier download requests stay expired.
+
+To review a changed public PR, select **Fetch public PR** in the active review or
+**Check current head** after reopening it. Both actions record contradictions for the same
+PR before fetching optional files. If a later fetch fails, **Refresh required** remains in
+effect. The decision overview can show a changed base or head commit, changes in GitHub
+check details at the same head, or explicit non-public visibility for the saved repository.
+A retry without a specific observation keeps the last explanation for that analysis in the
+current session. Restoring matching source clears it. Save or clear pending file-scope
+inputs before checking.
+
+Refreshing the same verified public PR keeps your current requirements draft. After reopening,
+a successful refresh copies the saved requirements, normalized criteria, source reference
+and revision into editable drafts.
 Enter the confirmer for this review and explicitly confirm the draft before analysis.
 Loading a different PR clears any requirements staged from the previous saved review.
 A transport failure alone gives no new source observation.
@@ -906,6 +920,11 @@ The workbench keeps criteria revisions and append-only resolution history. Addin
 splitting, reordering, or editing criteria invalidates the previous analysis and requires explicit
 reconfirmation before another review run. Human decisions and final acceptance are recorded as
 history rather than silently replacing earlier decisions.
+
+In the development workbench, **Allow replacing the unsaved current review**
+applies to the edits and targets visible when you select it. Changing the draft,
+replacing an uploaded JUnit file or choosing another PR or saved review clears
+that permission. Save or clear file-scope and final acceptance notes separately.
 
 In `0.2.6`, choose **Add final acceptance note** to record why you are accepting or
 revoking acceptance. Submit the form to save the note with the event in resolution history

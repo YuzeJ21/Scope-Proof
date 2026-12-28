@@ -58,6 +58,9 @@ def test_ci_snapshot_command_renders_exact_manifest_without_mutating_inputs(snap
     assert "https://ci.example.invalid/exact" in html
     assert "Explicitly skipped" in html
     assert "Externally supplied CI results" in html
+    for number, criterion in enumerate(state.bundle.criteria, 1):
+        section = html.split(f'<h2 id="criterion-{number}">')[1].split("</section>")[0]
+        assert f"Required evidence · {criterion.required_evidence_level.value}" in section
     assert record.read_bytes() == before_record
     assert manifest.read_bytes() == before_manifest
 

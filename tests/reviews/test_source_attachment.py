@@ -111,17 +111,97 @@ def test_same_head_selected_reference_excerpt_contradiction_blocks_attachment(tm
     assert state.bundle.reviewer_selected_references == [saved_reference]
 
 
-def test_historical_documentation_reference_stays_readable_and_reattachable(tmp_path):
+@pytest.mark.parametrize("file,kind,level", [
+    ("src/readme.md", EvidenceType.IMPLEMENTATION, EvidenceLevel.E1),
+    ("contracts/guide.rst", EvidenceType.CONTRACT, EvidenceLevel.E1),
+    ("src/readme.markdown", EvidenceType.TEST, EvidenceLevel.E2),
+    ("tests/guide.adoc", EvidenceType.TEST, EvidenceLevel.E1),
+    ("docs/guide.adoc", EvidenceType.IMPLEMENTATION, EvidenceLevel.E1),
+    ("contracts/guide.asciidoc", EvidenceType.IMPLEMENTATION, EvidenceLevel.E1),
+    ("src/orders_test.py", EvidenceType.DOCUMENTATION, EvidenceLevel.E1),
+    ("contracts/orders_test.py", EvidenceType.IMPLEMENTATION, EvidenceLevel.E1),
+    ("tests/orders_test.py", EvidenceType.IMPLEMENTATION, EvidenceLevel.E1),
+    ("fixtures/orders_test.go", EvidenceType.TEST, EvidenceLevel.E2),
+    ("vendor/orders.py", EvidenceType.TEST, EvidenceLevel.E2),
+    ("docs/fixtures/orders_test.py", EvidenceType.TEST, EvidenceLevel.E2),
+])
+def test_documentation_cannot_borrow_another_paths_historical_classification(file, kind, level):
     _, original = source_state()
-    documentation = original.files[0].model_copy(update={"path": "tests/README.md"})
-    state, snapshot = source_state([documentation])
+    state, snapshot = source_state([original.files[0].model_copy(update={"path": file})])
+    saved = append(state, snapshot).model_dump(mode="python")
+    reference, = saved["bundle"]["reviewer_selected_references"]
+    reference.update(evidence_type=kind, evidence_level=level)
+    with pytest.raises(ValidationError, match="must derive from its static source path"):
+        ReviewState.model_validate(saved)
+
+
+@pytest.mark.parametrize("file,kind,level", [
+    ("tests/README.md", EvidenceType.TEST, EvidenceLevel.E2),
+    ("tests/README.markdown", EvidenceType.TEST, EvidenceLevel.E2),
+    ("test_guide.ADOC", EvidenceType.TEST, EvidenceLevel.E2),
+    ("tests/guide.mdx", EvidenceType.TEST, EvidenceLevel.E2),
+    ("eval/test_intro.qmd", EvidenceType.TEST, EvidenceLevel.E2),
+    ("src/readme.markdown", EvidenceType.IMPLEMENTATION, EvidenceLevel.E1),
+    ("contracts/guide.asciidoc", EvidenceType.CONTRACT, EvidenceLevel.E1),
+])
+def test_historical_documentation_reference_stays_readable_and_reattachable(
+    tmp_path, file, kind, level,
+):
+    _check_reference_history(
+        tmp_path, file, kind, level, EvidenceType.DOCUMENTATION, EvidenceLevel.E1,
+    )
+
+
+@pytest.mark.parametrize("file,prior", [
+    ("src/orders_test.py", EvidenceType.IMPLEMENTATION),
+    ("contracts/orders_test.py", EvidenceType.CONTRACT),
+    ("pkg/orders_test.go", EvidenceType.IMPLEMENTATION),
+    ("web/__tests__/orders.tsx", EvidenceType.IMPLEMENTATION),
+    ("web/__tests__/schema.ts", EvidenceType.CONTRACT),
+])
+def test_historical_test_source_reference_preserves_its_original_type(tmp_path, file, prior):
+    _check_reference_history(
+        tmp_path, file, prior, EvidenceLevel.E1, EvidenceType.TEST, EvidenceLevel.E2,
+    )
+
+
+@pytest.mark.parametrize("file,kind,level", [
+    ("tests/types.d.ts", EvidenceType.TEST, EvidenceLevel.E2),
+    ("tests/orders.test.js.snap", EvidenceType.TEST, EvidenceLevel.E2),
+    ("src/types.d.mts", EvidenceType.IMPLEMENTATION, EvidenceLevel.E1),
+])
+def test_historical_contract_reference_stays_readable_and_reattachable(tmp_path, file, kind, level):
+    _check_reference_history(
+        tmp_path, file, kind, level, EvidenceType.CONTRACT, EvidenceLevel.E1,
+    )
+
+
+@pytest.mark.parametrize("file,current", [
+    ("vendor/acme/tests/test_orders.py", EvidenceType.IMPLEMENTATION),
+    ("tests/helper.go", EvidenceType.IMPLEMENTATION),
+    ("fixtures/orders_test.py", EvidenceType.IMPLEMENTATION),
+    ("contracts/fixtures/orders_test.py", EvidenceType.CONTRACT),
+    ("__mocks__/orders.spec.ts", EvidenceType.IMPLEMENTATION),
+    ("docs/fixtures/orders.spec.ts", EvidenceType.DOCUMENTATION),
+])
+def test_prior_support_file_references_remain_readable_without_new_test_credit(
+    tmp_path, file, current,
+):
+    _check_reference_history(
+        tmp_path, file, EvidenceType.TEST, EvidenceLevel.E2, current, EvidenceLevel.E1,
+    )
+
+
+def _check_reference_history(tmp_path, file, kind, level, current_kind, current_level):
+    _, original = source_state()
+    state, snapshot = source_state([original.files[0].model_copy(update={"path": file})])
     state = append(state, snapshot)
     saved = state.model_dump(mode="python")
     original_reference, = saved["bundle"]["reviewer_selected_references"]
-    assert original_reference["evidence_type"] is EvidenceType.DOCUMENTATION
-    assert original_reference["evidence_level"] is EvidenceLevel.E1
+    assert original_reference["evidence_type"] is current_kind
+    assert original_reference["evidence_level"] is current_level
 
-    original_reference.update(evidence_type=EvidenceType.TEST, evidence_level=EvidenceLevel.E2)
+    original_reference.update(evidence_type=kind, evidence_level=level)
     with pytest.raises(ValidationError, match="must derive from its static source path"):
         SelectableReferenceLine.model_validate({
             field: original_reference[field] for field in SelectableReferenceLine.model_fields
@@ -137,9 +217,7 @@ def test_historical_documentation_reference_stays_readable_and_reattachable(tmp_
     assert api().validate_source_attachment(reopened, receipt, snapshot, []) is None
     assert reopened.bundle.gate == state.bundle.gate
     reference, = reopened.bundle.reviewer_selected_references
-    assert (reference.evidence_type, reference.evidence_level) == (
-        EvidenceType.TEST, EvidenceLevel.E2,
-    )
+    assert (reference.evidence_type, reference.evidence_level) == (kind, level)
     assert path.read_bytes() == saved_bytes
 
     altered = snapshot.model_copy(deep=True)
@@ -271,6 +349,71 @@ def test_explicit_verified_public_live_source_is_supported(tmp_path):
     store.save(state)
     receipt = prepare(store, state, snapshot, source_origin=ReviewInputOrigin.LIVE_PUBLIC_GITHUB)
     assert api().validate_source_attachment(state, receipt, snapshot, []) is None
+
+
+@pytest.mark.parametrize("change", ["base", "base-and-head", "unrelated", "invalid-base"])
+def test_only_an_exact_public_source_can_identify_a_changed_base(change):
+    state, original = source_state()
+    snapshot = original.model_copy(update={
+        "base_sha": "a" * 40, "head_sha": "b" * 40,
+        "repository_visibility": RepositoryVisibility.VERIFIED_PUBLIC,
+    })
+    review = state.review.model_copy(update={
+        "input_origin": ReviewInputOrigin.LIVE_PUBLIC_GITHUB,
+        "repository_visibility": RepositoryVisibility.VERIFIED_PUBLIC,
+        "base_sha": "c" * 40, "head_sha": snapshot.head_sha,
+    })
+    if change == "unrelated":
+        snapshot.pr_number += 1
+    elif change == "invalid-base":
+        snapshot.base_sha = "untrusted-base-label"
+    elif change == "base-and-head":
+        snapshot.head_sha = "d" * 40
+    with pytest.raises(api().SourceAttachmentUnavailable) as caught:
+        api().validate_recorded_review_snapshot(
+            review, snapshot, source_origin=ReviewInputOrigin.LIVE_PUBLIC_GITHUB,
+        )
+    assert caught.value.observed_conflict
+    expected = snapshot.base_sha if change in {"base", "base-and-head"} else None
+    assert caught.value.observed_base_sha == expected
+    expected_head = snapshot.head_sha if change == "base-and-head" else None
+    assert caught.value.observed_head_sha == expected_head
+
+
+@pytest.mark.parametrize(("location", "revision", "conflict"), [
+    ("pull/44", "fingerprint", True), ("pull/44", "manual", False),
+    ("issues/12", "fingerprint", False), ("pull/45", "fingerprint", False),
+])
+def test_description_conflict_requires_an_exact_pr_source_and_known_revision(
+    location, revision, conflict,
+):
+    from scopeproof_core.schemas.models import source_text_sha256
+    from tests.github.test_actions_discovery import public_review, public_snapshot
+
+    state, _ = source_state()
+    snapshot = public_snapshot()
+    if revision == "fingerprint":
+        revision = "PR description SHA-256 " + source_text_sha256(snapshot.description)
+    review = public_review().model_copy(update={
+        "criteria_source_provenance": state.review.criteria_source_provenance.model_copy(update={
+            "source_uri": f"https://github.com/Sample/Project/{location}",
+            "source_revision": revision,
+        }),
+    })
+
+    def validate(current):
+        return api().validate_recorded_review_snapshot(
+            review, current, source_origin=ReviewInputOrigin.LIVE_PUBLIC_GITHUB,
+        )
+
+    assert validate(snapshot) == snapshot
+    empty = snapshot.model_copy(update={"description": ""})
+    if conflict:
+        with pytest.raises(api().SourceAttachmentUnavailable) as error:
+            validate(empty)
+        assert error.value.observed_conflict
+    else:
+        assert validate(empty) == empty
 
 
 def test_selected_reference_only_unchanged_paths_are_required_and_restored(tmp_path):

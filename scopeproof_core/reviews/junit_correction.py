@@ -147,6 +147,31 @@ def replace_junit_correction_group(
     )
 
 
+def unassign_junit_correction_cases(
+    state: ReviewState, draft: JUnitMappingCorrectionDraft, test_case_ids: list[str],
+) -> JUnitMappingCorrectionDraft:
+    """Detach only explicitly selected links. A later edit must assign their destination."""
+    _, draft = _validated_draft(state, draft)
+    requested = set(test_case_ids)
+    if not requested or len(requested) != len(test_case_ids):
+        raise ValueError("Choose distinct mapped JUnit cases")
+    groups = []
+    remaining = requested.copy()
+    for group in draft.criterion_mappings:
+        retained = [key for key in group.test_case_ids if key not in requested]
+        remaining.difference_update(group.test_case_ids)
+        if retained:
+            groups.append(JUnitCriterionMapping(
+                criterion_id=group.criterion_id, test_case_ids=retained,
+            ))
+    if remaining:
+        raise ValueError("Selected JUnit case has no staged assignment")
+    return JUnitMappingCorrectionDraft(
+        state_fingerprint=draft.state_fingerprint, import_id=draft.import_id,
+        criterion_mappings=tuple(groups),
+    )
+
+
 def remove_junit_correction_group(
     state: ReviewState, draft: JUnitMappingCorrectionDraft, criterion_id: str,
 ) -> JUnitMappingCorrectionDraft:

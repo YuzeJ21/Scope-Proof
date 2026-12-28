@@ -96,6 +96,26 @@ def test_draft_requires_explicit_group_removal_before_case_reassignment():
     assert state.bundle.junit_import_events == []
 
 
+def test_unassign_only_explicit_current_cases_from_a_correction_draft():
+    state = junit_audit_state()
+    before = state.model_dump_json()
+    draft = api().new_junit_correction_draft(state, "constructed-junit-import")
+    first, second = (m.test_case_ids[0] for m in draft.criterion_mappings)
+    remove = api().unassign_junit_correction_cases
+    for selection in ([], [first, first], [first, "suite-0001-case-9999"]):
+        with pytest.raises(ValueError):
+            remove(state, draft, selection)
+    left = remove(state, draft, [first])
+    assert left.criterion_mappings == draft.criterion_mappings[1:]
+    with pytest.raises(ValueError):
+        remove(state, left, [first, second])
+    assert not remove(state, draft, [first, second]).criterion_mappings
+    with pytest.raises(ValueError, match="stale"):
+        remove(correction(state), draft, [first])
+    assert draft == api().new_junit_correction_draft(state, "constructed-junit-import")
+    assert state.model_dump_json() == before
+
+
 def test_draft_can_be_empty_temporarily_but_cannot_save_empty_final_mapping():
     state = junit_audit_state()
     draft = api().new_junit_correction_draft(state, "constructed-junit-import")

@@ -36,6 +36,7 @@ def test_historical_json_markdown_keep_revision_data_and_policy_scope(tmp_path, 
         assert state.analysis_history[1].review.head_sha in markdown
         assert "## Criteria Source" in markdown and "## Evidence" in markdown
         assert "# ScopeProof Acceptance Review" not in markdown
+        assert "Proposed check" not in markdown
     assert path.read_bytes() == before
 
 
