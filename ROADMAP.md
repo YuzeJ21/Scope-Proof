@@ -24,7 +24,7 @@ The owner is not pursuing personal testing or qualifying participant reviews.
 | Acceptance and CI | In constructed reviews with the installed development wheel at `9c5c84f`, Streamlit AppTest flagged insufficient verification beside recorded acceptance and paused fingerprint comparisons when a CI file was rejected. Reanalysis downloads expired together on a storage conflict or draft. The [offline CLI](docs/evaluation-guide.md#check-a-decision-note-offline-in-development) matched the grouped workbench report byte for byte, distinguished reversed inputs and checked decision history without changing the saved record. | Verify draft recovery after a failed save, correcting a rejected upload and download expiry in a supported browser. |
 | Source attribution | In Streamlit AppTest, the installed development wheel from `c2bd574` loaded public PR #317 at `de7b830` without confirming criteria or starting analysis. The client matched [run 49728880018](https://github.com/YuzeJ21/Scope-Proof/actions/runs/49728880018) to the head. Its artifact exceeded the 4 MiB ZIP limit. With constructed ZIPs, the installed wheel at `5687f82` checked [job summaries](docs/evaluation-guide.md#prepare-a-comparison-from-separate-results-in-development) and numbered job links. The CLI kept a pass/fail conflict **Unknown**. Streamlit AppTest refreshed a [decision draft](docs/evaluation-guide.md#inspect-ci-while-writing-an-acceptance-note-in-development) with historical GitHub metadata and retained the conflicting attempt hint. | Verify a public ZIP from the [report-only example](examples/github-actions/junit-report.yml) or an equivalent attempt within the limit. Confirm the tested commit separately. Check draft refresh and download expiry in a supported browser. |
 | Owner pilot | The hosted pilot tests exercised restart and recovery using constructed data. | The Mac still needs persistent installation, an owner-controlled TLS choice and an encrypted off-machine recovery destination. |
-| Retrieval | The workbench locates omitted implementation lines even when tests or documentation cite the name. Names cited in documentation or contracts also stay searchable in supported test files inspected during analysis. Lookup prioritizes whole identifiers and exact Python test declarations. In Python, JavaScript and TypeScript it can suggest a camelCase call or declaration with the same ordered words for either missing source type. An exact test citation still allows a separate implementation suggestion, including simple PascalCase classes in all three languages and JavaScript or TypeScript components declared with a function body or a function binding, including simple TypeScript annotations such as `React.FC<Props>` or `(id: string) => void` and generic functions and arrows with simple constraints such as `T extends Models.Order`. For Go implementations, lookup can suggest matching function and method names when the body starts on the same line. Names found only in recognized comments remain searchable, including inline JavaScript and TypeScript block comments. For plain-language requirements, a citation in one source type leaves the other searchable when the analysis inspected it. A last-resort suggestion can explain a singular or plural spelling (such as category and categories) when the same line also matches a separate word exactly. For simple JavaScript and TypeScript tests, a title or disabled declaration can prompt a search for both the implementation and an assertion. Reports flag these matches and comment-only test mentions even when implementation candidates are missing. These reading suggestions leave the eight-candidate limit and gate unchanged. R-003 criteria are confirmed. The proposed 2,116 labels are separate. | Await owner approval of those labels before scoring. Preserve the frozen thresholds. |
+| Retrieval | The workbench locates omitted implementation lines even when tests or documentation cite the name. Names cited in documentation or contracts also stay searchable in supported test files inspected during analysis. Lookup prioritizes whole identifiers and exact Python test declarations. In Python, JavaScript and TypeScript it can suggest a camelCase call or declaration with the same ordered words for either missing source type. An exact test citation still allows a separate implementation suggestion, including simple PascalCase classes in all three languages and JavaScript or TypeScript components declared with a function body or a function binding, including simple TypeScript annotations such as `React.FC<Props>` or `(id: string) => void` and generic functions, methods and arrows with simple constraints such as `T extends Models.Order`. For Go implementations, lookup can suggest matching function and method names when the body starts on the same line. Names found only in recognized comments remain searchable, including inline JavaScript and TypeScript block comments. For plain-language requirements, a citation in one source type leaves the other searchable when the analysis inspected it. A last-resort suggestion can explain a singular or plural spelling (such as category and categories) when the same line also matches a separate word exactly. For simple JavaScript and TypeScript tests, a title or disabled declaration can prompt a search for both the implementation and an assertion. Reports flag these matches and comment-only test mentions even when implementation candidates are missing. These reading suggestions leave the eight-candidate limit and gate unchanged. R-003 criteria are confirmed. The proposed 2,116 labels are separate. | Await owner approval of those labels before scoring. Preserve the frozen thresholds. |
 
 ### Product focus
 
@@ -85,9 +85,13 @@ contrasting cases and record expectations separately from observations.
 A rate worksheet keeps one confirmed sentence intact while comparing
 synthetic counts around a threshold, a window change and a second scope.
 A worksheet can include CI rechecks by manifest hash and test position.
+When tests move, the previous row points to the same identifier’s current
+position. New and removed mappings stay distinct from outcome changes.
 Numbered report rows preserve skips, missing results and other commits.
-Conflicts and failures without a retest stay visible without adding test
-names or run links to that checklist or sending CI data to the assistant.
+The checklist keeps conflicts, failures without a retest, repeated sources
+and incomplete histories visible. Checked files can add warnings for ZIP
+sources or identical report bytes. The checklist omits test names and run
+links, and the assistant receives no CI data.
 When two confirmed versions differ only in a supported count limit, the queue
 and Markdown comparison suggest counts around both limits. A change from
 “at most 10” to “below 10” highlights 10 itself. For a single rate change,
@@ -111,7 +115,9 @@ An optional local assistant can select phrases in that requirement and suggest
 which test questions to consider. ScopeProof checks each quote and the current
 review context before showing questions. Reviewers can open a manual check
 directly for a condition, count, rate or prohibition outside the assistant’s
-quotes. Prohibition checks ask reviewers to validate their observation
+quotes. If the assistant quotes a rule but selects another focus, the
+workbench and CLI also offer a separate question for that rule.
+Prohibition checks ask reviewers to validate their observation
 method with a safe control before interpreting an absent effect.
 The workbench keeps the exchange in the session. The [offline workflow](docs/evaluation-guide.md#work-through-the-reviewer-queue-in-development) uses
 `plan-check` for one current requirement. A reviewer can pin both the check
@@ -136,9 +142,10 @@ For reruns or reused templates,
 an optional local classifier shows two similar saved examples when requirement
 wording alone gives no match. Conflicting HTTP statuses (including alternatives
 such as 200 or 403), numeric limits or exclusions, rate scopes and windows,
-edited examples and
-matching display names with different IDs can prevent a suggestion. For opposing states such as true and false or
-signed in and logged out, reviewers see which words prompted a check. Numbers cannot improve a match score.
+edited examples and matching display names with different IDs can prevent
+a suggestion. Reviewers can see which words prompted a check, including
+opposing states such as signed in and logged out or conditions such as
+before and after approval. Numbers cannot improve a match score.
 Before mapping tests, reviewers can filter suggestions by source match and
 inspect missing citations, ambiguous names, parameters and test markers.
 For Go reports, exact names can lead to several cited test functions.

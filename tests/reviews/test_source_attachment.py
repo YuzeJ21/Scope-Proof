@@ -156,6 +156,7 @@ def test_historical_documentation_reference_stays_readable_and_reattachable(
     ("src/orders_test.py", EvidenceType.IMPLEMENTATION),
     ("contracts/orders_test.py", EvidenceType.CONTRACT),
     ("pkg/orders_test.go", EvidenceType.IMPLEMENTATION),
+    ("cypress/e2e/orders.cy.ts", EvidenceType.IMPLEMENTATION),
     ("web/__tests__/orders.tsx", EvidenceType.IMPLEMENTATION),
     ("web/__tests__/schema.ts", EvidenceType.CONTRACT),
 ])

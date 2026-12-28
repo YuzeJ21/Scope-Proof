@@ -199,7 +199,10 @@ def count_examples(text: str, *, quote: str | None = None) -> CountExamples | No
 
 
 CONDITION_MARKER = re.compile(
-    r"\b(?:only\s+(?:if|when|after|with|for|by|to)|unless|except\s+(?:when|if|for))\b",
+    r"\b(?:only\s+(?:if|when|before|after|until|during|while|with|for|by|to)"
+    r"|unless|except\s+(?:when|if|for)"
+    r"|(?P<trigger>(?<![-\u2010\u2011])(?:if|when|whenever|while|until|provided\s+that)"
+    r"(?![-\u2010\u2011])))\b",
     re.IGNORECASE,
 )
 
@@ -216,7 +219,33 @@ def _condition_parts(sentence: str) -> tuple[str, str] | None:
     action = body[:marker.start()].rstrip().removesuffix(",").rstrip()
     if not action or not body[marker.end():].strip() or not body[marker.end()].isspace():
         return None
+    # In "check if the file exists", the clause is what the reviewer checks,
+    # not a condition on performing the check.
+    if marker["trigger"] and re.search(
+        r"\b(?:ask|check|confirm|determine|detect|discover|know|see|tell|test|verify|what)$",
+        action, re.I,
+    ):
+        return None
     return action, body[marker.start():]
+
+
+TIMING_CASES = (
+    "Immediately before the boundary", "At the boundary", "Immediately after the boundary",
+)
+
+
+def timing_boundary(sentence: str) -> str | None:
+    """Keep a single explicit event or time verbatim. Never infer which side is allowed."""
+    parts = _condition_parts(sentence)
+    if not parts:
+        return None
+    marker = re.fullmatch(r"only\s+(?:before|after|until)\s+(.+)", parts[1], re.I)
+    if not marker or re.search(
+        r"[,;]|\b(?:and|or|if|when|unless|while|before|after|until|during|except)\b",
+        marker[1], re.I,
+    ):
+        return None
+    return marker[1]
 
 
 def distinct_sentences(text: str, eligible: Callable[[str], bool]) -> dict[int, str]:
@@ -406,7 +435,16 @@ def _condition_check(previous: str, current: str) -> RequirementChangeCheck | No
     old, new = _condition_parts(previous), _condition_parts(current)
     if not old or not new or old[0] != new[0] or old[1] == new[1]:
         return None
-    if not old[1]:
+    boundary = timing_boundary(previous)
+    if boundary and boundary == timing_boundary(current):
+        if old[1].casefold().split() == new[1].casefold().split():
+            return None
+        scenarios = TIMING_CASES
+        prompt = (
+            "Changed timing for the same boundary. Try the action immediately before and after "
+            "the event. At the boundary, confirm the ordering rule or record why it is unknown."
+        )
+    elif not old[1]:
         scenarios = ("Current condition met", "Current condition unmet")
         prompt = "Added condition. Try the same action with the new condition met and unmet."
     elif not new[1]:

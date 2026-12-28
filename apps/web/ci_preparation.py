@@ -6,7 +6,7 @@ import re
 from collections import Counter
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from io import BytesIO
 from threading import Event
@@ -63,6 +63,7 @@ from scopeproof_core.reviews.ci_comparison import compare_ci_status
 from scopeproof_core.reviews.ci_preparation import (
     MAX_GUIDED_ATTEMPTS,
     CIPreparation,
+    JobSummaryHeadMismatch,
     JobSummaryXMLMismatch,
     SuppliedAttempt,
     conflicting_assignments,
@@ -80,6 +81,7 @@ from scopeproof_core.reviews.ci_status import (
     MAX_TEST_MAPPINGS,
     MAX_TESTS_PER_CRITERION,
     CIStatusManifest,
+    CIStatusRun,
     CIStatusRunReference,
     criteria_by_test,
     criterion_ci_statuses,
@@ -108,6 +110,69 @@ class ArchiveReview:
     summary_artifacts: list[tuple[str, int, str, str]] = field(default_factory=list)
     xml_checks: set[str] = field(default_factory=set)
     historical: bool = False
+
+    def conflicts_with_skip(self, run: CIStatusRun) -> bool:
+        """Only a fresh inspection of this exact source can dispute a new execution claim."""
+        if self.historical or self.preview is None or not self.preview.attempt.was_skipped:
+            return False
+        inspected = self.preview.attempt
+        citation = github_actions_identity(
+            run.source_url, include_subpaths=True, run_id=run.run_id,
+        )
+        return (
+            citation is not None
+            and citation[0].casefold() == inspected.repository.full_name.casefold()
+            and citation[1:] == (str(inspected.id), inspected.run_attempt)
+            and run.head_sha == inspected.head_sha
+            and any(result != "skipped" for result in run.outcomes.values())
+        )
+
+    def merge_mismatch(self, reported: str) -> str | None:
+        """Compare an explicit commit claim only with this review's live inspection."""
+        if (
+            not self.historical and self.preview and self.preview.test_merge_sha
+            and reported.lower() == self.preview.test_merge_sha
+            and self.preview.test_merge_sha != self.preview.attempt.head_sha
+        ):
+            return (
+                "The supplied commit matches the inspected test merge and differs from the "
+                "reviewed PR head. Check the job checkout. If it tested the merge, supply "
+                "a new report from the PR head. Do not relabel the merge result."
+            )
+        return None
+
+    def source_error(self, error: ValueError) -> str:
+        if isinstance(error, JobSummaryHeadMismatch):
+            return self.merge_mismatch(error.reported) or str(error)
+        return str(error)
+
+    def recheck_saved(
+        self, saved: CIStatusManifest, checked: CheckedArchives,
+    ) -> CheckedArchives:
+        """Compare only reattached ZIPs with the inspection for this preparation."""
+        self.selected = checked.selected
+        self.zip_sizes.update(checked.zip_sizes)
+        reported = {}
+        for label, artifact, run_id, digest in checked.summary_artifacts:
+            reported[label] = self.check_reported_artifact(
+                label, artifact, digest, saved.repository, run_id,
+            )
+        if not self.preview or not self.selected:
+            return checked
+        digests = {item.run_id: item.sha256 for item in self.selected}
+        for position, run in enumerate(saved.runs, 1):
+            if digest := digests.get(run.run_id):
+                _show_archive_matches(
+                    self, f"Saved input · report row {position}", digest, run.source_url,
+                    run_id=run.run_id, reported_artifact=reported.get(run.run_id),
+                )
+        # Freeze only the saved input before reading any proposed rerun. A pending
+        # preview can inform the queue and draft but never issue an export.
+        disputed = {digest for digest, _ in self.zip_notices}
+        return replace(
+            checked, warnings=(*checked.warnings, *self.warnings), export=None,
+            checks=checked.checks.union(a.run_id for a in self.selected if a.sha256 in disputed),
+        )
 
     def shared_sources(self, manifest: CIStatusManifest) -> dict[str, str]:
         """Compare fresh ZIP uploads only, in the order shown in the preview."""
@@ -225,7 +290,12 @@ def _show_archive_matches(
         citation is not None and citation[0].casefold() == run.repository.full_name.casefold()
         and citation[1] == str(run.id)
     )
-    if preview.files is None and not (preview.artifact_conflict and cited_run):
+    matches = preview.matching_artifacts(digest)
+    skipped = run.was_skipped and (
+        (citation is not None and cited_run and citation[2] in (None, run.run_attempt))
+        or (citation is None and bool(matches))
+    )
+    if preview.files is None and not skipped and not (preview.artifact_conflict and cited_run):
         return
     if archives.historical:
         notice = (
@@ -242,6 +312,14 @@ def _show_archive_matches(
         archives.zip_notices.append((digest, notice))
         st.warning(message)
 
+    skip_notice = (
+        f"GitHub marked run {run.id}, attempt {run.run_attempt} as skipped. "
+        "Check which job and attempt produced the report."
+    )
+    if skipped and not matches:
+        warn(skip_notice)
+    if preview.files is None and not preview.artifact_conflict:
+        return
     if preview.files is None:
         warn(
             f"Conflicting artifact metadata for GitHub run {run.id}. "
@@ -250,7 +328,6 @@ def _show_archive_matches(
         )
         return
 
-    matches = preview.matching_artifacts(digest)
     outside = ""
     if reported_artifact and all(item.id != reported_artifact for item in matches):
         outside = _unmatched_artifact_notice(
@@ -276,6 +353,8 @@ def _show_archive_matches(
         else:
             match = f"ZIP bytes match {ids} from GitHub run {run.id}."
         match = outside + match
+        if skipped:
+            match += " " + skip_notice
         merge_hints = preview.merge_name_hints(digest)
         if merge_hints:
             labels = ", ".join(f"#{item}" for item in merge_hints)
@@ -319,7 +398,7 @@ def _show_archive_matches(
                 f"You inspected attempt {run.run_attempt}. "
                 "Check which attempt produced the report before confirming."
             )
-        elif (shared or sizes or outside or merge_hints) and not conflicts:
+        elif (shared or sizes or outside or merge_hints or skipped) and not conflicts:
             warn(match)
         elif source_url and not citation:
             st.caption(f"{match} Verify the report source separately using the supplied link.")
@@ -365,6 +444,13 @@ def read_attempt(
                 raise
             st.error(f"{label} results · {error}")
         else:
+            if archives.conflicts_with_skip(run):
+                st.error(
+                    f"{label} results · This file reports execution, but GitHub marked the "
+                    "cited attempt as skipped. Check the original job and supply its report "
+                    "and source together. The mappings remain a draft."
+                )
+                return (None, preview, identity) if preview.format == "junit" else None
             if digest := archives.zip_by_label.get(label):
                 reported = next((
                     artifact for name, artifact, _, _ in archives.summary_artifacts if name == label
@@ -539,7 +625,7 @@ def _read_report(
             )
         except ValueError as error:
             if summary.strip():
-                st.error(f"{label} results · {error}")
+                st.error(f"{label} results · {archives.source_error(error)}")
             if isinstance(error, JobSummaryXMLMismatch):
                 try:
                     matching = inspect_ci_artifact(
@@ -588,7 +674,9 @@ def _read_report(
 
     inspection = None if archives.historical else archives.preview
     inspected = inspection.attempt if inspection else None
-    if inspection and digest and inspection.artifact_conflict:
+    if inspected and inspected.was_skipped:
+        st.caption("Copying a skipped attempt is unavailable. Inspect the original job.")
+    elif inspection and digest and inspection.artifact_conflict:
         st.caption(
             "Copying the inspected attempt is unavailable for this ZIP because the "
             "artifact listing conflicts. Verify the source and enter it manually."
@@ -632,7 +720,9 @@ def _read_report(
     ).strip()
     job = github_numbered_job_link(source, review.repository)
     match = job[:2] if job else github_attempt_link(source, review.repository)
-    if match:
+    if match and not (
+        inspected and inspected.was_skipped and match == (str(inspected.id), inspected.run_attempt)
+    ):
         workflow, attempt = match
         job_label = f" · job {job[2]}" if job else ""
         if (
@@ -657,6 +747,10 @@ def _read_report(
     head = st.text_input(
         f"{label} tested commit", key=f"{key}_head", on_change=invalidate_note_evidence,
     ).strip()
+    if mismatch := archives.merge_mismatch(head):
+        st.error(f"{label} results · {mismatch}")
+        _show_archive_matches(archives, label, digest, source)
+        return None, preview, identity
     if not (run_id and number and head and source):
         _show_archive_matches(archives, label, digest, source)
         return None, preview, identity
@@ -1535,6 +1629,9 @@ def render_ci_preparation(
         )
     except ValidationError:
         st.error("Check the file size, source information and selected mappings.")
+        return None
+    except JobSummaryHeadMismatch as error:
+        st.error(archives.source_error(error))
         return None
     except (OSError, ValueError) as error:
         st.error(str(error))

@@ -72,10 +72,22 @@ _TYPE_PARAMETER = rf"[A-Za-z_$][\w$]*(?:[ \t]+extends[ \t]+{_SCRIPT_BASE})?"
 _TYPE_PARAMETERS = rf"<{_TYPE_PARAMETER}(?:,[ \t]*{_TYPE_PARAMETER}){{0,7}},?>"
 # Bodyless methods in ordinary TS files look like calls. Restrict the match to
 # a member boundary and an explicit return type so ternaries and calls survive.
+_TS_MEMBER = r"(?:^|(?<=[{;]))[ \t]*"
+_TS_MODIFIER = r"public|private|protected|static|override|async"
+# Allow a single callback parameter list. Keep commas within generic return
+# types distinct from commas that terminate members of an interface.
+_TS_PARAMS = r"[ \t]*\((?:[^();]++|\([^();]*\))*+\)[ \t]*"
+_TS_RESULT_TYPE = r"[\w$.\[\]]+(?:<[\w$.\[\]<>]+(?:,[ \t]*[\w$.\[\]<>]+){0,7}>(?:\[\]){0,3})?"
+_TS_RESULT = rf":[ \t]*{_TS_RESULT_TYPE}(?:[ \t]*\|[ \t]*{_TS_RESULT_TYPE})*[ \t]*"
 _TS_METHOD_SIGNATURE = re.compile(
-    r"(?:^|(?<=[{;]))[ \t]*(?:(?:public|private|protected|static|abstract|override)[ \t]+){0,4}"
-    rf"[a-z][A-Za-z0-9]*(?:{_TYPE_ARGUMENTS})?[ \t]*\([^()]*\)[ \t]*"
-    r":[ \t]*[\w$.\[\]<>]+(?:[ \t]*\|[ \t]*[\w$.\[\]<>]+)*[ \t]*(?=[;},]|$)"
+    _TS_MEMBER + rf"(?:(?:{_TS_MODIFIER}|abstract)[ \t]+){{0,4}}"
+    + rf"[a-z][A-Za-z0-9]*(?:{_TYPE_ARGUMENTS})?"
+    + _TS_PARAMS + _TS_RESULT + r"(?=[;},]|$)"
+)
+_TS_GENERIC_METHOD = re.compile(
+    _TS_MEMBER + rf"(?:(?:{_TS_MODIFIER})[ \t]+){{0,4}}"
+    + rf"([a-z][A-Za-z0-9]*){_TYPE_PARAMETERS}" + _TS_PARAMS
+    + rf"(?:{_TS_RESULT})?\{{"
 )
 _SCRIPT_FUNCTION = re.compile(
     _FUNCTION_PREFIX + r"(?:async\s+)?function\s+([A-Za-z][A-Za-z0-9]*)"
@@ -376,6 +388,9 @@ def _spelling_identifiers(code: str, file: PurePosixPath, kind: EvidenceType) ->
                 yield binding[1]
     if typed and ":" in code:
         code = _TS_METHOD_SIGNATURE.sub(";", code)
+    if typed and kind is EvidenceType.IMPLEMENTATION and "<" in code and "{" in code:
+        for method in _TS_GENERIC_METHOD.finditer(code):
+            yield method[1]
     for call in _CAMEL_CALL.finditer(code):
         if not call[2] or suffix in _SCRIPT_SUFFIXES:
             yield call[1]

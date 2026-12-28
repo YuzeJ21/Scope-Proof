@@ -117,6 +117,7 @@ class CheckedArchives:
     checks: frozenset[str] = frozenset()
     export: ZipSourceWarnings | None = None
     summary_artifacts: tuple[tuple[str, int, str, str], ...] = ()
+    zip_sizes: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -200,6 +201,7 @@ def _check_reports(
     reports = []
     uploads = []
     matched = []
+    zip_sizes = {}
     mismatches = []
     claims = []
     for run in eligible:
@@ -336,6 +338,8 @@ def _check_reports(
             uploads.append((file, raw))
             reports.append(result.fingerprint())
             matched.append(result)
+            if result.archive_sha256:
+                zip_sizes[result.archive_sha256] = len(raw)
         else:
             st.warning(result.summary)
             lookup = result.expected_original_xml_sha256
@@ -422,7 +426,10 @@ def _check_reports(
         )
     return ReattachedLinks(
         uploads=tuple(uploads), fingerprints=fingerprints, uploaded_cases=cases,
-        archives=CheckedArchives(archives, tuple(shared.values()), checks, export, tuple(claims)),
+        archives=CheckedArchives(
+            archives, tuple(shared.values()), checks, export, tuple(claims),
+            zip_sizes=tuple(zip_sizes.items()),
+        ),
     )
 
 

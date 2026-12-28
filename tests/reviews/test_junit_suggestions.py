@@ -1483,6 +1483,61 @@ def test_opposing_actions_veto_shared_wording(criterion, name):
     assert "opposing" in result.reason
 
 
+@pytest.mark.parametrize("wording,title,opposition", [
+    ("Export invoices after approval", "test_export_invoices_before_approval", "before / after"),
+    ("Export invoices before approval", "testExportInvoicesAfterApproval", "before / after"),
+    ("Export invoices if approved", "test_export_invoices_unless_approved", "if / unless"),
+    ("Export invoices unless approved", "test_export_invoices[when_approved]", "when / unless"),
+    ("Export invoices except when locked", "test_export_invoices_if_locked", "if / except when"),
+    ("Export invoices when locked", "test_export_invoices_except_if_locked", "when / except if"),
+    ("Export invoices except when locked", "test_export_invoices_unless_locked", None),
+    ("Export invoices only if approved", "test_export_invoices_when_approved", None),
+    ("Export invoices after approval", "test_export_invoices_afterwards", None),
+    ("Export invoices before approval", "test_export_invoices", None),
+])
+def test_conditions_can_veto_junit_links_without_counting_as_assertions(
+    wording, title, opposition,
+):
+    from scopeproof_core.importers.ci_attempt import parse_ci_attempt
+    from scopeproof_core.reviews.junit_suggestions import assigned_name_cautions, review_suggestions
+
+    bundle = ci_comparison_inputs()[0].bundle
+    bundle.criteria[0].text = wording
+    bundle.criteria[1].text = "Check profile settings"
+    bundle.criteria[2].text = "View purchase history"
+    before = bundle.model_dump_json()
+    for result in ("", "<failure/>"):
+        body = f'<testcase name="{title}">{result}</testcase>'
+        report = parse_ci_attempt(f'<testsuite name="invoices">{body}</testsuite>'.encode())
+        test, = report.outcomes
+        meta = dict(variants=report.junit_variants, title_lengths=report.junit_title_lengths)
+        row = review_suggestions(bundle, [test], **meta)[test]
+        cautions = assigned_name_cautions(
+            bundle, {"AC-01": [test]}, named_ids=frozenset([test]), **meta,
+        )
+        if opposition:
+            assert row.hint is None and opposition in row.reason
+            assert row.wording_conflict.criterion_id == "AC-01"
+            caution, = cautions
+            assert opposition in caution.reason
+        else:
+            assert row.hint.criterion_id == "AC-01" and not cautions
+    assert bundle.model_dump_json() == before
+
+
+def test_neutral_title_cannot_bridge_opposite_conditions_in_saved_examples():
+    from scopeproof_core.reviews.junit_suggestions import review_suggestions
+
+    bundle = ci_comparison_inputs()[0].bundle
+    bundle.criteria[0].text = "Check permissions"
+    test = case("invoice_delivery_approval")
+    paths = [case(f"invoice_delivery_{word}_approval") for word in ("before", "after")]
+    for examples in (paths, paths[::-1]):
+        review = review_suggestions(bundle, [test], saved={"AC-01": examples})[test]
+        assert review.hint is None and "before / after" in review.reason
+        assert set(review.checked_examples) == {("AC-01", name) for name in examples}
+
+
 @pytest.mark.parametrize(("first", "second"), [("import", "export"), ("upload", "download")])
 def test_direction_conflicts_in_saved_examples_do_not_teach_a_new_mapping(first, second):
     from scopeproof_core.reviews.junit_suggestions import review_suggestions

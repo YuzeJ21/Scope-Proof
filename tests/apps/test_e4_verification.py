@@ -1004,6 +1004,26 @@ def test_manual_worksheet_needs_no_ai_and_leaves_the_draft_untouched(tmp_path, m
     assert app.session_state["review_state"] == state and path.read_bytes() == before
 
 
+def test_oversize_requirement_keeps_the_manual_plan_without_a_partial_prompt(tmp_path, monkeypatch):
+    from scopeproof_core.reviews.lifecycle import new_review_state
+    from tests.verification.test_plan import _fixture
+
+    wording = "Preserve " + "all rows " * 460 + "including the final row."
+    state = new_review_state(_fixture(text=wording))
+    monkeypatch.setenv("SCOPEPROOF_WORKBENCH_STORAGE_DIR", str(tmp_path))
+    path = JsonReviewStore(tmp_path).save(state)
+    before = path.read_bytes()
+    app = reopen(state.review.review_id)
+    assert not app.exception
+    assert any("too long for a single request" in m.value for m in app.info)
+    assert not any(t.label.startswith("Explore test ideas") for t in app.toggle)
+    assert not any("untrusted" in c.value for c in app.code)
+    next(t for t in app.selectbox if t.label == "Choose a worksheet focus").select("repeat").run()
+    sheet, = [c.value for c in app.code if c.value.startswith("Unrun test worksheet")]
+    assert wording in sheet and "No test ran" in sheet
+    assert not app.exception and path.read_bytes() == before
+
+
 def test_open_reply_keeps_manual_limit_checks_separate_until_the_reply_changes(
     tmp_path, monkeypatch,
 ):
@@ -1066,8 +1086,28 @@ def test_open_reply_keeps_manual_limit_checks_separate_until_the_reply_changes(
     assert choose(focus).value is None
     choose(focus).select("repeat").run()
     assert worksheets() == [manual_worksheet(plan, "repeat")]
-    reply().set_value("invalid").run()
+    rejected = json.dumps({**payload, "extra": "private_invalid"})
+    reply().set_value(rejected).run()
     assert not worksheets() and not any(t.label == focus for t in app.selectbox)
+
+    def recover():
+        return next(c for c in app.checkbox if c.label == "Plan manually without using this reply")
+
+    assert not recover().value and not any(t.label == picker for t in app.selectbox)
+    recover().check().run()
+    assert choose(focus).value is None and not worksheets()
+    choose(focus).select("boundary").run()
+    choose("Choose a limit to check").select(1).run()
+    assert worksheets() == [manual_worksheet(plan, "boundary", limit_number=1)]
+    assert reply().value == rejected and app.error
+    assert not any("private_invalid" in t.value for t in [*app.text, *app.code, *app.error])
+    reply().set_value("invalid").run()
+    assert not recover().value and not worksheets()
+    recover().check().run()
+    choose(focus).select("repeat").run()
+    reply().set_value(raw).run()
+    assert choose(picker).value is None and not worksheets() and not app.error
+    assert not any(t.label == focus for t in app.selectbox)
     assert app.text_area(key="resolution_note").value == "Keep my draft"
     assert not app.text_input(key=runtime_key(app, "runtime_result")).value
     assert path.read_bytes() == before and app.session_state["review_state"] == state
@@ -1137,6 +1177,20 @@ def test_assistant_highlights_unquoted_conditions_without_touching_the_draft(tmp
     ideas[0] = {"quote": "Do not silently retry", "focus": "repeat"}
     send_reply()
     assert not any("Outside the selected quotes" in w.value for w in app.info)
+    picker = next(s for s in app.selectbox if s.label == "Prepare a test worksheet")
+    alternatives = [option for option in picker.options if option.startswith("Also check ·")]
+    assert alternatives == [
+        "Also check · Sentence 2 · Condition", "Also check · Sentence 3 · Prohibition",
+    ]
+    picker.select_index(picker.options.index(alternatives[1])).run()
+    assert any("Selected prohibition · Sentence 3" in c.value for c in app.code)
+    assert not app.text_input(key=runtime_key(app, "runtime_result")).value
+    assert prompt == next(c.value for c in app.code if "untrusted" in c.value)
+    ideas[0]["focus"] = "prohibition"
+    send_reply()
+    assert not any("Selected prohibition" in c.value for c in app.code)
+    picker = next(s for s in app.selectbox if s.label == "Prepare a test worksheet")
+    assert alternatives[1] not in picker.options
     next(t for t in app.toggle if t.label.startswith("Explore test ideas")).set_value(False).run()
     next(s for s in app.selectbox if s.label == "Choose a worksheet focus").select(
         "prohibition",

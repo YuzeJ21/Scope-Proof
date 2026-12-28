@@ -85,6 +85,14 @@ class JUnitJobSummary(BaseModel):
     xml_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
+class JobSummaryHeadMismatch(ValueError):
+    """A well-formed SHA can be compared with inspected metadata without echoing the input."""
+
+    def __init__(self, reported: str):
+        self.reported = reported
+        super().__init__("The tested PR head differs from the reviewed commit. Check the checkout.")
+
+
 class JobSummaryXMLMismatch(ValueError):
     """Expose a valid digest for a local lookup only after checking the source fields."""
 
@@ -174,7 +182,7 @@ def _parse_job_summary(
     if not tested or not link or not archive:
         raise ValueError(invalid)
     if tested[1] != head_sha:
-        raise ValueError("The tested PR head differs from the reviewed commit. Check the checkout.")
+        raise JobSummaryHeadMismatch(tested[1])
     identity = github_attempt_link(link[1], repository)
     if identity is None:
         raise ValueError("Use an exact GitHub Actions attempt URL for this repository.")

@@ -168,6 +168,83 @@ def test_visible_artifact_id_cannot_belong_to_another_run_in_the_same_repository
         cite()
 
 
+def test_skipped_attempt_conflict_needs_active_exact_provenance_and_an_execution():
+    from apps.web.ci_preparation import ArchiveReview
+    from scopeproof_core.reviews.ci_status import CIStatusRun
+    from tests.github.test_actions_discovery import _inspect_artifacts
+
+    preview = _inspect_artifacts()
+    skipped = preview.attempt.model_copy(update={"conclusion": "skipped"})
+    checked = preview.model_copy(update={"attempt": skipped})
+    prefix = "https://github.com/SAMPLE/project/actions/runs/77"
+    run = CIStatusRun(
+        run_id="original", head_sha=skipped.head_sha,
+        source_url=prefix + "/attempts/2", outcomes={"first": "failed", "second": "skipped"},
+    )
+    session = ArchiveReview(checked)
+    assert session.conflicts_with_skip(run)
+    assert not ArchiveReview(None).conflicts_with_skip(run)
+    assert not ArchiveReview(preview).conflicts_with_skip(run)
+    assert not ArchiveReview(checked, historical=True).conflicts_with_skip(run)
+    for change in [
+        {"source_url": prefix}, {"source_url": prefix + "/attempts/1"},
+        {"source_url": run.source_url.replace("SAMPLE", "another")},
+        {"source_url": run.source_url.replace("/77/", "/78/")},
+        {"head_sha": "c" * 40}, {"outcomes": {}}, {"outcomes": {"first": "skipped"}},
+    ]:
+        assert not session.conflicts_with_skip(run.model_copy(update=change))
+
+
+@pytest.mark.parametrize("number", [1, 2])
+def test_reattached_skipped_attempt_warning_follows_the_cited_attempt_without_a_listing(number):
+    from apps.web.ci_links import CheckedArchives
+    from apps.web.ci_note import SelectedArchive
+    from apps.web.ci_preparation import ArchiveReview
+    from tests.github.test_actions_discovery import _inspect_artifacts
+
+    digest = "e" * 64
+    preview = _inspect_artifacts()
+    skipped = preview.attempt.model_copy(update={"conclusion": "skipped"})
+    preview = preview.model_copy(update={"attempt": skipped, "files": None})
+    repo = skipped.repository.full_name
+    saved = ci_comparison_inputs()[2].model_copy(update={"repository": repo})
+    run = saved.runs[0]
+    run.run_id = f"77/attempts/{number}"
+    run.source_url = f"https://github.com/{repo}/actions/runs/77/attempts/{number}"
+    before = saved.model_dump_json()
+    checked = CheckedArchives(
+        selected=(SelectedArchive(run.run_id, digest, None),), zip_sizes=((digest, 123),),
+    )
+    result = ArchiveReview(preview).recheck_saved(saved, checked)
+    assert (run.run_id in result.checks) == (number == 2)
+    assert any("attempt 2 as skipped" in w for w in result.warnings) == (number == 2)
+    assert not any("Conflicting artifact metadata" in w for w in result.warnings)
+    assert saved.model_dump_json() == before and not checked.checks
+
+
+def test_reattached_summary_rechecks_the_saved_zip_without_duplicating_its_claim():
+    from apps.web.ci_links import CheckedArchives
+    from apps.web.ci_note import SelectedArchive
+    from apps.web.ci_preparation import ArchiveReview
+    from tests.github.test_actions_discovery import _inspect_artifacts
+
+    digest = "d" * 64
+    preview = _inspect_artifacts({"digest": "sha256:" + digest, "size_in_bytes": 81})
+    saved = ci_comparison_inputs()[2].model_copy(update={
+        "repository": preview.attempt.repository.full_name,
+    })
+    run = saved.runs[0].run_id
+    checked = CheckedArchives(
+        selected=(SelectedArchive(run, digest, 1),),
+        summary_artifacts=((run, 1, "77", digest),), zip_sizes=((digest, 80),),
+    )
+    session = ArchiveReview(None)
+    session.recheck_saved(saved, checked)
+    assert tuple(session.summary_artifacts) == checked.summary_artifacts
+    with pytest.raises(ValueError, match="different ZIP digest or size"):
+        ArchiveReview(preview).recheck_saved(saved, checked)
+
+
 def test_shared_zip_groups_follow_the_preview_order_across_saved_runs():
     from apps.web.ci_note import SelectedArchive
     from apps.web.ci_preparation import ArchiveReview
@@ -1555,6 +1632,42 @@ def test_reattached_zero_assertions_stay_with_the_draft_until_report_changes(tmp
     assert not any("zero assertions" in w.value for w in app.warning)
     assert app.text_area(key="final_acceptance_note").value == "Check the original runner."
     assert record.read_bytes() == before
+
+
+def test_worksheet_warns_about_repeated_bytes_and_zip_without_disclosing_the_source(guided):
+    from tests.apps.test_ci_comparison import _check_plan
+
+    app, record = guided
+    original = record.read_bytes()
+    xml = b'<testsuite name="ci"><testcase name="private_case"/></testsuite>'
+    _zip_report(app, "Initial", {"first.xml": xml, "second.xml": xml})
+    raw = _by_label(app.file_uploader, "Initial results").value.getvalue()
+    for index, label in enumerate(("Initial", "Rerun"), 1):
+        if index == 2:
+            _by_label(app.checkbox, "Include a targeted").check().run()
+            _by_label(app.file_uploader, "Rerun results").set_value(
+                ("again.zip", raw, "application/zip"),
+            ).run()
+        _by_label(app.selectbox, label + " report in ZIP").select(
+            "first.xml" if index == 1 else "second.xml",
+        ).run()
+        _by_label(app.text_input, label + " run ID").set_value("77")
+        _by_label(app.number_input, label + " attempt number").set_value(index)
+        _by_label(app.text_input, label + " HTTPS").set_value(f"https://ci.example.org/{index}")
+        _by_label(app.text_input, label + " tested commit").set_value(
+            ci_comparison_inputs()[0].review.head_sha,
+        ).run()
+    links = _by_label(app.multiselect, "Tests for AC-01")
+    links.set_value(links.options).run()
+    _by_label(app.checkbox, _CONFIRM).check().run()
+    _by_label(app.selectbox, "Choose a worksheet focus").select("repeat").run()
+    _by_label(app.checkbox, "Include CI rechecks in worksheet").check().run()
+    assert not app.exception
+    sheet, = [c.value for c in _check_plan(app).get("code") if "CI rechecks" in c.value]
+    assert "ZIP source warning" in sheet and "Identical report bytes" in sheet
+    for private in ("private_case", "first.xml", "77/attempts", "ci.example.org"):
+        assert private not in sheet
+    assert record.read_bytes() == original
 
 
 @pytest.mark.parametrize("assistant", [False, True])

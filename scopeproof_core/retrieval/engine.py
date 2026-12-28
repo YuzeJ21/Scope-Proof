@@ -123,6 +123,20 @@ def legacy_reference_type(path_value: str) -> EvidenceType | None:
     return prior if prior is not classify_changed_path_evidence_type(path_value) else None
 
 
+def _cypress_e2e_spec(path: PurePosixPath) -> bool:
+    """Match the default Cypress E2E layout, including nested package roots."""
+    if not path.name.endswith((".cy.js", ".cy.jsx", ".cy.ts", ".cy.tsx")):
+        return False
+    if path.name.startswith("."):
+        return False
+    directories = path.parts[:-1]
+    if any(part.casefold() in {"support", "mocks", "helpers"} for part in directories):
+        return False
+    return any(
+        directories[i:i + 2] == ("cypress", "e2e") for i in range(len(directories) - 1)
+    )
+
+
 def _conventional_test_source(path: PurePosixPath) -> bool:
     """Recognize test modules outside the original test and evaluation paths."""
     if _pytest_suffix(path):
@@ -131,7 +145,7 @@ def _conventional_test_source(path: PurePosixPath) -> bool:
         return False
     if path.suffix == ".go":
         return path.name.endswith("_test.go") and not path.name.startswith((".", "_"))
-    return "__tests__" in path.parts[:-1]
+    return "__tests__" in path.parts[:-1] or _cypress_e2e_spec(path)
 
 
 def _test_path_caution(path: PurePosixPath) -> str | None:

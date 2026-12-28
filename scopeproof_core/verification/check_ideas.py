@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from scopeproof_core.schemas.strict_json import require_unique_json_fields
 from scopeproof_core.verification.plan import (
     CONDITION_MARKER,
+    TIMING_CASES,
     CountExamples,
     VerificationPlan,
     boundary_choices,
@@ -23,6 +24,7 @@ from scopeproof_core.verification.plan import (
     external_verification_steps,
     rate_choices,
     sentence_spans,
+    timing_boundary,
     unique_phrase_span,
 )
 
@@ -108,8 +110,13 @@ _CONDITIONAL = re.compile(r"\b(?:if|when|whenever|while|unless|until|provided|on
 _ACTION_LIST = re.compile(r"[,;]|\b(?:and|or|nor)\b", re.I)
 
 
-def _restricted_sentence(sentence: str) -> bool:
-    return bool(CONDITION_MARKER.search(sentence) or _EXCLUSION.search(sentence))
+def _condition_reminder(sentence: str) -> bool:
+    if _EXCLUSION.search(sentence):
+        return True
+    marker = CONDITION_MARKER.search(sentence)
+    # A negative predicate already gets a negation reminder. Avoid a second
+    # shortcut that might assign the negation to the action instead.
+    return bool(marker and (not marker["trigger"] or not _NEGATIVE_ACTION.search(sentence)))
 
 
 def _one_phrase(text: str, quote: str) -> bool:
@@ -125,7 +132,9 @@ def _one_phrase(text: str, quote: str) -> bool:
         sentence = text[left:right]
         prefix = text[left:start].strip()
         suffix = text[end:right].strip(" .!?")
-        if (prefix or suffix) and _restricted_sentence(sentence):
+        if (prefix or suffix) and (
+            CONDITION_MARKER.search(sentence) or _EXCLUSION.search(sentence)
+        ):
             return False
         # Keep every affected action. For lists and conditions retain the
         # subject as well, even if the assistant chose a different focus.
@@ -231,12 +240,15 @@ def _quoted_sentence(text: str, idea: CheckIdea) -> int:
     raise ValueError("For a prohibition check, quote a full sentence with a negative instruction.")
 
 
-def _selected_sentence(text: str, focus: str, number: int) -> tuple[str, CountExamples | None]:
+def _selected_sentence(
+    text: str, focus: str, number: int,
+) -> tuple[str, CountExamples | None, bool]:
     choices = sentence_choices(text, focus)
     if type(number) is not int or number not in choices:
         raise ValueError(f"Choose an available {focus} by sentence number.")
     sentence, examples = choices[number]
-    return f"Selected {focus} · Sentence {number} · {sentence}", examples
+    timed = focus == "condition" and timing_boundary(sentence) is not None
+    return f"Selected {focus} · Sentence {number} · {sentence}", examples, timed
 
 
 class _Reply(BaseModel):
@@ -271,8 +283,12 @@ class IdeaRequest(BaseModel):
     def for_plan(cls, plan: VerificationPlan, context: str) -> IdeaRequest | None:
         if len(plan.requirement) > _MAX_REQUIREMENT:
             return None
-        binding = sha256(f"ideas-v1\0{context}\0{plan.model_dump_json()}".encode()).hexdigest()
-        return cls(context=binding, requirement=plan.requirement)
+        return cls(context=cls.check_context(plan, context), requirement=plan.requirement)
+
+    @staticmethod
+    def check_context(plan: VerificationPlan, context: str) -> str:
+        """Bind local worksheet choices even when the requirement exceeds the prompt limit."""
+        return sha256(f"ideas-v1\0{context}\0{plan.model_dump_json()}".encode()).hexdigest()
 
     def prompt(self) -> str:
         return "\n".join((
@@ -289,7 +305,10 @@ class IdeaRequest(BaseModel):
             "or lists, as in must not automatically export or cannot edit or delete. "
             "Quote the entire sentence for a negated list or condition. "
             "Do not treat a negated condition alone as a prohibition.",
-            "Quote the whole sentence for conditions like only if, only when, only after, "
+            "Quote the whole sentence for triggers such as if, when, whenever, while, until "
+            "or provided that, even if the trigger comes first.",
+            "Quote the whole sentence for conditions like only if, only when, only before, "
+            "only after, only until, only during, only while, "
             "only with, only for, only by, only to, unless, except when, except if or except for. "
             "Also keep the whole sentence for exclusions like all users except guests "
             "and restrictions starting with Only. Omit the idea if it cannot fit.",
@@ -354,7 +373,7 @@ class IdeaRequest(BaseModel):
             ):
                 kinds.append("rate window")
             # A validated quote that touches a restriction already contains the sentence.
-            if _restricted_sentence(text[left:right]) and not any(
+            if _condition_reminder(text[left:right]) and not any(
                 start < right and left < end for start, end in spans
             ):
                 kinds.append("condition")
@@ -371,31 +390,58 @@ class IdeaRequest(BaseModel):
                 notices[number] = kinds
         return notices
 
-    def manual_checks(self, ideas: tuple[CheckIdea, ...]) -> tuple[ManualCheck, ...]:
-        """Offer shortcuts only for the displayed reminders with unambiguous selectors."""
+    def _check_options(self, notices: dict[int, list[str]]) -> dict[tuple[int, str], ManualCheck]:
+        """Use the same selectors as the manual workbench and CLI."""
         text = self.requirement
         conditions = condition_choices(text)
         prohibitions = distinct_sentences(text, _prohibition)
         limits = {s: i for i, (s, _) in enumerate(boundary_choices(text), 1)}
         spans = list(sentence_spans(text))
-        checks = []
-        for number, kinds in list(self._unquoted(ideas).items())[:5]:
-            left, right = spans[number - 1]
+        checks = {}
+        for n, kinds in notices.items():
+            left, right = spans[n - 1]
             sentence = text[left:right].strip()
             if "rate window" in kinds:
-                checks.append(ManualCheck(number=number, focus="rate"))
-            elif "condition" in kinds and number in conditions:
-                checks.append(ManualCheck(number=number, focus="condition"))
-            elif "negation" in kinds and number in prohibitions:
-                checks.append(ManualCheck(number=number, focus="prohibition"))
-            elif (
+                checks[n, "rate window"] = ManualCheck(number=n, focus="rate")
+            if "condition" in kinds and n in conditions:
+                checks[n, "condition"] = ManualCheck(number=n, focus="condition")
+            if "negation" in kinds and n in prohibitions:
+                checks[n, "negation"] = ManualCheck(number=n, focus="prohibition")
+            if (
                 "numeric limit" in kinds and count_examples(sentence)
                 and (sentence in limits or count_examples(text))
             ):
-                checks.append(ManualCheck(
-                    number=number, focus="boundary", limit_number=limits.get(sentence),
-                ))
-        return tuple(checks)
+                checks[n, "numeric limit"] = ManualCheck(
+                    number=n, focus="boundary", limit_number=limits.get(sentence),
+                )
+        return checks
+
+    def manual_checks(self, ideas: tuple[CheckIdea, ...]) -> tuple[ManualCheck, ...]:
+        """Offer one shortcut per displayed reminder."""
+        visible = dict(list(self._unquoted(ideas).items())[:5])
+        choices = {}
+        for check in self._check_options(visible).values():
+            choices.setdefault(check.number, check)
+        return tuple(choices.values())
+
+    def other_focus_checks(self, ideas: tuple[CheckIdea, ...]) -> tuple[ManualCheck, ...]:
+        """A quoted rule may need a different question. Never infer test coverage."""
+        options = self._check_options(self._unquoted(()))
+        outside = self._unquoted(ideas)
+        selected = set()
+        for idea in ideas:
+            if idea.focus not in (*SENTENCE_FOCUSES, "boundary"):
+                continue
+            if idea.focus == "boundary" and not count_examples(self.requirement, quote=idea.quote):
+                continue
+            remaining = self._unquoted((idea,))
+            for (n, kind), check in options.items():
+                if check.focus == idea.focus and kind not in remaining.get(n, ()):
+                    selected.add(check)
+        return tuple(
+            check for (n, kind), check in options.items()
+            if kind not in outside.get(n, ()) and check not in selected
+        )[:5]
 
     def unquoted_guidance(self, ideas: tuple[CheckIdea, ...]) -> str:
         notices = [
@@ -426,13 +472,18 @@ def check_worksheet(plan: VerificationPlan, context: str, raw: str, position: in
         count_examples(plan.requirement, quote=idea.quote) if idea.focus == "boundary" else None
     )
     question = idea.text()
+    timed = False
     if idea.focus in SENTENCE_FOCUSES:
         number = _quoted_sentence(plan.requirement, idea)
-        selected, counts = _selected_sentence(plan.requirement, idea.focus, number)
+        selected, counts, timed = _selected_sentence(plan.requirement, idea.focus, number)
         question += "\n" + selected
     if guidance := request.unquoted_guidance((idea,)):
         question += "\n" + guidance
-    return _worksheet(plan, idea.focus, question, counts)
+    if alternatives := request.other_focus_checks((idea,)):
+        question += "\nOther checks for quoted wording · " + ", ".join(
+            f"Sentence {check.number} · {check.focus.title()}" for check in alternatives
+        )
+    return _worksheet(plan, idea.focus, question, counts, timed=timed)
 
 
 def manual_worksheet(
@@ -451,12 +502,13 @@ def manual_worksheet(
         question += f"\nSelected limit {limit_number} · {sentence}"
     else:
         counts = count_examples(plan.requirement) if focus == "boundary" else None
+    timed = False
     if sentence_number is not None:
         if focus not in SENTENCE_FOCUSES:
             raise ValueError("A sentence number requires a condition, rate or prohibition.")
-        selected, counts = _selected_sentence(plan.requirement, focus, sentence_number)
+        selected, counts, timed = _selected_sentence(plan.requirement, focus, sentence_number)
         question += "\n" + selected
-    return _worksheet(plan, focus, question, counts)
+    return _worksheet(plan, focus, question, counts, timed=timed)
 
 
 def _worksheet_checks(plan: VerificationPlan) -> list[str]:
@@ -486,7 +538,7 @@ def _worksheet_checks(plan: VerificationPlan) -> list[str]:
 
 
 def _worksheet(
-    plan: VerificationPlan, focus: str, question: str, counts: CountExamples | None,
+    plan: VerificationPlan, focus: str, question: str, counts: CountExamples | None, *, timed: bool,
 ) -> str:
     lines = [
         "Unrun test worksheet · " + plan.title,
@@ -498,7 +550,7 @@ def _worksheet(
         question,
         "Confirm this question applies. Define the expected result before running each case.",
     ]
-    scenarios = _SCENARIOS[focus]
+    scenarios = TIMING_CASES if timed else _SCENARIOS[focus]
     if counts is not None:
         lines.append(counts.description)
         scenarios = counts.scenarios() + (scenarios if focus == "rate" else ())
@@ -511,6 +563,12 @@ def _worksheet(
         ])
     if focus == "condition":
         lines.extend(["Condition being varied  ____", "Other conditions held fixed  ____"])
+        if timed:
+            lines.extend([
+                "Boundary event or time  ____", "Ordering rule at the boundary  ____",
+                "Use controlled events or a simulated clock. If the order cannot be observed, "
+                "record that limitation.",
+            ])
     if focus == "prohibition":
         lines.extend([
             "Restricted effect  ____", "Observation method  ____", "Observation window  ____",

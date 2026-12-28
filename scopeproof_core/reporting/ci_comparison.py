@@ -336,6 +336,9 @@ def _run_record(run: CIStatusRun | None, side: str, number: int, *, summary: boo
     )
 
 
+_ReportRows = tuple[Annotated[int, Field(strict=True, ge=1)], ...]
+
+
 class RequirementReview(BaseModel, frozen=True):
     """Share the recorded decision without copying reviewer names, notes or URLs."""
 
@@ -351,6 +354,8 @@ class RequirementReview(BaseModel, frozen=True):
     reused_source: bool
     mapping_removed: bool
     changed_job_result: bool = False
+    previous_source_warning: bool = False
+    lost_report_rows: _ReportRows = ()
     zero_assertions: bool = False
     reused_report: bool = False
     archive_check: bool = False
@@ -551,6 +556,7 @@ def requirement_reviews(
         ),
     )
     earlier_by_criterion = _notices_by_criterion(comparison.previous_manifest, earlier)
+    lost_rows: dict[str, set[int]] = {}
     # Another run can still supply a pass. Only flag requirements whose own
     # observations disappeared from the original numbered attempt.
     for loss in missing_attempt_results(
@@ -559,18 +565,95 @@ def requirement_reviews(
         for cid, tests in comparison.previous_manifest.expected_tests.items():
             if not loss.missing_tests.isdisjoint(tests):
                 earlier_by_criterion.setdefault(cid, set()).add(loss.notice)
+                lost_rows.setdefault(cid, set()).add(loss.previous_row)
     return _requirement_reviews(
         bundle, current.manifest, current.criteria, changes=changes,
         mapping_changes=mapping_changes, archive_checks=archive_checks,
         report_fingerprints=report_fingerprints, manifest_sha256=current.manifest_sha256,
         previous=comparison.previous_snapshot.criteria,
-        prior_manifest=comparison.previous_manifest,
+        prior_manifest=comparison.previous_manifest, lost_rows=lost_rows,
         disputed=disputed, earlier_by_criterion=earlier_by_criterion,
         prior_sources=_notices_by_criterion(
             comparison.previous_manifest,
             reused_sources_by_run_id(comparison.previous_manifest, current.reviewed_head_sha),
         ),
     )
+
+
+def _lost_rows_notice(positions: _ReportRows) -> str:
+    label = "row" if len(positions) == 1 else "rows"
+    numbers = ", ".join(f"#{n}" for n in positions)
+    return (
+        f"Check previous report {label} {numbers}. The current input omits observations "
+        "or replaces an execution with a skip for the same attempt."
+    )
+
+
+def _decision_source_rows(
+    inputs: tuple[CIStatusSnapshot, ...], number: int, criterion_id: str,
+) -> list[str]:
+    """Show only row positions for explicit observations, including superseded skips."""
+    manifest = inputs[number - 1].manifest
+    head = inputs[-1].reviewed_head_sha
+    previous = inputs[0].manifest if len(inputs) == 2 else None
+    sources = reused_sources_by_run_id(
+        inputs[-1].manifest, head, previous=previous,
+        select_previous=previous is not None and number == 1,
+    )
+    tests = set(manifest.expected_tests.get(criterion_id, ()))
+    rows = {
+        run.run_id: f"#{index}" for index, run in enumerate(manifest.runs, 1)
+        if run.head_sha == head and not tests.isdisjoint(run.outcomes)
+    }
+    checks = []
+    if previous is not None and number == 1:
+        lost = {
+            loss.previous_row
+            for loss in missing_attempt_results(previous, inputs[-1].manifest, head)
+            if not loss.missing_tests.isdisjoint(tests)
+        }
+        if lost:
+            checks.append(_lost_rows_notice(tuple(sorted(lost))))
+    for label, notices in (
+        ("Check source attribution", sources),
+        ("Check attempt history", gaps_by_run_id(manifest, head)),
+    ):
+        positions = [value for run_id, value in rows.items() if run_id in notices]
+        if positions:
+            noun = "row" if len(positions) == 1 else "rows"
+            checks.append(f"{label} · Report {noun} {', '.join(positions)} in this input.")
+    return checks
+
+
+def _dispute_positions(
+    criterion_id: str, inputs: Sequence[Sequence[CriterionCIStatus]],
+    conflicts: Sequence[ConflictingObservation],
+) -> dict[tuple[str, str], str]:
+    """Prefer the selected requirement, falling back to a remapped test's actual position."""
+    if not conflicts or len(inputs) != 2:
+        return {}
+    disputed = {(item.side, item.test_id) for item in conflicts}
+    positions = {}
+    for side, criteria in zip(("previous", "current"), inputs, strict=True):
+        for row in criteria:
+            for number, test in enumerate(row.tests, 1):
+                key = (side, test.test_id)
+                if key in disputed and (key not in positions or row.criterion_id == criterion_id):
+                    positions[key] = f"{row.criterion_id} #{number}"
+    return positions
+
+
+def _position_disagreement(
+    test: CITestStatus, observations: dict[tuple[str, str], str], *, previous: bool, numbered: bool,
+) -> str | None:
+    """Keep a disputed pass or failure separate from skips, stale and absent results."""
+    side, other = ("previous", "current") if previous else ("current", "previous")
+    if (side, test.test_id) in observations or (test.status == "unknown" and test.run_ids):
+        return "Conflicting results on this commit · Unknown"
+    if position := observations.get((other, test.test_id)):
+        target = f"input {2 if previous else 1}" if numbered else f"the {other} input"
+        return f"See the disagreement in {target} · {position}"
+    return None
 
 
 @validate_call(config={"strict": True, "hide_input_in_errors": True})
@@ -581,11 +664,13 @@ def decision_ci_positions(
     """Show numbered attempts for one matching note without copying test names or source URLs."""
     if isinstance(source, CIStatusComparison):
         inputs = (source.previous_snapshot, source.current_snapshot)
-        conflicts = {item.test_id for item in source.conflicting_observations()}
+        conflicts = _dispute_positions(
+            criterion_id, [s.criteria for s in inputs], source.conflicting_observations(),
+        )
         changes = {row.test_id: row for row in source.test_changes()}
     else:
         inputs = (source,)
-        conflicts, changes = set(), {}
+        conflicts, changes = {}, {}
     current = inputs[-1]
     positions = {
         name: n for n, name in enumerate(current.manifest.expected_tests.get(criterion_id, ()), 1)
@@ -607,6 +692,7 @@ def decision_ci_positions(
         if not row.tests:
             lines.append(f"No tests mapped to {criterion_id}.")
             continue
+        lines.extend(_decision_source_rows(inputs, number, criterion_id))
         attempts = format_attempt_outcomes(
             {t.test_id for t in row.tests}, snapshot.reviewed_head_sha,
             [(run.head_sha, run.outcomes) for run in snapshot.manifest.runs],
@@ -616,8 +702,10 @@ def decision_ci_positions(
             if test.status == "unknown" and not test.run_ids:
                 status = "No result on this commit"
             details = [f"{criterion_id} #{position} · {status}"]
-            if test.test_id in conflicts or (test.status == "unknown" and test.run_ids):
-                details.append("Conflicting results on this commit · Unknown")
+            if dispute := _position_disagreement(
+                test, conflicts, previous=number == 1 and len(inputs) == 2, numbered=True,
+            ):
+                details.append(dispute)
             if number == 1 and len(inputs) == 2:
                 if test.test_id in positions:
                     details.append(
@@ -663,6 +751,54 @@ _Commit = Annotated[str, Field(pattern=EXACT_HEAD_PATTERN)]
 _Outcomes = Annotated[dict[str, Literal["passed", "failed", "skipped"]], Field(max_length=512)]
 
 
+class WorksheetSourceChecks(
+    BaseModel, frozen=True, extra="forbid", strict=True, hide_input_in_errors=True,
+):
+    """Only citation flags, bound to one requirement and the ordered CI inputs."""
+
+    criterion_id: str
+    inputs: tuple[_Digest] | tuple[_Digest, _Digest]
+    reused_source: bool
+    previous_source_warning: bool
+    reused_report: bool
+    archive_check: bool
+    incomplete_history: bool
+    changed_job_result: bool
+    lost_report_rows: _ReportRows = ()
+
+    @classmethod
+    def for_requirement(
+        cls, criterion_id: str, reviews: Sequence[RequirementReview], *digests: str,
+    ) -> WorksheetSourceChecks:
+        relevant = [row for row in reviews if row.criterion_id == criterion_id]
+        if len(relevant) != 1:
+            raise ValueError("Choose one confirmed requirement for source checks.")
+        row = relevant[0]
+        return cls(
+            criterion_id=criterion_id, inputs=digests,
+            reused_source=row.reused_source, reused_report=row.reused_report,
+            previous_source_warning=row.previous_source_warning,
+            archive_check=row.archive_check, incomplete_history=row.incomplete_history,
+            changed_job_result=row.changed_job_result, lost_report_rows=row.lost_report_rows,
+        )
+
+    def reminders(self) -> list[str]:
+        checks = []
+        if self.reused_source:
+            checks.append(
+                "Repeated source or conflicting citation · Verify the original jobs and commits."
+            )
+        if self.reused_report:
+            checks.append("Identical report bytes · Check the original jobs separately.")
+        if self.archive_check:
+            checks.append("ZIP source warning · Check the original archive and producing job.")
+        if self.incomplete_history:
+            checks.append("Incomplete attempt history · Check missing or unconfirmed attempts.")
+        if self.changed_job_result:
+            checks.append("Changed job result · Compare both reports for the same job.")
+        return checks
+
+
 class WorksheetCautions(
     BaseModel, frozen=True, extra="forbid", strict=True, hide_input_in_errors=True,
 ):
@@ -702,6 +838,7 @@ def worksheet_ci_rechecks(
     *, report_fingerprints: ReportFingerprints | None = None,
     attempts: WorksheetReports | None = None,
     cautions: WorksheetCautions | None = None,
+    sources: WorksheetSourceChecks | None = None,
 ) -> str:
     """Keep report positions distinct from effective results. Never copy run or test IDs."""
     if attempts and attempts.reports.keys() != {digest for digest, _ in inputs}:
@@ -725,16 +862,27 @@ def worksheet_ci_rechecks(
         if row is None:
             raise ValueError("Choose a confirmed requirement in each input.")
         rows.append(row)
-    conflicts_by_test = {item.test_id for item in conflicts}
+    observations = _dispute_positions(criterion_id, [rows for _, rows in inputs], conflicts)
     missing = {item.test_id: item.missing_retest for item in changes if item.missing_retest}
-    current_tests = {t.test_id for t in rows[-1].tests}
+    current_positions = {t.test_id: i for i, t in enumerate(rows[-1].tests, 1)}
+    previous_tests = {t.test_id for t in rows[0].tests} if len(rows) == 2 else None
     lines = [
         f"CI rechecks · {criterion_id}",
         "Supplied CI. ScopeProof did not run these tests. A pass cannot grant acceptance.",
         "Positions restart in each input. Check the numbered reports and sources separately.",
     ]
+    if sources:
+        if sources.criterion_id != criterion_id or sources.inputs != tuple(d for d, _ in inputs):
+            raise ValueError("Source checks must match the requirement and ordered CI inputs.")
+        lines.extend(sources.reminders())
     for side, (digest, _), row in zip(sides, inputs, rows, strict=True):
         lines.append(f"{side} input SHA-256 · {digest}")
+        if side == "Previous" and sources and sources.lost_report_rows:
+            lines.append(_lost_rows_notice(sources.lost_report_rows))
+        if side == "Previous" and sources and sources.previous_source_warning:
+            lines.append(
+                "Previous input · Check earlier source attribution against the original jobs."
+            )
         outcomes = format_attempt_outcomes(
             {t.test_id for t in row.tests}, attempts.reviewed_head_sha, attempts.reports[digest],
         ) if attempts else {}
@@ -745,8 +893,10 @@ def worksheet_ci_rechecks(
             if test.status == "unknown" and not test.run_ids:
                 status = "No result on this commit"
             details = [f"{side} · {criterion_id} #{position} · {status}"]
-            if test.test_id in conflicts_by_test or (test.status == "unknown" and test.run_ids):
-                details.append("Conflicting results on this commit · Unknown")
+            if dispute := _position_disagreement(
+                test, observations, previous=side == "Previous", numbered=False,
+            ):
+                details.append(dispute)
             # A reported pass can sit alongside a failure on the same commit.
             if zero and side == "Current" and test.status in {"passed", "unknown"}:
                 test_digest = sha256(test.test_id.encode()).hexdigest()
@@ -762,10 +912,17 @@ def worksheet_ci_rechecks(
                 if link in cautions.markers:
                     details.append("Check test markers against the original report.")
             if side == "Previous":
-                if test.test_id not in current_tests:
+                if test.test_id in current_positions:
+                    details.append(
+                        f"Same identifier in current input · {criterion_id} "
+                        f"#{current_positions[test.test_id]}"
+                    )
+                else:
                     details.append("No longer mapped here")
                 if reason := missing.get(test.test_id):
                     details.append(f"Failure without a retest · {reason}")
+            elif previous_tests is not None and test.test_id not in previous_tests:
+                details.append("Newly mapped here")
             lines.append(" · ".join(details))
             if attempts:
                 lines.append(f"  Report rows · {outcomes[test.test_id]}")
@@ -782,14 +939,17 @@ def check_manifest_context(
     )
     if criterion_id is None:
         return snapshot.manifest_sha256, ""
+    rows = manifest_requirement_reviews(
+        bundle, snapshot.manifest, snapshot.criteria, manifest_sha256=snapshot.manifest_sha256,
+    )
     if worksheet:
         return snapshot.manifest_sha256, worksheet_ci_rechecks(
             criterion_id, ((snapshot.manifest_sha256, snapshot.criteria),),
             attempts=WorksheetReports.from_snapshots(snapshot),
+            sources=WorksheetSourceChecks.for_requirement(
+                criterion_id, rows, snapshot.manifest_sha256,
+            ),
         )
-    rows = manifest_requirement_reviews(
-        bundle, snapshot.manifest, snapshot.criteria, manifest_sha256=snapshot.manifest_sha256,
-    )
     row = next((item for item in rows if item.criterion_id == criterion_id), None)
     if row is None:
         raise ValueError("Choose a confirmed requirement from this snapshot.")
@@ -906,6 +1066,7 @@ def _requirement_reviews(
     report_fingerprints: ReportFingerprints | None, manifest_sha256: str,
     archive_checks: frozenset[str],
     previous: Sequence[CriterionCIStatus] = (), prior_manifest: CIStatusManifest | None = None,
+    lost_rows: dict[str, set[int]] | None = None,
 ) -> tuple[RequirementReview, ...]:
     baseline = {row.criterion_id: row for row in previous}
     removed = _removed_mappings(changes)
@@ -1056,8 +1217,10 @@ def _requirement_reviews(
             reported_ci=CI_STATUS_LABELS[result.status],
             test_changes=_test_transitions(baseline[cid], result) if cid in baseline else "",
             next_action=action, incomplete_history=bool(missing),
+            lost_report_rows=tuple(sorted(lost_rows.get(cid, ()))) if lost_rows else (),
             outstanding_verification=required if steps else None,
-            reused_source=bool(repeated), reused_report=bool(identical),
+            reused_source=bool(repeated), previous_source_warning=bool(historical),
+            reused_report=bool(identical),
             archive_check=bool(archive_rows), changed_job_result=cid in job_changes,
             mapping_removed=cid in removed, zero_assertions=cid in zero,
         ))

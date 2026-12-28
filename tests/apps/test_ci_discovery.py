@@ -435,6 +435,108 @@ def test_copy_inspected_attempt_only_on_request_and_always_recheck_tested_commit
         assert not _initial_field(app, "tested commit").value
 
 
+@pytest.mark.parametrize("job", ["", "/job/41"])
+def test_claimed_execution_for_the_inspected_skipped_attempt_stays_a_draft(job):
+    workflow = dict(RUN, conclusion="skipped")
+    runs = discover_runs(public_review(), transport=public_api(
+        "/actions/runs", {"total_count": 1, "workflow_runs": [workflow]},
+    ))
+    inspected = inspect_attempt(public_review(), runs.runs[0], 2, transport=api(
+        ("/pulls/44", PR), ("/actions/runs/77/attempts/2", workflow),
+        ("/actions/runs/77/artifacts", httpx.Response(403)), ("/pulls/44", PR),
+    ))
+    with (
+        patch("apps.web.ci_discovery.discover_runs", return_value=runs),
+        patch("apps.web.ci_discovery.inspect_attempt", return_value=inspected),
+    ):
+        app = AppTest.from_function(_actions_with_results).run()
+        app.button[0].click().run()
+        app.selectbox[0].select(77).run()
+        app.button[1].click().run()
+        xml = b'<testsuite name="ci"><testcase name="export"/></testsuite>'
+        app.file_uploader[0].set_value(("results.xml", xml, "application/xml")).run()
+
+        def mapping():
+            assert not app.exception
+            return next(p for p in app.multiselect if p.label.startswith("Tests for AC-01"))
+
+        picked = mapping().options[:1]
+        mapping().set_value(picked).run()
+        url = "https://github.com/sample/project/actions/runs/77/attempts/"
+        _initial_field(app, "run ID").set_value("77")
+        app.number_input[1].set_value(2)
+        _initial_field(app, "tested commit").set_value(public_review().head_sha)
+        _initial_field(app, "HTTPS attempt URL").set_value(url + "2" + job).run()
+        assert any("reports execution" in m.value and "skipped" in m.value for m in app.error)
+        assert mapping().value == picked
+        assert not any(c.label.startswith("I confirm the tested") for c in app.checkbox)
+        assert not app.get("download_button")
+        app.number_input[1].set_value(1)
+        _initial_field(app, "HTTPS attempt URL").set_value(url + "1" + job).run()
+        assert not app.error and mapping().value == picked
+        confirm, = [c for c in app.checkbox if c.label.startswith("I confirm the tested")]
+        assert not confirm.value and not app.get("download_button")
+
+
+def test_skipped_attempt_cannot_supply_a_copy_shortcut_even_when_the_run_has_a_matching_zip():
+    from hashlib import sha256
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    review = public_review()
+    skipped = dict(RUN, conclusion="skipped")
+    earlier = dict(RUN, run_attempt=1, conclusion="failure")
+    runs = discover_runs(review, transport=public_api(
+        "/actions/runs", {"total_count": 1, "workflow_runs": [skipped]},
+    ))
+    archive = BytesIO()
+    xml = b'<testsuite name="ci"><testcase name="export"/></testsuite>'
+    with ZipFile(archive, "w") as pack:
+        pack.writestr("results.xml", xml)
+    payload = archive.getvalue()
+    entry = {"id": 88, "name": "results", "expired": False, "size_in_bytes": len(payload),
+             "digest": "sha256:" + sha256(payload).hexdigest()}
+
+    def inspect(run):
+        number = run["run_attempt"]
+        return inspect_attempt(review, runs.runs[0], number, transport=api(
+            ("/pulls/44", PR), (f"/actions/runs/77/attempts/{number}", run),
+            ("/actions/runs/77/artifacts", {"total_count": 1, "artifacts": [entry]}),
+            ("/pulls/44", PR),
+        ))
+
+    with (
+        patch("apps.web.ci_discovery.discover_runs", return_value=runs),
+        patch("apps.web.ci_discovery.inspect_attempt", side_effect=[
+            inspect(skipped), inspect(earlier),
+        ]),
+    ):
+        app = AppTest.from_function(_actions_with_results).run()
+        app.button[0].click().run()
+        assert "Latest attempt · skipped" in app.selectbox[0].options[0]
+        app.selectbox[0].select(77).run()
+        app.button[1].click().run()
+        app.file_uploader[0].set_value(("results.xml", xml, "application/xml")).run()
+        assert any("attempt 2 as skipped" in w.value for w in app.warning)
+        assert not any(b.label.startswith("Copy run") for b in app.button)
+        app.file_uploader[0].set_value(("upload.zip", payload, "application/zip")).run()
+        app.selectbox[1].select("results.xml").run()
+        assert not app.exception and not any(b.label.startswith("Copy run") for b in app.button)
+        assert not any("ZIP bytes match" in s.value for s in app.success)
+        assert any("#88" in w.value and "skipped" in w.value for w in app.warning)
+        url = "https://github.com/sample/project/actions/runs/77/attempts/"
+        _initial_field(app, "HTTPS attempt URL").set_value(url + "2").run()
+        assert not any(b.label.startswith("Fill from URL") for b in app.button)
+        _initial_field(app, "HTTPS attempt URL").set_value(url + "1").run()
+        assert any(b.label.startswith("Fill from URL") for b in app.button)
+        app.number_input[0].set_value(1).run()
+        next(b for b in app.button if b.label == "Inspect attempt").click().run()
+        assert not app.exception and not any("as skipped" in w.value for w in app.warning)
+        assert any("Copy run 77 · attempt 1" in b.label for b in app.button)
+        assert not _initial_field(app, "tested commit").value
+        assert not any(c.value for c in app.checkbox if c.label.startswith("I confirm"))
+
+
 def test_zip_suggests_only_live_digest_matches_and_leaves_attempt_unconfirmed():
     from hashlib import sha256
     from io import BytesIO
@@ -573,7 +675,9 @@ def test_test_merge_name_hint_warns_on_matching_zip_without_claiming_tested_comm
     entries = [
         {"id": i, "name": f"results-{token}-2", "size_in_bytes": len(payload), "expired": i == 5,
          "digest": "sha256:" + (sha256(payload).hexdigest() if i == 1 else str(i) * 64)}
-        for i, token in enumerate((merge.upper(), head, merge[:7], merge + "a", merge), 1)
+        for i, token in enumerate(
+            (merge.upper(), head, merge[:7], merge + "a", merge, f"{head}-{merge}"), 1,
+        )
     ]
 
     def inspect(last):
@@ -596,6 +700,7 @@ def test_test_merge_name_hint_warns_on_matching_zip_without_claiming_tested_comm
         grid, = [f.value for f in app.dataframe if "Artifact ID" in f.value]
         assert grid["Name hint"].tolist() == [
             "Test merge SHA", "PR head SHA", "Unknown", "Unknown", "—",
+            "PR head SHA and test merge SHA",
         ]
         app.file_uploader[0].set_value(("upload.zip", payload, "application/zip")).run()
         assert any("#1" in w.value and "test merge SHA" in w.value for w in app.warning)
@@ -606,8 +711,26 @@ def test_test_merge_name_hint_warns_on_matching_zip_without_claiming_tested_comm
         assert not any(b.label.startswith("Copy run 77") for b in app.button)
         assert not _initial_field(app, "tested commit").value
         assert not any(c.value for c in app.checkbox if c.label.startswith("I confirm"))
+
+        def merge_error():
+            return any("matches the inspected test merge" in err.value for err in app.error)
+
+        _initial_field(app, "tested commit").set_value(merge[:7]).run()
+        assert not merge_error()
+        _initial_field(app, "tested commit").set_value(merge).run()
+        assert merge_error() and not _initial_field(app, "run ID").value
+        mode = "Use GitHub job summary for initial"
+        next(c for c in app.checkbox if c.label.startswith(mode)).check().run()
+        url = f"https://github.com/{public_review().repository}/actions/runs/77/attempts/2"
+        summary = (f"PR head tested · {merge}\nAttempt · {url}\n"
+                   f"ZIP SHA-256 · {sha256(payload).hexdigest()}")
+        next(t for t in app.text_area if t.label == "Initial job summary").set_value(summary).run()
+        assert merge_error() and not app.get("download_button")
+        assert not any(c.label.startswith("I confirm the tested") for c in app.checkbox)
         app.button[1].click().run()
         assert not app.exception and not any(merge in t.value for t in app.text)
+        assert not merge_error() and any("tested PR head differs" in err.value for err in app.error)
+        next(c for c in app.checkbox if c.label.startswith(mode)).uncheck().run()
         assert not any("test merge SHA" in w.value for w in app.warning)
         assert any(b.label.startswith("Copy run 77") for b in app.button)
         assert not _initial_field(app, "tested commit").value

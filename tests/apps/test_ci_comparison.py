@@ -197,6 +197,7 @@ def test_worksheet_can_include_only_the_active_ci_positions_without_touching_the
     before = record.read_bytes()
     now = json.loads(current)
     now["runs"][1]["outcomes"]["category_filter"] = "passed"
+    now["runs"][2]["source_url"] = now["runs"][1]["source_url"]
     current = json.dumps(now).encode()
     pair = compare_ci_status(state.bundle, previous, current)
     data = export_ci_continuation(pair).encode()
@@ -230,6 +231,7 @@ def test_worksheet_can_include_only_the_active_ci_positions_without_touching_the
     assert "Conflicting results on this commit · Unknown" in sheet
     assert "Report rows · #1 Other commit (Passed) · #2 Passed · #3 Explicitly skipped" in sheet
     assert "Keep draft" not in sheet
+    assert "Repeated source" in sheet and "https://" not in sheet
     if assistant:
         assert prompt == next(t.value for t in app.code if "untrusted" in t.value)
         assert sha256(current).hexdigest() not in prompt
@@ -2673,6 +2675,116 @@ def test_pending_rerun_uses_baseline_in_disputed_test_details_and_counts(tmp_pat
     check("Baseline")
     next(c for c in app.checkbox if c.label.startswith("Append a rerun")).uncheck().run()
     check("Current")
+
+
+@pytest.mark.parametrize("pair", [False, True])
+def test_pending_rerun_keeps_only_the_saved_zip_warning_in_the_note(tmp_path, monkeypatch, pair):
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from scopeproof_core.reviews.ci_comparison import compare_ci_status
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation
+    from tests.apps.test_ci_preparation import _by_label, _upload, _zip_report
+    from tests.github.test_actions_discovery import _inspect_artifacts
+
+    app, _, state, record, payload = _reference_review(tmp_path, monkeypatch, revoke=pair)
+    before = record.read_bytes()
+    inputs = [payload]
+    if pair:
+        inputs.insert(0, payload + b"\n")
+        comparison = compare_ci_status(state.bundle, *inputs)
+        _upload_resume_file(_resume(app), export_ci_continuation(comparison).encode())
+    else:
+        _by_label(app.toggle, "Prepare CI results").set_value(True).run()
+        _by_label(app.checkbox, "Start from a prepared manifest").check().run()
+        _upload(app, "Prepared CI manifest", "baseline.json", payload)
+    stream = BytesIO()
+    with ZipFile(stream, "w") as archive:
+        archive.writestr("baseline.json", payload)
+    raw = stream.getvalue()
+    digest = sha256(raw).hexdigest()
+    merge = "d" * 40
+    inspected = _inspect_artifacts({
+        "digest": "sha256:" + digest, "size_in_bytes": len(raw), "name": f"private-{merge}",
+    })
+    run = inspected.attempt
+    preview = inspected.model_copy(update={
+        "test_merge_sha": merge, "attempt": run.model_copy(update={
+            "head_sha": state.review.head_sha,
+            "repository": run.repository.model_copy(update={"full_name": state.review.repository}),
+        }),
+    })
+    monkeypatch.setattr(
+        "apps.web.ci_preparation.render_ci_discovery", lambda *args, **kwargs: preview,
+    )
+    _by_label(app.checkbox, "Check saved run reports").check().run()
+    _by_label(app.multiselect, "Runs to check").set_value(["private_job_id"]).run()
+    _reattach_zip_member(app, "private_job_id", raw, "baseline.json")
+    if pair:
+        _by_label(app.checkbox, "Append a rerun").check().run()
+        retry = payload.replace(b"private_job_id", b"new-rerun").replace(b"passed", b"failed")
+        retry = retry.replace(b"private-run", b"new-rerun")
+        _zip_report(app, "New rerun", {"new.json": retry})
+        _by_label(app.selectbox, "New rerun report in ZIP").select("new.json").run()
+    assert not app.exception and any(merge in w.value for w in app.warning)
+    app.button(key="add_final_acceptance_note").click().run()
+    _assert_note_evidence(app, state, inputs)
+    panel = "\n".join(_final_acceptance_panel_text(app))
+    assert "Pending rerun excluded" in panel and merge in panel
+    assert "new-rerun" not in panel and "New rerun ·" not in panel
+    assert "ZIP source for report row 1" in _historical_rechecks(app)["Next action"].item()
+    assert record.read_bytes() == before and app.session_state["review_state"] == state
+
+
+def test_mismatched_saved_artifact_claim_blocks_pending_note_capture(tmp_path, monkeypatch):
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from scopeproof_core.reviews.ci_preparation import prepare_ci_inputs
+    from tests.apps.test_ci_preparation import _by_label, _upload
+    from tests.github.test_actions_discovery import _inspect_artifacts
+    from tests.reviews.test_ci_preparation import _all_mappings, _junit_attempt
+
+    app, _, state, record, _ = _reference_review(tmp_path, monkeypatch, revoke=False)
+    before = record.read_bytes()
+    repo = state.review.repository
+    url = f"https://github.com/{repo}/actions/runs/77/attempts/1"
+    initial = _junit_attempt(state.bundle, 1, '<testcase name="check"/>')
+    initial.reference.source_url = url
+    prepared = prepare_ci_inputs(state.bundle, initial, None, expected_tests=_all_mappings(initial))
+    stream = BytesIO()
+    with ZipFile(stream, "w") as archive:
+        archive.writestr("saved.xml", initial.payload)
+    raw = stream.getvalue()
+    digest = sha256(raw).hexdigest()
+    summary = (
+        f"PR head tested · {state.review.head_sha}\nAttempt · {url}\n"
+        f"ZIP SHA-256 · {digest}\nArtifact ID · 1\n"
+        f"JUnit XML SHA-256 · {sha256(initial.payload).hexdigest()}"
+    )
+    inspected = _inspect_artifacts({"digest": "sha256:" + digest, "size_in_bytes": len(raw) + 1})
+    run = inspected.attempt
+    preview = inspected.model_copy(update={"attempt": run.model_copy(update={
+        "head_sha": state.review.head_sha,
+        "repository": run.repository.model_copy(update={"full_name": repo}),
+    })})
+    monkeypatch.setattr(
+        "apps.web.ci_preparation.render_ci_discovery", lambda *args, **kwargs: preview,
+    )
+    _by_label(app.toggle, "Prepare CI results").set_value(True).run()
+    _by_label(app.checkbox, "Start from a prepared manifest").check().run()
+    _upload(app, "Prepared CI manifest", "saved.json", prepared.initial)
+    _by_label(app.checkbox, "Check saved run reports").check().run()
+    run_id = "77/attempts/1"
+    _by_label(app.multiselect, "Runs to check").set_value([run_id]).run()
+    _reattach_zip_member(app, run_id, raw, "saved.xml")
+    assert "ci_note_snapshot" in app.session_state
+    _by_label(app.checkbox, "Check GitHub job summary for " + run_id).check().run()
+    _by_label(app.text_area, run_id + " job summary").set_value(summary).run()
+    assert not app.exception and any("different ZIP digest or size" in e.value for e in app.error)
+    assert "ci_note_snapshot" not in app.session_state and not _has_download(app)
+    assert not any(field.label == "New rerun results" for field in app.file_uploader)
+    assert record.read_bytes() == before and app.session_state["review_state"] == state
 
 
 @pytest.mark.parametrize("pair", [False, True])
@@ -6269,6 +6381,77 @@ def test_rerun_compares_reattached_archives_in_final_report_order(
     assert not any(notice in w.value for w in app.warning)
     _expired(page)
     assert record.read_bytes() == before and app.session_state["review_state"] == state
+
+
+@pytest.mark.parametrize("fill", [True, False])
+def test_inspected_saved_zip_warning_survives_a_plain_rerun(tmp_path, monkeypatch, downloads, fill):
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from tests.apps.test_ci_preparation import _CONFIRM, _by_label, _upload
+    from tests.github.test_actions_discovery import _inspect_artifacts
+
+    app, _, state, record, original = _reference_review(tmp_path, monkeypatch, revoke=False)
+    before = record.read_bytes()
+
+    def attempt(number):
+        payload = json.loads(original)
+        run = f"77/attempts/{number}"
+        payload["runs"][0].update(
+            run_id=run, source_url=f"https://github.com/{state.review.repository}/actions/runs/{run}",
+        )
+        return json.dumps(payload).encode()
+
+    saved = json.loads(attempt(2))
+    if not fill:
+        saved["runs"].insert(0, json.loads(attempt(1))["runs"][0])
+    stream = BytesIO()
+    with ZipFile(stream, "w") as archive:
+        archive.writestr("private-saved.json", attempt(2))
+    raw = stream.getvalue()
+    digest = sha256(raw).hexdigest()
+    merge = "d" * 40
+    inspected = _inspect_artifacts({
+        "digest": "sha256:" + digest, "size_in_bytes": len(raw), "name": f"private-name-{merge}",
+    })
+    run = inspected.attempt
+    preview = inspected.model_copy(update={"attempt": run.model_copy(update={
+        "head_sha": state.review.head_sha,
+        "repository": run.repository.model_copy(update={"full_name": state.review.repository}),
+    })})
+
+    def discover(bundle, *, widget_suffix):
+        app.session_state["github_attempt"] = (widget_suffix, preview)
+        return preview
+
+    monkeypatch.setattr("apps.web.ci_preparation.render_ci_discovery", discover)
+    _by_label(app.toggle, "Prepare CI results").set_value(True).run()
+    _by_label(app.checkbox, "Start from a prepared manifest").check().run()
+    _upload(app, "Prepared CI manifest", "baseline.json", json.dumps(saved).encode())
+    _by_label(app.checkbox, "Check saved run reports").check().run()
+    _by_label(app.multiselect, "Runs to check").set_value(["77/attempts/2"]).run()
+    _reattach_zip_member(app, "77/attempts/2", raw, "private-saved.json")
+    if fill:
+        _by_label(app.checkbox, "Fill a missing attempt").check().run()
+    label = "Missing attempt" if fill else "New rerun"
+    _upload(app, label + " results", "next.json", attempt(1 if fill else 3))
+    assert not app.error
+    _by_label(app.checkbox, _CONFIRM).check().run()
+    old = downloads[-1]
+    assert merge not in old()
+    preview = preview.model_copy(update={"test_merge_sha": merge})
+    app.run()
+    assert not app.exception and not _by_label(app.checkbox, _CONFIRM).value
+    _expired(old)
+    _by_label(app.checkbox, _CONFIRM).check().run()
+    html = downloads[-1]()
+    assert merge in html and digest in html and "test merge SHA" in html
+    assert "private-name" not in html and "private-saved.json" not in html
+    assert app.button(key="recheck_queue_AC-01")
+    app.button(key="add_final_acceptance_note").click().run()
+    assert not app.exception
+    assert merge in "\n".join(_final_acceptance_panel_text(app))
+    assert app.session_state["review_state"] == state and record.read_bytes() == before
 
 
 def test_reattached_cases_stay_bound_to_saved_inputs_across_a_new_rerun(tmp_path, monkeypatch):

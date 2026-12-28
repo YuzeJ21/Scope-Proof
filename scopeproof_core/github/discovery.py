@@ -117,6 +117,10 @@ class WorkflowRun(_RunMetadata):
     checked_repository_id: _Id | None = Field(default=None, exclude_if=lambda v: v is None)
     checked_head_repository_id: _Id | None = Field(default=None, exclude_if=lambda v: v is None)
 
+    @property
+    def was_skipped(self) -> bool:
+        return (self.conclusion or self.status).casefold() == "skipped"
+
 
 class _RunPage(_Preview):
     total_count: int = Field(ge=0)

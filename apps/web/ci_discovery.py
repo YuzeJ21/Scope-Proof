@@ -444,6 +444,7 @@ def render_ci_discovery(bundle: ReviewBundle, *, widget_suffix: str) -> AttemptP
                 f"{i} · {by_id[i].name or 'Workflow'}"
                 + (f" #{by_id[i].run_number}" if by_id[i].run_number else "")
                 + f" · {by_id[i].run_attempt} attempt(s)"
+                + f" · Latest attempt · {by_id[i].conclusion or by_id[i].status}"
             ),
         )
         if selected is None:
@@ -509,11 +510,14 @@ def _render_artifacts(preview: AttemptPreview) -> None:
         if not item.expired and item.sha256:
             others = [ref for ref in by_digest[item.sha256] if ref != label]
             digest = "Same as " + ", ".join(others) if others else "Available"
+        head = item.mentions_commit(preview.attempt.head_sha)
+        merge = item.mentions_commit(preview.test_merge_sha)
         rows.append({
             "Artifact ID": label, "Name": item.name, "Name hint": (
                 "—" if item.expired else
-                "Test merge SHA" if item.mentions_commit(preview.test_merge_sha) else
-                "PR head SHA" if item.mentions_commit(preview.attempt.head_sha) else
+                "PR head SHA and test merge SHA" if head and merge else
+                "Test merge SHA" if merge else
+                "PR head SHA" if head else
                 _artifact_hint(item.junit_attempt_hint, preview.attempt)
             ),
             "ZIP size check": size, "Reported bytes": str(item.size_in_bytes),
@@ -542,6 +546,12 @@ def _render_attempt(preview: AttemptPreview) -> None:
     st.link_button("Open attempt on GitHub", url)
     st.code(url, language=None, wrap_lines=True)
     st.text(f"Run {run.id} · attempt {run.run_attempt} · {run.conclusion or run.status}")
+    if run.was_skipped:
+        st.warning(
+            f"GitHub marked run {run.id}, attempt {run.run_attempt} as skipped. "
+            "Files listed for the run may come from another attempt. "
+            "Inspect the producing job before entering a report source."
+        )
     st.caption(f"Attempt checked {preview.retrieved_at.isoformat(timespec='seconds')}")
     details = []
     if run.workflow_id:

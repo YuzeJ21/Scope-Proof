@@ -60,11 +60,13 @@ from scopeproof_core.importers.junit import (
 )
 from scopeproof_core.reporting.ci_comparison import (
     WorksheetReports,
+    WorksheetSourceChecks,
     check_ci_text,
     check_manifest_context,
     decision_ci_positions,
     export_ci_comparison_html,
     note_result_warnings,
+    requirement_reviews,
     worksheet_ci_rechecks,
 )
 from scopeproof_core.reporting.ci_snapshot import (
@@ -425,10 +427,8 @@ def _read_idea_reply(source: str, expected: str | None) -> str:
 
 
 def _plan_ideas(
-    plan: VerificationPlan, state: ReviewState, reviewer: str, raw: str | None,
-    worksheet: int | None, digests: tuple[str, ...],
+    plan: VerificationPlan, context: str, raw: str | None, worksheet: int | None,
 ) -> str:
-    context = json.dumps(["cli", JsonReviewStore.state_fingerprint(state), reviewer, *digests])
     if worksheet is not None:
         if raw is None:
             raise ValueError("--worksheet requires --idea-reply.")
@@ -443,13 +443,18 @@ def _plan_ideas(
         return plan.text() + "\n\nNo ideas proposed. Use the confirmed wording and check above."
     guidance = request.unquoted_guidance(ideas)
     manual = []
-    for check in request.manual_checks(ideas):
+    alternatives = request.other_focus_checks(ideas)
+    for check in (*request.manual_checks(ideas), *alternatives):
+        if alternatives and check == alternatives[0]:
+            manual.append("Other checks for quoted wording")
         flags = f"--focus {check.focus}"
         if check.limit_number:
             flags += f" --limit-number {check.limit_number}"
         elif check.focus != "boundary":
             flags += f" --sentence-number {check.number}"
-        manual.append(f"Sentence {check.number} · {flags}")
+        manual.append(
+            f"Sentence {check.number} · {flags} --expected-check-context {request.context}"
+        )
     if manual:
         manual = ["", "For a separate manual check, replace --idea-reply FILE with", *manual]
     return "\n".join([
@@ -508,6 +513,10 @@ def _plan_ci(bundle: ReviewBundle, args: argparse.Namespace) -> tuple[tuple[str,
             attempts=WorksheetReports.from_snapshots(
                 comparison.previous_snapshot, comparison.current_snapshot,
             ),
+            sources=WorksheetSourceChecks.for_requirement(
+                args.criterion, requirement_reviews(comparison),
+                comparison.previous_sha256, comparison.current_sha256,
+            ),
         )
     else:
         text = check_ci_text(comparison, args.criterion) if display else ""
@@ -515,6 +524,8 @@ def _plan_ci(bundle: ReviewBundle, args: argparse.Namespace) -> tuple[tuple[str,
 
 
 def _plan_check(args: argparse.Namespace) -> int:
+    if args.expected_check_context is not None and args.focus is None:
+        raise ValueError("--expected-check-context requires --focus.")
     if args.limit_number is not None and args.focus != "boundary":
         raise ValueError("--limit-number requires --focus boundary.")
     if args.sentence_number is not None and args.focus not in SENTENCE_FOCUSES:
@@ -545,7 +556,18 @@ def _plan_check(args: argparse.Namespace) -> int:
         if plan is None:
             raise ValueError("Choose an open criterion in a confirmed, complete current review.")
         digests, ci_text = _plan_ci(state.bundle, args)
+        if with_ideas or args.focus is not None:
+            context = json.dumps([
+                "cli", JsonReviewStore.state_fingerprint(state), args.reviewer.strip(), *digests,
+            ])
         if args.focus is not None:
+            binding = IdeaRequest.check_context(plan, context)
+            if args.expected_check_context is not None and args.expected_check_context != binding:
+                raise ValueError(
+                    "This choice belongs to a different check. Preview the current requirement, "
+                    "reviewer and CI inputs again."
+                )
+            pin = f"--expected-check-context {binding}"
             output = manual_worksheet(
                 plan, args.focus, limit_number=args.limit_number,
                 sentence_number=args.sentence_number,
@@ -553,17 +575,16 @@ def _plan_check(args: argparse.Namespace) -> int:
             if args.sentence_number is None and (
                 choices := sentence_choices(plan.requirement, args.focus)
             ):
-                output += f"\n\nChoose one {args.focus} with --sentence-number N\n" + "\n".join(
-                    f"{n} · {sentence}" for n, (sentence, _) in choices.items()
-                )
+                output += f"\n\nChoose one {args.focus} with --sentence-number N {pin}\n"
+                output += "\n".join(f"{n} · {s}" for n, (s, _) in choices.items())
             if args.focus == "boundary" and args.limit_number is None:
                 options = boundary_choices(plan.requirement)
                 if options:
-                    output += "\n\nChoose one limit with --limit-number N\n" + "\n".join(
+                    output += f"\n\nChoose one limit with --limit-number N {pin}\n" + "\n".join(
                         f"{n} · {sentence}" for n, (sentence, _) in enumerate(options, 1)
                     )
         elif with_ideas:
-            output = _plan_ideas(plan, state, args.reviewer.strip(), raw, args.worksheet, digests)
+            output = _plan_ideas(plan, context, raw, args.worksheet)
         else:
             output = plan.text()
         if ci_text:
@@ -1518,6 +1539,10 @@ def _parser() -> argparse.ArgumentParser:
         help="Add input hashes and mapped result positions to a local worksheet only.",
     )
     plan.add_argument("--reviewer", default="", help="Local identity for test ideas")
+    plan.add_argument(
+        "--expected-check-context", metavar="SHA256",
+        help="Use --focus only with the previewed review, criterion, reviewer and CI inputs.",
+    )
     ideas = plan.add_mutually_exclusive_group()
     ideas.add_argument(
         "--focus", choices=WORKSHEET_FOCUSES,

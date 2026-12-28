@@ -217,6 +217,10 @@ with `scopeproof plan-check REVIEW_ID --criterion AC-01 --focus repeat`.
 When separate sentences specify different count limits, **Choose a limit to
 check** prepares cases for one sentence. Offline, use `--focus boundary`
 to see the numbered choices and add `--limit-number 2` to select the second.
+For a numbered choice or a manual shortcut from an assistant preview, keep
+`--expected-check-context` and its value in the copied command. This prevents
+a reordered list from selecting a different rule. If the saved review,
+criterion, reviewer or CI inputs change, preview the choices again.
 For a rate such as “Allow at most 3 requests per minute per user”, choose
 **Rate** and **Choose a rate to check**. Use a simulated clock and synthetic
 counters. Plan independent counts of 2, 3 and 4 in one window, then compare
@@ -293,8 +297,10 @@ reminder appears. Changing reviewer, requirement or CI context clears the panel.
 Under **Prepare a test worksheet**, select one question to copy proposed
 cases with the exact requirement, revision and reviewed commit. A **Manual**
 option beside a sentence number opens a separate check for a recognized
-condition, prohibition, count limit or rate outside the assistant’s quotes. The CLI
-preview lists equivalent flags. Use them in place of `--idea-reply FILE`
+condition, prohibition, count limit or rate outside the assistant’s quotes.
+**Also check** offers another focus for a rule already quoted. For example,
+a repetition question about “Never retry” still leaves a prohibition check.
+The CLI preview lists equivalent flags under **Other checks for quoted wording**. Use them in place of `--idea-reply FILE`
 and keep the same review fingerprint. For other cases, select
 **Choose my own focus**. The reply stays open
 while you prepare a worksheet from the full requirement. A valid reply
@@ -315,7 +321,12 @@ rerun first. Offline, add `--include-ci-rechecks` with `--focus` or
 test position refers to the requirement in the input identified by its hash.
 Report rows restart at 1 for each input. A pass can appear beside an
 explicit skip or a row with no result. Check those rows in the original
-reports before relying on the pass. When original JUnit reports are open
+reports before relying on the pass. The checklist flags repeated sources,
+missing or unconfirmed attempts and changed results for the same job.
+A source warning unique to the previous input appears under its hash.
+When original reports are attached, it can also flag identical report
+bytes and ZIP source warnings. Reopening a manifest alone cannot recreate
+those file checks. When original JUnit reports are open
 in the workbench, the checklist flags current test positions with wording
 or source marker warnings. These session checks expire when the reports
 are removed. The checklist omits run IDs, test
@@ -334,6 +345,10 @@ The CLI validates the entire reply before showing numbered questions beside
 the plan. For conditions such as “only if” or “unless”, quote the whole
 sentence so a restriction stays with its action. If it exceeds the 160-character
 quote limit, use a manual worksheet for that check.
+Keep timing restrictions such as “only before approval” with the action.
+For a single clear boundary, choose the condition sentence to compare the
+action immediately before, at and immediately after the event. Specify how
+to order simultaneous events and record any uncertainty.
 Add `--worksheet 2` to the reply command to print just the worksheet
 for question 2. To protect the selection against reordering, copy the
 `--worksheet N --expected-reply-sha256` options and hash from the preview,
@@ -1281,12 +1296,20 @@ downloading. If several live artifacts share a ZIP digest, compare their job
 summaries before counting separate executions. When you upload that ZIP,
 the matching artifact IDs and warning follow the confirmed input into the
 decision draft and HTML handoff. The name alone cannot assign an attempt. These checks are available when adding a rerun or filling a missing
-attempt in a saved comparison. With a JUnit report selected, inspect the matching
+attempt in a saved comparison. Reattach an older ZIP under **Check saved run
+reports** to compare it with the inspected listing even if the new report
+is a plain file. A changed warning requires confirmation again.
+With a JUnit report selected, inspect the matching
 attempt and use **Copy run** to fill in its run ID, attempt number and URL for the
 initial results or rerun. This clears the tested commit field. Verify the checkout
 used by that attempt before entering the SHA. The attempt view does not download archives, authenticate
 the supplied files, or infer the tested commit. If GitHub is unavailable, use local
 files with their original source references. A changed PR requires a new review.
+If the inspected attempt is marked skipped, the run’s artifacts may belong
+to another attempt. ScopeProof pauses both copy shortcuts for that attempt.
+A new report claiming a pass or failure for the exact skipped attempt cannot
+be confirmed during that inspection. JUnit mappings stay editable while you
+locate the producing job and check the report against its source.
 
 For a local JUnit report, paste the exact GitHub Actions attempt URL from the
 job summary and select **Fill from URL**. This copies only the run ID and attempt
@@ -1694,7 +1717,10 @@ After a match, choose **Inspect historical CI positions** in the workbench.
 Offline, add `--criterion AC-01` to `check-ci-note` with the event number and
 saved-state fingerprint. Keep `--history-position` for a retained revision.
 The view lists each mapped position and its results in report order, including
-skips alongside passes. For two inputs, follow the same identifier to its
+skips alongside passes. Source and attempt history warnings identify the
+report rows that supplied results for this requirement in each input.
+An earlier warning stays beside the earlier file even if a later report
+fills the gap. For two inputs, follow the same identifier to its
 position in the second file. An equal position alone cannot establish a
 retest. Test names and run URLs stay out of this view.
 

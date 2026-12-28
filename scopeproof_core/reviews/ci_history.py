@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import unquote, urlsplit
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from scopeproof_core.reviews.ci_status import (
     PREPARED_ACTIONS_JOB_ID,
@@ -442,6 +442,7 @@ class AttemptHistory(BaseModel, frozen=True):
 
 
 class AttemptLoss(BaseModel, frozen=True):
+    previous_row: int = Field(gt=0, strict=True)
     notice: str
     missing_tests: frozenset[str]
     covered_by_current_gap: bool
@@ -470,7 +471,7 @@ def missing_attempt_results(
             )
 
     losses = []
-    for run in previous.runs:
+    for position, run in enumerate(previous.runs, 1):
         if run.head_sha != reviewed_head or not (identity := numbered_attempt(run)):
             continue
         key, number = identity
@@ -487,6 +488,7 @@ def missing_attempt_results(
             }
             if skipped:
                 losses.append(AttemptLoss(
+                    previous_row=position,
                     notice=f"{label} now reports only a skip for {_short_names(skipped)}.",
                     missing_tests=frozenset(skipped), covered_by_current_gap=False,
                 ))
@@ -500,7 +502,7 @@ def missing_attempt_results(
         else:
             notice = f"{label} no longer reports {_short_names(missing)}."
         losses.append(AttemptLoss(
-            notice=notice, missing_tests=frozenset(missing),
+            previous_row=position, notice=notice, missing_tests=frozenset(missing),
             covered_by_current_gap=not results and number <= latest[key],
         ))
     return tuple(losses)

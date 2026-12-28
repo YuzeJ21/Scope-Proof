@@ -17,7 +17,7 @@ from apps.web.ci_comparison import (
     render_unchecked_comparison,
     retire_ci_comparison_download,
 )
-from apps.web.ci_links import PendingSources, ReattachedLinks, render_link_sources
+from apps.web.ci_links import CheckedArchives, PendingSources, ReattachedLinks, render_link_sources
 from apps.web.ci_note import actions_link_column, attempt_outcomes, invalidate_note_evidence
 from apps.web.ci_preparation import (
     ArchiveReview,
@@ -145,7 +145,8 @@ def _append_rerun(
     uploads: list[tuple[BytesIO, bytes]],
     prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None, review_saved: bool,
     *, fill_gap: bool, links: ReattachedLinks, before_note: AbstractContextManager | None = None,
-) -> CIStatusView | None:
+) -> tuple[CIStatusView | None, CheckedArchives | PendingSources]:
+    """Return the confirmed view or a separate source check for the saved baseline."""
     if fill_gap:
         st.markdown("**1 · Supply a missing attempt on the reviewed commit**")
         st.caption("Choose the original report for a missing number in the same workflow run.")
@@ -159,18 +160,18 @@ def _append_rerun(
     archives = ArchiveReview.for_review(bundle, key, discover=prepare_download is not None)
     # Retain only matched uploads. A gap fill can shift every subsequent report row,
     # so compare ZIPs by run ID and let the combined manifest assign positions.
-    archives.selected = links.archives.selected
-    archives.summary_artifacts.extend(links.archives.summary_artifacts)
+    baseline_sources: CheckedArchives | PendingSources = PendingSources()
     try:
+        baseline_sources = archives.recheck_saved(saved, links.archives)
         label = "Missing attempt" if fill_gap else "New rerun"
         choice = read_attempt(label, key + "_new", uploads, archives, bundle)
         if choice is None:
-            return None
+            return None, baseline_sources
         raw, parsed, identity = choice
         mapping_key = key + identity
         mapping = _extend_mapping(bundle, saved, parsed, mapping_key)
         if raw is None:
-            return None
+            return None, baseline_sources
         render_linked_test_source(bundle, mapping_key, [choice], mapping)
         prepared = append_ci_attempt(
             bundle, baseline, raw, expected_tests=mapping, fill_gap=fill_gap,
@@ -181,17 +182,18 @@ def _append_rerun(
             mapping_key += sha256(b"".join(
                 sha256(data).digest() for _, data in links.uploads
             )).hexdigest()
-        return confirm_preparation(
+        confirmed = confirm_preparation(
             bundle, prepared, uploads, mapping_key=mapping_key, prepare_download=prepare_download,
             review_saved=review_saved, archives=archives, attempts=[parsed],
             retained_cases=links.uploaded_cases,
             retained_run_ids=frozenset(run.run_id for run in saved.runs), before_note=before_note,
         )
+        return confirmed, baseline_sources
     except ValidationError:
         st.error("Check the rerun, source fields and new test assignments.")
     except (ValueError, OSError) as error:
         st.error(str(error))
-    return None
+    return None, baseline_sources
 
 
 def render_manifest_rerun(
@@ -238,19 +240,14 @@ def render_manifest_rerun(
         view = CIStatusView.from_manifest(bundle, saved, statuses, digest).awaiting_sources(links)
         _inspect_saved_results(saved, view, bundle.review.head_sha)
         return view
-    baseline = CIStatusView.from_manifest(
-        bundle, saved, statuses, digest, pending_rerun=True, mapping_changes=links.changes,
-        report_fingerprints=links.fingerprints,
-        uploaded_cases=links.uploaded_cases, archives=links.archives,
-    )
-    history = baseline.history
+    gaps = attempt_history_gaps(saved, bundle.review.head_sha)
     baseline_notices = st.container()
-    fill_gap = bool(history.gaps) and st.checkbox(
+    fill_gap = bool(gaps) and st.checkbox(
         "Fill a missing attempt in this manifest", key=key + "_fill",
     )
     if fill_gap:
         key += "_missing"
-    result = _append_rerun(
+    result, sources = _append_rerun(
         bundle, saved, payload, key, [(uploaded, payload)], prepare_download, review_saved,
         fill_gap=fill_gap, links=links,
     )
@@ -258,11 +255,19 @@ def render_manifest_rerun(
         # A confirmed preview owns the history notices, including any resolved gaps.
         # Pending review edits can suspend its downloads and leave only its note binding.
         return result
-    for gap in history.gaps:
+    if isinstance(sources, PendingSources):
+        view = CIStatusView.from_manifest(bundle, saved, statuses, digest).awaiting_sources(sources)
+        _inspect_saved_results(saved, view, bundle.review.head_sha)
+        return view
+    for gap in gaps:
         baseline_notices.warning(f"Incomplete attempt history · {gap}")
     st.caption("Only the supplied baseline is shown until you confirm the new preview.")
     st.session_state["ci_note_origin"] = f"baseline:{digest}"
-    return baseline
+    return CIStatusView.from_manifest(
+        bundle, saved, statuses, digest, pending_rerun=True, mapping_changes=links.changes,
+        report_fingerprints=links.fingerprints,
+        uploaded_cases=links.uploaded_cases, archives=sources,
+    )
 
 
 def _saved_comparison_changed() -> None:
@@ -345,13 +350,15 @@ def render_ci_continuation(
                 key += "_missing"
                 for note in gaps:
                     st.caption(note)
-            extended = _append_rerun(
+            extended, sources = _append_rerun(
                 bundle, comparison.current_manifest, comparison.current_payload, key,
                 [(uploaded, payload)], prepare_download, review_saved,
                 fill_gap=fill_gap, links=links, before_note=before_note,
             )
             if extended is not None:
                 return extended
+            if isinstance(sources, PendingSources):
+                return render_unchecked_comparison(comparison, sources)
             if before_note is not None:
                 with before_note:
                     st.warning(
@@ -364,7 +371,7 @@ def render_ci_continuation(
             return render_ci_result_summary(
                 comparison, comparison.test_changes(), pending_rerun=True,
                 mapping_changes=links.changes, report_fingerprints=links.fingerprints,
-                uploaded_cases=links.uploaded_cases, archives=links.archives,
+                uploaded_cases=links.uploaded_cases, archives=sources,
             )
 
     def require_current_inputs(authoritative: ReviewBundle) -> None:

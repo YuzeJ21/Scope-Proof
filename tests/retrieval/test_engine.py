@@ -228,6 +228,10 @@ def _check_static_gap(path: str, unchanged: bool, expected: EvidenceType) -> Non
 @pytest.mark.parametrize(("path", "text"), [
     ("src/payments/orders_test.py", "assert order_cancelled()"),
     ("pkg/orders_test.go", "func TestCancel(t *testing.T) { order_cancelled() }"),
+    ("cypress/e2e/orders.cy.ts", "expect(event.type).to.eq('order_cancelled')"),
+    ("web/cypress/e2e/admin/orders.cy.tsx", "expect(order_cancelled()).to.be.true"),
+    ("cypress/e2e/checkout.cy.js", "cy.contains('order_cancelled')"),
+    ("cypress/e2e/store.cy.jsx", "expect(result).to.eq('order_cancelled')"),
     ("web/__tests__/orders.ts", "expect(order_cancelled()).toBe(true)"),
     ("web/__tests__/units/orders.jsx", 'it("order_cancelled", runCase)'),
     ("web/__tests__/orders.mjs", "expect(order_cancelled()).toBe(true)"),
@@ -261,6 +265,21 @@ def test_conventional_test_sources_require_a_matching_line(path, text, unchanged
     finding = build_findings(criteria, result.evidence, snapshot.ingestion_state)[0]
     assert finding.status is FindingStatus.PARTIAL and finding.evidence_ids == [item.evidence_id]
     assert finding.missing_evidence == ["Evidence at required level E3"]
+
+
+@pytest.mark.parametrize("path", [
+    "src/orders.cy.ts", "cypress/support/orders.cy.ts", "mycypress/e2e/orders.cy.ts",
+    "cypress/e2e-old/orders.cy.js", "cypress/e2e/orders.cy.ts.bak", "cypress/e2e/.cy.ts",
+    "cypress/e2e/orders.CY.ts", "cypress/e2e/orders.cy.mts", "cypress/e2e/orders.cy.d.ts",
+    "cypress/e2e/orders.cy.ts.snap", "cypress/e2e/orders.cy.ts/fixture.ts",
+    "cypress/e2e/fixtures/orders.cy.ts", "cypress/e2e/__mocks__/orders.cy.ts",
+    "cypress/e2e/support/orders.cy.ts", "docs/cypress/e2e/orders.cy.ts",
+    "cypress/e2e/helpers/orders.cy.ts", "cypress/e2e/mocks/orders.cy.ts",
+    "cypress/e2e/.draft.cy.jsx",
+    "node_modules/shop/cypress/e2e/orders.cy.ts", "cypress/e2e/helper.ts",
+])
+def test_cypress_lookalikes_do_not_fill_static_test_gaps(path):
+    assert classify_changed_path_evidence_type(path) is not EvidenceType.TEST
 
 
 @pytest.mark.parametrize("path", [

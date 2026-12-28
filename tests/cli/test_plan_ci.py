@@ -137,6 +137,182 @@ def test_opt_in_worksheet_rechecks_use_positions_without_identifiers(
     assert before == (record.read_bytes(), pair.read_bytes())
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("outcome", ["skipped", "missing", "stale", "failed"])
+def test_worksheet_keeps_one_sided_conflict_with_its_actual_observations(
+    tmp_path, capsys, reverse, outcome,
+):
+    state, source, *_ = ci_comparison_inputs()
+    record, args = _saved(tmp_path, state)
+    before = record.read_bytes()
+    run = source.runs[-1]
+    test = "category_filter"
+    source.expected_tests = {"AC-01": [test]}
+    run.outcomes = {test: "failed"}
+    source.runs = [run, run.model_copy(update={
+        "run_id": "private_retry", "outcomes": {test: "passed"},
+    })]
+    both = source.model_dump_json().encode()
+    source.runs = [run]
+    if outcome == "stale":
+        source.runs.append(run.model_copy(update={"run_id": "remote", "head_sha": "f" * 40}))
+    run.outcomes = {} if outcome in {"missing", "stale"} else {test: outcome}
+    other = source.model_dump_json().encode()
+    ordered = (other, both) if reverse else (both, other)
+    pair = tmp_path / "pair.json"
+    pair.write_text(export_ci_continuation(compare_ci_status(state.bundle, *ordered)))
+    assert main([*args, "--focus", "repeat", "--include-ci-rechecks",
+                 "--saved-comparison", str(pair)]) == 0
+    section = capsys.readouterr().out.split("CI rechecks · AC-01")[-1]
+    previous, current = section.split("Current input SHA-256")
+    conflict, single = (current, previous) if reverse else (previous, current)
+    message = "Conflicting results on this commit · Unknown"
+    assert message in conflict and "#1 Failed · #2 Passed" in conflict
+    assert (message in single) == (outcome == "failed")
+    if outcome != "failed":
+        side = "current" if reverse else "previous"
+        assert f"See the disagreement in the {side} input" in single
+    assert test not in section and "private_retry" not in section
+    assert record.read_bytes() == before
+
+
+def test_worksheet_tracks_test_identifiers_across_reordering_and_replacement(tmp_path, capsys):
+    state, source, *_ = ci_comparison_inputs()
+    record, args = _saved(tmp_path, state)
+    original = record.read_bytes()
+    source.runs = [source.runs[-1]]
+    before, after = tmp_path / "previous.json", tmp_path / "current.json"
+    for path, names in (
+        (before, ["private_a", "private_b", "private_old"]),
+        (after, ["private_b", "private_a", "private_new"]),
+    ):
+        source.expected_tests = {"AC-01": names}
+        source.runs[0].outcomes = dict.fromkeys(names, "passed")
+        source.runs[0].outcomes["private_a"] = "failed"
+        path.write_bytes(source.model_dump_json().encode())
+    pair = tmp_path / "pair.json"
+    pair.write_text(export_ci_continuation(compare_ci_status(
+        state.bundle, before.read_bytes(), after.read_bytes(),
+    )))
+    flags = [*args, "--focus", "repeat", "--include-ci-rechecks"]
+    assert main([*flags, "--saved-comparison", str(pair)]) == 0
+    copied = capsys.readouterr().out
+    section = copied.split("CI rechecks · AC-01")[-1]
+    assert "Previous · AC-01 #1 · Failed · Same identifier in current input · AC-01 #2" in section
+    assert "Previous · AC-01 #2 · Passed · Same identifier in current input · AC-01 #1" in section
+    assert "Previous · AC-01 #3 · Passed · No longer mapped here" in section
+    assert "Current · AC-01 #3 · Passed · Newly mapped here" in section
+    assert section.count("Newly mapped here") == 1 and "private_" not in section
+    assert "Conflicting results" not in section
+    raw = [*flags, "--manifest", str(after)]
+    assert main([*raw, "--previous-manifest", str(before)]) == 0
+    assert capsys.readouterr().out == copied
+    assert main(raw) == 0
+    single = capsys.readouterr().out
+    assert "Same identifier" not in single and "Newly mapped" not in single
+    assert record.read_bytes() == original
+
+
+def test_worksheet_points_only_to_previous_rows_that_lost_an_observation(tmp_path, capsys):
+    state, source, *_ = ci_comparison_inputs()
+    record, args = _saved(tmp_path, state)
+    original = record.read_bytes()
+    run = source.runs[-1]
+    run.outcomes = {"category_filter": "passed", "row_entitlement": "passed"}
+    source.runs = [run]
+    for n in (1, 2, 3):
+        source.runs.append(run.model_copy(update={
+            "run_id": f"79/attempts/{n}", "source_url": f"https://ci.example.org/private/{n}",
+            "outcomes": dict(run.outcomes),
+        }))
+    before = source.model_dump_json().encode()
+    source.runs[2].outcomes["category_filter"] = "skipped"
+    del source.runs[3].outcomes["category_filter"]
+    after = source.model_dump_json().encode()
+    pair = tmp_path / "review.json"
+    pair.write_text(export_ci_continuation(compare_ci_status(state.bundle, before, after)))
+    flags = ["--focus", "repeat", "--include-ci-rechecks", "--saved-comparison", str(pair)]
+    assert main([*args, *flags]) == 0
+    trace = capsys.readouterr().out.split("CI rechecks · AC-01")[-1]
+    first, second = trace.split("Current input SHA-256")
+    assert "Check previous report rows #3, #4" in first
+    assert "Check previous report" not in second
+    assert "Current · AC-01 #1 · Passed" in second
+    assert all(s not in trace for s in ("category_filter", "79/attempts", "private/"))
+    args[5] = "AC-02"
+    assert main([*args, *flags]) == 0 and "Check previous report" not in capsys.readouterr().out
+    pair.write_text(export_ci_continuation(compare_ci_status(state.bundle, before, before)))
+    args[5] = "AC-01"
+    assert main([*args, *flags]) == 0 and "Check previous report" not in capsys.readouterr().out
+    assert record.read_bytes() == original
+
+
+def test_worksheet_keeps_resolved_source_problems_only_with_the_previous_input(tmp_path, capsys):
+    state, source, *_ = ci_comparison_inputs()
+    record, args = _saved(tmp_path, state)
+    original = record.read_bytes()
+    first = source.runs[-1]
+    first.outcomes = {"category_filter": "passed"}
+    first.run_id = "79/attempts/1"
+    first.source_url = "https://ci.example.org/private/1"
+    second = first.model_copy(update={"run_id": "79/attempts/2"})
+    source.runs = [first, second]
+    before = source.model_dump_json().encode()
+    second.source_url = "https://ci.example.org/private/2"
+    after = source.model_dump_json().encode()
+    pair = tmp_path / "review.json"
+    pair.write_text(export_ci_continuation(compare_ci_status(state.bundle, before, after)))
+    flags = ["--focus", "repeat", "--include-ci-rechecks", "--saved-comparison", str(pair)]
+    assert main([*args, *flags]) == 0
+    text = capsys.readouterr().out.split("CI rechecks · ")[-1]
+    previous, current = text.split("Current input SHA-256")
+    warning = "Previous input · Check earlier source attribution"
+    assert warning in previous.split("Previous input SHA-256")[-1]
+    assert warning not in current and "Repeated source" not in text
+    assert "private" not in text and "79/attempts" not in text
+    args[5] = "AC-02"
+    assert main([*args, *flags]) == 0 and warning not in capsys.readouterr().out
+    assert record.read_bytes() == original
+
+
+def test_worksheet_source_rechecks_follow_the_affected_requirement_and_exact_input(
+    tmp_path, capsys,
+):
+    def update(data):
+        first = data["runs"][1]
+        first.update(
+            run_id="77/attempts/1", source_url="https://ci.example.org/private-report",
+            outcomes={"category_filter": "passed"},
+        )
+        data["runs"] = [first, dict(
+            first, run_id="77/attempts/3", source_url="https://CI.example.org:443/private-report",
+        )]
+
+    record, args, pair, previous, current = _pair(tmp_path, update)
+    original = record.read_bytes(), pair.read_bytes()
+    prior, latest = tmp_path / "prior.json", tmp_path / "latest.json"
+    prior.write_bytes(previous)
+    latest.write_bytes(current)
+    flags = ["--focus", "repeat", "--include-ci-rechecks"]
+    raw = [*args[:-2], "--manifest", str(latest), "--previous-manifest", str(prior)]
+
+    def sheet(inputs):
+        assert main([*inputs, *flags]) == 0
+        return capsys.readouterr().out.split("CI rechecks · ")[-1]
+
+    combined = sheet(args)
+    assert combined == sheet(raw)
+    for section in (combined, sheet(raw[:-2])):
+        assert "Current · AC-01 #1 · Passed" in section
+        assert "Repeated source" in section and "Incomplete attempt history" in section
+        for private in ("77/attempts", "private-report", "https://", "category_filter"):
+            assert private not in section
+    args[5] = "AC-02"
+    other = sheet(args)
+    assert "Repeated source" not in other and "Incomplete attempt history" not in other
+    assert original == (record.read_bytes(), pair.read_bytes())
+
+
 @pytest.mark.parametrize("extra", ["skipped", None])
 def test_worksheet_separates_skips_and_missing_attempts_from_the_effective_result(
     tmp_path, capsys, extra,
@@ -213,10 +389,16 @@ def test_replaced_pair_invalidates_local_ideas_and_never_leaks_into_prompt(tmp_p
     answer = [*args, "--idea-reply", str(reply)]
     assert main(answer) == 0
     assert "Supplied CI for AC-01" in capsys.readouterr().out
+    manual = [*args, "--focus", "repeat", "--expected-check-context", request["context"]]
+    assert main(manual) == 0 and request["context"] not in capsys.readouterr().out
+    other = manual.copy()
+    other[5] = "AC-02"
+    _refused(other, capsys, "different check")
     _refused([*args[:6], *args[8:], "--idea-reply", str(reply)], capsys, "different check")
     bundle = ci_comparison_inputs()[0].bundle
     file.write_text(export_ci_continuation(compare_ci_status(bundle, current, previous)))
     _refused(answer, capsys, "different check")
+    _refused(manual, capsys, "different check")
     assert record.read_bytes() == before
 
 

@@ -8,6 +8,7 @@ from apps.web.ci_comparison import CIStatusView
 from scopeproof_core.reporting.ci_comparison import (
     WorksheetCautions,
     WorksheetReports,
+    WorksheetSourceChecks,
     worksheet_ci_rechecks,
 )
 from scopeproof_core.verification.check_ideas import (
@@ -40,6 +41,9 @@ def _show_worksheet(
         sheet += "\n\n" + worksheet_ci_rechecks(
             plan.criterion_id, tuple((item.digest, item.criteria) for item in view.inputs),
             view.disagreements, view.missing_retests, report_fingerprints=view.report_fingerprints,
+            sources=WorksheetSourceChecks.for_requirement(
+                plan.criterion_id, view.reviews, *(item.digest for item in view.inputs),
+            ),
             cautions=WorksheetCautions(
                 manifest_sha256=view.inputs[-1].digest,
                 wording=frozenset(
@@ -88,16 +92,17 @@ def _manual_plan(plan: VerificationPlan, context: str, view: CIStatusView | None
 
 
 def render_check_ideas(plan: VerificationPlan, context: str, view: CIStatusView | None) -> None:
+    request = IdeaRequest.for_plan(plan, context)
+    if request is None:
+        st.info("This requirement is too long for a single request. Plan from the full wording.")
+        _manual_plan(plan, context, view)
+        return
     if not st.toggle(
         "Explore test ideas with a local AI assistant",
         key=f"check_ideas_{context}_{plan.criterion_id}",
         help="Preview one requirement and copy the request yourself. ScopeProof sends nothing.",
     ):
         _manual_plan(plan, context, view)
-        return
-    request = IdeaRequest.for_plan(plan, context)
-    if request is None:
-        st.info("This requirement is too long for a single request. Use the full check above.")
         return
     st.caption(
         "Inspect the confirmed wording for sensitive details before copying. Use a local "
@@ -110,12 +115,18 @@ def render_check_ideas(plan: VerificationPlan, context: str, view: CIStatusView 
     )
     if not raw.strip():
         return
+    # A changed reply must clear even a manual selection made while correcting it.
+    selection = f"{request.context}_{sha256(raw.encode(errors='surrogatepass')).hexdigest()}"
     try:
         ideas = request.read(raw)
     except ValueError as error:
         st.error(str(error))
+        if st.checkbox(
+            "Plan manually without using this reply", key=f"manual_recovery_{selection}",
+            help="Use only the confirmed requirement. Editing the reply clears this worksheet.",
+        ):
+            _manual_plan(plan, selection, view)
         return
-    selection = f"{request.context}_{sha256(raw.encode()).hexdigest()}"
     if not ideas:
         st.info("No ideas proposed. Choose a focus to plan your own check.")
         _manual_plan(plan, selection, view)
@@ -138,6 +149,15 @@ def render_check_ideas(plan: VerificationPlan, context: str, view: CIStatusView 
         key: f"Manual · Sentence {check.number} · {check.focus.title()}"
         for key, check in manual.items()
     })
+    if alternatives := request.other_focus_checks(ideas):
+        st.caption(
+            "Other checks for quoted wording · A question can quote a rule without testing it. "
+            "Select Also check to plan a separate manual check."
+        )
+        for check in alternatives:
+            key = min(manual, default=0) - 1
+            manual[key] = check
+            choices[key] = f"Also check · Sentence {check.number} · {check.focus.title()}"
     choices[0] = "Choose my own focus"
     position = st.selectbox(
         "Prepare a test worksheet", options=list(choices), index=None,

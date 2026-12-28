@@ -450,6 +450,121 @@ def test_decision_ci_trace_requires_a_pinned_matching_event_and_preserves_attemp
     assert record.read_bytes() == before
 
 
+@pytest.mark.parametrize("retained", [False, True])
+def test_decision_trace_scopes_source_and_attempt_warnings_to_rows_in_their_input(
+    tmp_path, capsys, retained,
+):
+    from scopeproof_core.storage.json_store import JsonReviewStore
+
+    def prepare(previous, current):
+        for path in (previous, current):
+            data = json.loads(path.read_bytes())
+            row = data["runs"][0]
+            data["expected_tests"]["AC-01"].append("private_other")
+            data["runs"] = [
+                dict(row, run_id="private_sibling", outcomes={"private_other": "passed"}),
+            ]
+            for n in ([1, 3] if path == previous else [1, 2, 3]):
+                source = "same" if path == previous else str(n)
+                data["runs"].append(dict(
+                    row, run_id=f"83/attempts/{n}",
+                    source_url=f"https://ci.example.invalid/private/{source}",
+                    outcomes={"private_test": "skipped" if n == 1 else "passed"},
+                ))
+            path.write_text(json.dumps(data))
+
+    args, record, previous, current = _decision_inputs(tmp_path, prepare=prepare)
+    store = JsonReviewStore(record.parent)
+    state = _retain_decision(record) if retained else store.load(record.stem)
+    original = record.read_bytes()
+    base = [
+        *args[:2], str(current), "--previous-manifest", str(previous), *args[2:],
+        "--expected-state-fingerprint", JsonReviewStore.state_fingerprint(state),
+        "--decision-event", "2",
+    ]
+    if retained:
+        base += ["--history-position", "1"]
+    source = "Check source attribution · Report rows #2, #3"
+    history = "Check attempt history · Report rows #2, #3"
+    assert main([*base, "--criterion", "AC-01"]) == 0
+    out = capsys.readouterr().out
+    first, second = out.split("Input 2 of 2")
+    assert source in first and history in first
+    for message in ("Check source attribution", "Check attempt history"):
+        assert message not in second
+    assert not any(token in out for token in ("private", "83/attempts", "https://"))
+    assert original == record.read_bytes()
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_decision_trace_locates_a_lost_final_attempt_despite_an_independent_pass(
+    tmp_path, capsys, retained,
+):
+    from scopeproof_core.storage.json_store import JsonReviewStore
+
+    def prepare(previous, current):
+        data = json.loads(current.read_bytes())
+        independent, = data["runs"]
+        for n in (1, 2):
+            data["runs"].append(dict(
+                independent, run_id=f"83/attempts/{n}",
+                source_url=f"https://ci.example.invalid/private/{n}",
+                outcomes={"private_test": "skipped" if n == 2 else "passed"},
+            ))
+        previous.write_text(json.dumps(data))
+        data["runs"].pop()
+        current.write_text(json.dumps(data))
+
+    args, record, previous, current = _decision_inputs(tmp_path, prepare=prepare)
+    store = JsonReviewStore(record.parent)
+    state = _retain_decision(record) if retained else store.load(record.stem)
+    original = record.read_bytes()
+    assert main([
+        *args[:2], str(current), "--previous-manifest", str(previous), *args[2:],
+        "--decision-event", "2", "--criterion", "AC-01",
+        "--expected-state-fingerprint", store.state_fingerprint(state),
+        *(["--history-position", "1"] if retained else []),
+    ]) == 0
+    trace = capsys.readouterr().out.split("Input 1 of 2")[-1]
+    first, second = trace.split("Input 2 of 2")
+    assert "Check previous report row #3" in first and "#3 Explicitly skipped" in first
+    assert "Check previous report" not in second and trace.count("AC-01 #1 · Passed") == 2
+    assert all(s not in trace for s in ("83/attempts", "https://", "private_"))
+    assert record.read_bytes() == original
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_retained_conflict_points_to_the_input_that_reported_it(tmp_path, capsys, reverse):
+    from scopeproof_core.storage.json_store import JsonReviewStore
+
+    def prepare(previous, current):
+        mixed, skipped = (current, previous) if reverse else (previous, current)
+        data = json.loads(mixed.read_bytes())
+        data["runs"].extend(json.loads(skipped.read_bytes())["runs"])
+        mixed.write_text(json.dumps(data))
+        data = json.loads(skipped.read_bytes())
+        data["runs"][0]["outcomes"]["private_test"] = "skipped"
+        skipped.write_text(json.dumps(data))
+
+    args, record, previous, current = _decision_inputs(tmp_path, prepare=prepare)
+    state = _retain_decision(record)
+    before = record.read_bytes()
+    assert main([
+        *args[:2], str(current), "--previous-manifest", str(previous), *args[2:],
+        "--decision-event", "2", "--history-position", "1", "--criterion", "AC-01",
+        "--expected-state-fingerprint", JsonReviewStore.state_fingerprint(state),
+    ]) == 0
+    trace = capsys.readouterr().out.split("Input 1 of 2")[-1]
+    first, second = trace.split("Input 2 of 2")
+    conflict, skipped = (second, first) if reverse else (first, second)
+    message = "Conflicting results on this commit · Unknown"
+    assert message in conflict
+    assert "AC-01 #1 · Explicitly skipped" in skipped and message not in skipped
+    assert f"See the disagreement in input {2 if reverse else 1}" in skipped
+    assert "private_test" not in trace and "https://" not in trace
+    assert record.read_bytes() == before
+
+
 def test_decision_ci_trace_keeps_removed_failure_separate_from_replacement(tmp_path, capsys):
     from scopeproof_core.storage.json_store import JsonReviewStore
 

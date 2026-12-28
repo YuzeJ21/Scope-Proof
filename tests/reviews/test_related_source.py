@@ -363,14 +363,15 @@ def test_inline_comment_cannot_hide_code_or_supply_a_test_reference(kind):
     ("// order_cancelled", "Test matches only in comments", False),
     ("it('order_cancelled', () => expect(order_cancelled()))", None, False),
 ])
+@pytest.mark.parametrize("path", ["web/orders.spec.ts", "cypress/e2e/orders.cy.ts"])
 def test_test_only_candidate_explains_weak_identifier_without_promoting_it(
-    line, warning, searchable,
+    line, warning, searchable, path,
 ):
     from scopeproof_core.reporting.exporters import export_html, export_markdown
 
     state, snapshot = review(
         "Record order_cancelled",
-        changed("web/orders.spec.ts", line, "expect(orderCancelled());"),
+        changed(path, line, "expect(orderCancelled());"),
     )
     assert [e.excerpt for e in state.bundle.evidence] == [line]
     before = state.model_dump_json()
@@ -1058,8 +1059,17 @@ def test_go_implementation_lookup_requires_a_visible_function_and_keeps_exact_pr
     ("src/a.ts", "function orderCancelled(value: Order): void;"),
     ("src/a.ts", "  orderCancelled(value: Order): void;"),
     ("src/a.tsx", "abstract orderCancelled(value: Order): JSX.Element | null;"),
+    ("src/a.ts", "abstract override orderCancelled(): Promise<Event>[];"),
+    ("src/a.cts", "orderCancelled(): Result<Event, Error>[];"),
     ("src/a.cts", "orderCancelled<T>(value: T): Promise<void>"),
     ("src/a.mts", "interface Events { orderCancelled(): void }"),
+    ("src/a.ts", "interface Events { orderCancelled(handler: () => void): void; }"),
+    ("src/a.ts", "interface Events { orderCancelled(): Promise<Result<Order, Error>>; }"),
+    ("src/a.mts", "orderCancelled<T>(f: (x: T) => void): Result<T, Error> | null;"),
+    ("src/a.cts", "abstract orderCancelled<T extends Models.Order>(o: T): Promise<T>;"),
+    ("src/a.ts", "orderCancelled<T extends Models.Order>(o: T)"),
+    ("src/a.ts", "orderCancelled<T extends >(o: T): T {"),
+    ("src/a.js", "orderCancelled<T extends Models.Order>(o) {"),
     ("src/a.ts", "type Events = { id(): number; orderCancelled(): void; };"),
 ])
 def test_ambient_signatures_never_displace_a_generic_component_body(path, signature):
@@ -1079,6 +1089,12 @@ def test_ambient_signatures_never_displace_a_generic_component_body(path, signat
 @pytest.mark.parametrize("line", [
     "orderCancelled(value: Order): void { emit(value); }",
     "orderCancelled<T>(value: T): Promise<void> { return save(value); }",
+    "orderCancelled(handler: () => void): void { handler(); }",
+    "orderCancelled(): Promise<Result<Order, Error>> { return save(); }",
+    "public async orderCancelled<T extends Models.Order>(o: T): Promise<T> {",
+    "class A { orderCancelled<T extends Event>(fn: (x: T) => void): Result<T, Error> {",
+    "protected orderCancelled<T extends Order, U>(o: T, u: U) {",
+    "interface E { notify(f: () => void): void; } orderCancelled();",
     "orderCancelled(value);",
     "return ready ? orderCancelled() : fallback();",
     "interface Other { other(): void; } orderCancelled();",

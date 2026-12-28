@@ -134,7 +134,8 @@ _CONTRACTION = re.compile(
     r"['\u2019_]t(?![a-z])", re.IGNORECASE,
 )
 _NEGATION_REASON = "Check negation in the test name, requirement or saved examples"
-_ACTION_REASON = "Check opposing actions or states in the test name, requirement or saved examples"
+_ACTION_REASON = "Check opposing actions, states or conditions in the name, rule or saved examples"
+_CONDITION_WORDS = {"if", "when", "whenever"}
 # Exact words only. These contrasts can veto a hint, never add similarity or evidence.
 _ACTION_PAIRS = (
     (
@@ -162,12 +163,16 @@ _ACTION_PAIRS = (
     ({"upload", "uploads", "uploaded", "uploading"},
      {"download", "downloads", "downloaded", "downloading"}),
     ({"inclusive"}, {"exclusive"}),
+    ({"before"}, {"after"}),
+    (_CONDITION_WORDS, {"unless", "except if", "except when", "except whenever"}),
     ({"include", "includes", "included", "including"},
      {"exclude", "excludes", "excluded", "excluding"}),
     ({"show", "shows", "showed", "shown", "showing", "visible"},
      {"hide", "hides", "hid", "hidden", "hiding", "invisible"}),
 )
-_ACTION_WORDS = frozenset().union(*(side for pair in _ACTION_PAIRS for side in pair))
+_ACTION_WORDS = frozenset().union(
+    *(side for pair in _ACTION_PAIRS for side in pair)
+) - _CONDITION_WORDS
 _COMMON = {
     "all", "and", "are", "can", "case", "check", "checks", "current", "does", "for",
     "from", "has", "have", "junit", "must", "only", "pytest", "should", "shows",
@@ -366,6 +371,12 @@ def _features(value: str) -> tuple[frozenset[str], bool, _Numbers, frozenset[str
     # Require adjacent words for session states. "Out of order" alone says
     # nothing about sign-in, and a phrase must never supply a scoring term.
     actions = words & _ACTION_WORDS
+    # "Except when" is one exclusion. Counting "when" separately would make
+    # even an identical title look self-contradictory.
+    actions.update(
+        f"except {word}" if i and parts[i - 1] == "except" else word
+        for i, word in enumerate(parts) if word in _CONDITION_WORDS
+    )
     actions.update(
         f"{verb} {direction}" for verb, direction in pairwise(parts)
         if verb in {"signed", "logged"} and direction in {"in", "out"}
@@ -725,7 +736,7 @@ def assigned_name_cautions(
             if negative != negated:
                 reason = "Check negation in the test name and requirement"
             elif pair := _opposing(verbs | actions):
-                reason = f"Check opposing actions or states in this link · {pair}"
+                reason = f"Check opposing actions, states or conditions in this link · {pair}"
             elif mismatch := _different_options(_link_options(title, title_terms), options):
                 reason = mismatch
             elif conflict := numbers.conflict(claims):

@@ -271,6 +271,46 @@ def test_choose_one_confirmed_limit_without_an_assistant(tmp_path, capsys):
     assert record.read_bytes() == before
 
 
+@pytest.mark.parametrize(("focus", "selector", "first", "second"), [
+    ("boundary", "--limit-number", "Export at most 3 files.", "Import below 10 rows."),
+    ("condition", "--sentence-number", "Send only to managers.", "Save unless locked."),
+])
+def test_copied_manual_shortcuts_refuse_a_different_check(
+    tmp_path, capsys, focus, selector, first, second,
+):
+    state = new_review_state(_fixture(text=f"{first} {second}"))
+    record, args = _saved(tmp_path, state)
+    local = [*args, "--reviewer", "private_reviewer"]
+    assert main([*local, "--idea-request"]) == 0
+    prompt = capsys.readouterr().out
+    assert "--expected-check-context" not in prompt
+    assert JsonReviewStore.state_fingerprint(state) not in prompt
+    request = json.loads(prompt.splitlines()[-1])
+    reply = tmp_path / "ideas.json"
+    reply.write_text(json.dumps({"context": request["context"], "ideas": [
+        {"quote": first[:-1], "focus": focus},
+    ]}))
+    assert main([*local, "--idea-reply", str(reply)]) == 0
+    preview = capsys.readouterr().out
+    shortcut = next(t.split(" · ", 1)[1] for t in preview.splitlines()
+                    if t.startswith("Sentence 2 · --focus"))
+    assert shortcut.startswith(f"--focus {focus} {selector} 2")
+    assert main([*local, *shortcut.split()]) == 0
+    assert second in capsys.readouterr().out
+    assert main([*local, "--focus", focus]) == 0
+    choices = capsys.readouterr().out
+    assert f"{selector} N --expected-check-context {request['context']}" in choices
+    assert shortcut.endswith("--expected-check-context " + request["context"])
+    _refused([*local, *shortcut.split()[-2:]], capsys, "requires --focus")
+    _refused([*args, *shortcut.split()], capsys, "different check")
+    _refused([*local, *shortcut.split()[:-1], "bad"], capsys, "different check")
+    replacement, _ = _saved(tmp_path, new_review_state(_fixture(text=f"{second} {first}")))
+    assert replacement == record
+    before = record.read_bytes()
+    _refused([*local, *shortcut.split()], capsys, "different check")
+    assert record.read_bytes() == before
+
+
 def test_reply_preview_offers_separate_manual_checks_for_overlooked_wording(tmp_path, capsys):
     text = (
         "Retry upload. Export at most 3 files. Import below 10 rows. "
@@ -298,6 +338,33 @@ def test_reply_preview_offers_separate_manual_checks_for_overlooked_wording(tmp_
         assert main([*user, *flags.split()]) == 0
         assert target in capsys.readouterr().out
     _refused([*read, "--worksheet", "2"], capsys, "current assistant reply")
+    assert record.read_bytes() == before
+
+
+def test_preview_offers_checks_for_quoted_rules_with_different_questions(tmp_path, capsys):
+    wording = "Export at most 2 files. Import below 10 rows. Never retry."
+    record, args = _saved(tmp_path, new_review_state(_fixture(text=wording)))
+    before = record.read_bytes()
+    user = [*args, "--reviewer", "private_reviewer"]
+    assert main([*user, "--idea-request"]) == 0
+    request = json.loads(capsys.readouterr().out.splitlines()[-1])
+    path = tmp_path / "reply.json"
+    path.write_text(json.dumps({"context": request["context"], "ideas": [
+        {"quote": "Export at most 2 files", "focus": "boundary"},
+        {"quote": "Import below 10 rows", "focus": "repeat"},
+        {"quote": "Never retry", "focus": "repeat"},
+    ]}))
+    assert main([*user, "--idea-reply", str(path)]) == 0
+    preview = capsys.readouterr().out
+    assert "Outside the selected quotes" not in preview
+    assert "Other checks for quoted wording" in preview and "--limit-number 1" not in preview
+    for flags, expected in (
+        ("--focus boundary --limit-number 2", "Selected limit 2 · Import below 10 rows."),
+        ("--focus prohibition --sentence-number 3", "Selected prohibition · Sentence 3"),
+    ):
+        assert flags in preview
+        assert main([*user, *flags.split()]) == 0
+        assert expected in capsys.readouterr().out
     assert record.read_bytes() == before
 
 

@@ -87,7 +87,17 @@ def test_historical_ci_rechecks_only_the_selected_event_and_releases_the_inputs(
     from scopeproof_core.reviews.ci_continuation import export_ci_continuation
     from tests.cli.test_ci_snapshot_comparison import _decision_inputs, _retain_decision
 
-    _, record, previous, current = _decision_inputs(tmp_path, pair=mode != "single", revoke=True)
+    def prepare(previous, current):
+        if mode == "single":
+            import json
+
+            data = json.loads(current.read_bytes())
+            data["runs"][0]["run_id"] = "77/attempts/2"
+            current.write_text(json.dumps(data))
+
+    _, record, previous, current = _decision_inputs(
+        tmp_path, pair=mode != "single", revoke=True, prepare=prepare,
+    )
     state = _retain_decision(record, active=mode != "single")
     before = record.read_bytes()
     app = inspect(AppTest.from_function(_panel, args=(str(record.parent), record.stem)).run())
@@ -126,6 +136,8 @@ def test_historical_ci_rechecks_only_the_selected_event_and_releases_the_inputs(
     trace, = [c.value for c in app.code if "CI positions · AC-01" in c.value]
     assert "Historical only" in trace and "AC-01 #1 · Passed" in trace
     assert ("Conflicting results on this commit" in trace) == (mode != "single")
+    assert ("Check attempt history · Report row #1" in trace) == (mode == "single")
+    assert "77/attempts" not in trace
     assert "private_test" not in trace and "ci.example" not in trace
     _attach(app, label, b'{"private_bad":"payload"}')
     assert "CI positions · AC-01" not in values(app.code)

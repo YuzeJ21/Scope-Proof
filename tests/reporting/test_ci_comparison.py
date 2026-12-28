@@ -17,6 +17,64 @@ def comparison():
     return result
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_dispute_reference_follows_a_test_to_its_other_requirement(reverse):
+    from scopeproof_core.reporting.ci_comparison import decision_ci_positions, worksheet_ci_rechecks
+
+    state, source, *_ = ci_comparison_inputs()
+    run = source.runs[-1]
+    source.expected_tests = {"AC-01": ["private_test"]}
+    run.outcomes = {"private_test": "skipped"}
+    source.runs = [run]
+    skipped = source.model_dump_json().encode()
+    source.expected_tests = {"AC-02": ["unrelated", "private_test"]}
+    source.runs = [
+        run.model_copy(update={"run_id": outcome, "outcomes": {"private_test": outcome}})
+        for outcome in ("passed", "failed")
+    ]
+    mixed = source.model_dump_json().encode()
+    pair = compare_ci_status(state.bundle, *((mixed, skipped) if reverse else (skipped, mixed)))
+    original = pair.model_dump_json()
+    inputs = tuple(
+        (s.manifest_sha256, s.criteria) for s in (pair.previous_snapshot, pair.current_snapshot)
+    )
+    trace = decision_ci_positions(pair, "AC-01", decision_event=2, historical=True)
+    worksheet = worksheet_ci_rechecks("AC-01", inputs, pair.conflicting_observations())
+    for text, side in (
+        (trace, "input 1" if reverse else "input 2"),
+        (worksheet, "the previous input" if reverse else "the current input"),
+    ):
+        assert f"See the disagreement in {side} · AC-02 #2" in text
+        assert "No tests mapped to AC-01" in text and "Explicitly skipped" in text
+        assert "private_test" not in text and "https://" not in text
+    assert original == pair.model_dump_json()
+
+
+def test_worksheet_checks_bind_the_ordered_inputs_and_omit_private_source_details():
+    from scopeproof_core.reporting.ci_comparison import (
+        WorksheetSourceChecks,
+        requirement_reviews,
+        worksheet_ci_rechecks,
+    )
+    from tests.ci_comparison_fixture import revised_job_inputs
+
+    state, before, after = revised_job_inputs()
+    pair = compare_ci_status(state.bundle, before, after)
+    inputs = tuple(
+        (s.manifest_sha256, s.criteria) for s in (pair.previous_snapshot, pair.current_snapshot)
+    )
+    sources = WorksheetSourceChecks.for_requirement(
+        "AC-03", requirement_reviews(pair), pair.previous_sha256, pair.current_sha256,
+    )
+    text = worksheet_ci_rechecks("AC-03", inputs, sources=sources)
+    assert "Changed job result" in text and "Repeated source" not in text
+    for private in ("csv_header", "job 42", "original ·", "https://"):
+        assert private not in text and private not in sources.model_dump_json()
+    for cid, order in (("AC-01", inputs), ("AC-03", inputs[::-1]), ("AC-03", inputs[1:])):
+        with pytest.raises(ValueError, match="ordered CI inputs"):
+            worksheet_ci_rechecks(cid, order, sources=sources)
+
+
 def test_report_cites_both_contexts_and_unchanged_recorded_gate():
     value = comparison()
     original = value.model_dump(mode="python")
@@ -1432,6 +1490,20 @@ def test_opaque_source_aliases_cannot_hide_repeated_citations():
     assert state.bundle.model_dump_json() == original
 
 
+def test_decision_trace_marks_conflicting_job_sources_using_each_inputs_own_mappings():
+    from scopeproof_core.reporting.ci_comparison import decision_ci_positions
+    from tests.ci_comparison_fixture import job_check_inputs
+
+    state, previous, current, *_ = job_check_inputs()
+    pair = compare_ci_status(state.bundle, previous, current)
+    original = pair.model_dump_json()
+    for criterion, expected in (("AC-01", 0), ("AC-03", 2)):
+        trace = decision_ci_positions(pair, criterion, decision_event=2, historical=True)
+        assert trace.count("Check source attribution · Report row #1") == expected
+        assert "job/42" not in trace and "csv_header" not in trace
+    assert original == pair.model_dump_json()
+
+
 def test_distinct_current_links_retain_prior_source_context_only_where_cited():
     from scopeproof_core.reporting.ci_comparison import requirement_reviews
     from scopeproof_core.reviews.ci_continuation import export_ci_continuation, load_ci_continuation
@@ -1457,6 +1529,7 @@ def test_distinct_current_links_retain_prior_source_context_only_where_cited():
     rows = requirement_reviews(reopened)
     assert [row.criterion_id for row in rows if notice in row.next_action] == ["AC-03"]
     assert not any(row.recheck or row.reused_source for row in rows)
+    assert [row.criterion_id for row in rows if row.previous_source_warning] == ["AC-03"]
     for grouped in (False, True):
         html = export_ci_comparison_html(reopened, group_by_requirement=grouped)
         assert notice in html.split("<details>")[0]
@@ -1467,6 +1540,7 @@ def test_distinct_current_links_retain_prior_source_context_only_where_cited():
     same = compare_ci_status(state.bundle, previous, previous)
     assert notice not in export_ci_comparison_html(same)
     assert any(row.reused_source and row.recheck for row in requirement_reviews(same))
+    assert not any(row.previous_source_warning for row in requirement_reviews(same))
     assert export_ci_continuation(reopened).encode() == saved
     assert state.bundle.model_dump_json() == original
 

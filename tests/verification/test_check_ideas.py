@@ -144,6 +144,18 @@ def test_ideas_need_a_unique_unbroken_phrase(request_plan, wording, fragment, co
     ("Unless the owner confirms, block downloads", "block downloads"),
     ("Allow payments, ONLY  WHEN approved", "Allow payments"),
     ("Notify staff only after confirmation", "Notify staff"),
+    ("Export invoices if approval is recorded", "Export invoices"),
+    ("If the cache expires, reload the dashboard", "reload the dashboard"),
+    ("Notify staff when the import fails", "the import fails"),
+    ("When the token expires, close the session", "close the session"),
+    ("Send a receipt whenever payment clears", "Send a receipt"),
+    ("Retry while the connection is available", "Retry"),
+    ("Pause updates until the reviewer returns", "Pause updates"),
+    ("Export invoices provided that the owner agrees", "Export invoices"),
+    ("Export invoices only before approval", "Export invoices"),
+    ("Keep a copy ONLY UNTIL expiry", "Keep a copy"),
+    ("Send alerts only during business hours", "business hours"),
+    ("Retry only while the network is available", "Retry"),
     ("Export invoices only with manager approval", "Export invoices"),
     ("Export invoices ONLY  FOR approved accounts", "Export invoices"),
     ("Invoices can be signed only by managers", "Invoices can be signed"),
@@ -315,6 +327,39 @@ def test_negative_conditions_do_not_turn_a_required_response_into_a_prohibition(
     with pytest.raises(ValueError, match="complete phrase"):
         read(partial, "recovery")
     assert read(sentence, "recovery")[0].quote == sentence
+
+
+@pytest.mark.parametrize("qualifier,timed", [
+    ("only before approval", True), ("ONLY AFTER approval", True), ("only until expiry", True),
+    ("only during business hours", False), ("only while offline", False),
+    ("only before approval and after submission", False), ("only when signed", False),
+])
+def test_timed_condition_preserves_the_action_and_leaves_the_boundary_open(
+    request_plan, qualifier, timed,
+):
+    from scopeproof_core.verification.check_ideas import check_worksheet, manual_worksheet
+
+    sentence = f"Export invoices {qualifier}."
+    wording = f"View invoices only after publication. {sentence}"
+    plan = request_plan.model_copy(update={"requirement": wording})
+    request = IdeaRequest.for_plan(plan, "local")
+    raw = json.dumps({"context": request.context, "ideas": [
+        {"quote": sentence, "focus": "condition"},
+    ]})
+    assert "only before" in request.prompt() and "only until" in request.prompt()
+    for sheet in (manual_worksheet(plan, "condition", sentence_number=2),
+                  check_worksheet(plan, "local", raw, 1)):
+        assert f"Selected condition · Sentence 2 · {sentence}" in sheet
+        assert sheet.count("Expected result  ____") == (3 if timed else 2)
+        assert sheet.count("Observed result  ____") == (3 if timed else 2)
+        if timed:
+            assert "Case 1 · Immediately before the boundary" in sheet
+            assert "Case 2 · At the boundary" in sheet
+            assert "Case 3 · Immediately after the boundary" in sheet
+            assert "Boundary event or time  ____" in sheet and "No test ran" in sheet
+        else:
+            assert "Condition met" in sheet and "At the boundary" not in sheet
+    assert "At the boundary" not in manual_worksheet(plan, "condition")
 
 
 def test_ambiguous_or_multibyte_quotes_are_checked_before_display(request_plan):
@@ -536,6 +581,10 @@ def test_manual_focus_respects_whole_requirement_and_never_uses_assistant_input(
     ("Retry. Upload no more than 8 files.", "Retry", "sentence 2 (numeric limit)"),
     ("Retry upload. Limit to 10 files.", "Retry upload", "sentence 2 (numeric limit)"),
     ("Upload files. Send above 5 rows.", "Upload files", "sentence 2 (numeric limit)"),
+    ("Review drafts. If approved, save.", "Review drafts", "sentence 2 (condition)"),
+    ("Review drafts. Save when approved.", "Review drafts", "sentence 2 (condition)"),
+    ("Review drafts. Open a what-if chart.", "Review drafts", ""),
+    ("Review drafts. Open a what\u2011if chart.", "Review drafts", ""),
     ("Upload files at most twice.", "Upload files", ""),
     ("Upload at most 10 files.", "Upload", "sentence 1 (numeric limit)"),
     ("Upload at most 10 files.", "at most 10", ""),
@@ -563,6 +612,13 @@ def test_unquoted_checks_locate_only_constraints_outside_this_selection(
 
 @pytest.mark.parametrize("wording,expected", [
     ("Save only after approval.", [(2, "condition", None)]),
+    ("Send an alert if the transfer fails.", [(2, "condition", None)]),
+    ("Send an alert when the transfer fails.", [(2, "condition", None)]),
+    ("Send an alert provided that delivery is enabled.", [(2, "condition", None)]),
+    ("If approved, save.", []),
+    ("Retry when ready if enabled.", []),
+    ("Display the what-if chart.", []),
+    ("Check if the file is ready.", []),
     ("Allow 5 calls per hour per user.", [(2, "rate", None)]),
     ("Transfer at most 3 items.", [(2, "boundary", None)]),
     ("Version 2. Transfer at most 3 items. Save at most 10 rows.",
@@ -589,6 +645,62 @@ def test_manual_shortcuts_come_only_from_unquoted_supported_sentences(
         sheet = check.worksheet(plan)
         assert "Reviewer-selected focus" in sheet and "No test ran" in sheet
         assert "Retry upload. " + wording in sheet and "Repeat ·" not in sheet
+
+
+@pytest.mark.parametrize("sentence,focus,expected", [
+    ("Never retry.", "repeat", ["prohibition"]),
+    ("Never retry.", "prohibition", []),
+    ("Guests cannot delete unless approved.", "permission", ["condition", "prohibition"]),
+    ("Guests cannot delete unless approved.", "condition", ["prohibition"]),
+    ("Save only after approval.", "recovery", ["condition"]),
+    ("Allow 5 calls per minute.", "boundary", ["rate"]),
+    ("Allow 5 calls per minute.", "rate", []),
+    ("Export at most 10 files.", "repeat", ["boundary"]),
+    ("Export at most 10 files.", "boundary", []),
+    ("If the token is not valid, show a warning.", "recovery", []),
+])
+def test_quoted_rule_can_offer_a_distinct_manual_focus_without_claiming_coverage(
+    request_plan, sentence, focus, expected,
+):
+    from scopeproof_core.verification.check_ideas import check_worksheet
+
+    plan = request_plan.model_copy(update={"requirement": "Log events. " + sentence})
+    request = IdeaRequest.for_plan(plan, "local")
+    before = plan.model_dump_json(), request.prompt()
+    raw = json.dumps({"context": request.context, "ideas": [{"quote": sentence, "focus": focus}]})
+    ideas = request.read(raw)
+    assert not request.unquoted_guidance(ideas) and not request.manual_checks(ideas)
+    checks = request.other_focus_checks(ideas)
+    assert [(check.number, check.focus) for check in checks] == [(2, f) for f in expected]
+    sheet = check_worksheet(plan, "local", raw, 1)
+    assert ("Other checks for quoted wording" in sheet) == bool(expected)
+    for check in checks:
+        assert f"Sentence 2 · {check.focus.title()}" in sheet
+        assert "Reviewer-selected focus" in check.worksheet(plan)
+    assert before == (plan.model_dump_json(), request.prompt())
+
+
+def test_other_focus_checks_keep_the_sentence_identity_across_short_or_combined_quotes(
+    request_plan,
+):
+    text = "Guests cannot retry. Save only after review. Allow at most 3 calls per user per hour."
+    plan = request_plan.model_copy(update={"requirement": text})
+    request = IdeaRequest.for_plan(plan, "local")
+
+    def options(*ideas):
+        reply = request.read(json.dumps({"context": request.context, "ideas": [
+            {"quote": quote, "focus": focus} for quote, focus in ideas
+        ]}))
+        return [(c.number, c.focus) for c in request.other_focus_checks(reply)]
+
+    assert options(("cannot retry", "repeat")) == [(1, "prohibition")]
+    assert options((text, "recovery")) == [(1, "prohibition"), (2, "condition"), (3, "rate")]
+    assert options((text, "recovery"), ("Guests cannot retry", "prohibition")) == [
+        (2, "condition"), (3, "rate"),
+    ]
+    assert options(("Save only after review", "repeat"), ("Save only after review", "event")) == [
+        (2, "condition"),
+    ]
 
 
 def test_worksheet_carries_unresolved_checks_without_copying_private_details(request_plan):
