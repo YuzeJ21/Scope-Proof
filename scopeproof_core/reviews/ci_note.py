@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -15,6 +15,9 @@ from scopeproof_core.schemas.models import (
     ReviewState,
     normalized_criteria_sha256,
 )
+
+if TYPE_CHECKING:
+    from scopeproof_core.reviews.history_catalog import DecisionHistoryEntry
 
 _HEADER = "Historical CI inputs · criteria revision "
 _LINKS = "Changed links SHA-256 · "
@@ -279,7 +282,10 @@ def _positions_for_revision(state: ReviewState, revision: int) -> tuple[int, ...
     )
 
 
-def final_decision_label(event: ResolutionEvent, previous: ResolutionEvent | None) -> str:
+def final_decision_label(
+    event: ResolutionEvent | DecisionHistoryEntry,
+    previous: ResolutionEvent | DecisionHistoryEntry | None,
+) -> str:
     """Only the preceding final acceptance in this revision can be revoked."""
     if event.final_acceptance:
         return "acceptance"

@@ -2838,6 +2838,21 @@ To inspect one event, add
 using its original number and the listing's `state_fingerprint`. List again if
 the saved review changes.
 
+To compare snapshots, select **All events** in **Resolution history** and
+choose **Download decision history JSON** at each point. Alternatively save
+the unfiltered output of `scopeproof decision-history REVIEW_ID`. These files
+contain review IDs, dates and comparison details. Inspect them before sharing.
+Choose **Compare two decision histories** or run
+`scopeproof compare-decision-histories A.json B.json` with complete files
+for the same review (up to 1 MiB each). Neither route needs the original store.
+
+Look for intervening revocations even when the last actions match. After the
+first mismatch, inspect both sequences separately. Event numbers follow saved
+order even when clocks disagree. A change in status, retained position or
+derived checks is reported separately for matching events. Open the original
+records to investigate differing fingerprints. These exports cannot establish
+lineage, identify tested commits or restore decisions.
+
 To see which decisions preceded one final action, choose its individual
 **Final acceptance** event in **Resolution history** and select **Download
 final decision brief**. In the CLI use `--decision-event N` with the saved

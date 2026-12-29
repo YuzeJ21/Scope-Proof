@@ -81,3 +81,66 @@ def test_saved_history_download_is_bound_to_filter_note_and_save(tmp_path, monke
     path.write_bytes(before)
     with pytest.raises(DeferredExportUnavailable):
         removed()
+
+
+def test_offline_comparison_surfaces_revocation_and_retires_invalid_replacement(
+    tmp_path, monkeypatch, capsys,
+):
+    from scopeproof_core.cli import main
+    from tests.storage.test_decision_history_files import histories
+
+    storage = tmp_path / "empty"
+    monkeypatch.setenv(WORKBENCH_STORAGE_ENV, str(storage))
+    left, right = histories()
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    a.write_bytes(left)
+    b.write_bytes(right)
+    downloads = _capture_downloads(monkeypatch, "Download history comparison")
+    app = new_app()
+    app.toggle(key="compare_history_files").set_value(True).run()
+    upload = app.file_uploader(key="decision_history_a")
+    upload.set_value(("a.json", left, "application/json")).run()
+    assert not downloads
+    upload = app.file_uploader(key="decision_history_b")
+    upload.set_value(("b.json", right, "application/json")).run()
+    assert not app.exception and not app.session_state["review_state"]
+    assert any("revocation" in row.value and "superseded" in row.value for row in app.text)
+    assert main(["compare-decision-histories", str(a), str(b)]) == 0
+    saved = downloads[-1]
+    assert saved() == capsys.readouterr().out
+    upload = app.file_uploader(key="decision_history_b")
+    upload.set_value(("b.json", b"PRIVATE", "application/json")).run()
+    assert not app.exception and len(downloads) == 1
+    assert all("PRIVATE" not in w.value for w in app.warning)
+    with pytest.raises(DeferredExportUnavailable):
+        saved()
+    assert not list(storage.glob("*.json"))
+
+
+def test_complete_history_download_matches_cli_and_expires_with_filter_and_disk_change(
+    tmp_path, monkeypatch, capsys,
+):
+    from scopeproof_core.cli import main
+
+    monkeypatch.setenv(WORKBENCH_STORAGE_ENV, str(tmp_path))
+    store = JsonReviewStore(tmp_path)
+    state = timeline_state()
+    path = store.save(state)
+    before = path.read_bytes()
+    downloads = _capture_downloads(monkeypatch, "Download decision history JSON")
+    app = _reopen(new_app(), state.review.review_id)
+    assert not app.exception
+    complete = downloads[-1]
+    assert main(["decision-history", state.review.review_id, "--storage-dir", str(tmp_path)]) == 0
+    assert complete() == capsys.readouterr().out
+    assert "PRIVATE" not in complete()
+    _history_filter(app).select("Criterion AC-01").run()
+    with pytest.raises(DeferredExportUnavailable):
+        complete()
+    assert len(downloads) == 1
+    _history_filter(app).select("All events").run()
+    current = downloads[-1]
+    assert current() and path.read_bytes() == before
+    path.unlink()
+    with pytest.raises(DeferredExportUnavailable):
+        current()

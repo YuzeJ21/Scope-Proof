@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from scopeproof_core.gates.evaluator import evaluate_gate, unresolved_changed_file_paths
 from scopeproof_core.gates.validation import (
@@ -28,6 +30,9 @@ from scopeproof_core.schemas.models import (
     RuntimeEvidence,
     normalized_criteria_sha256,
 )
+
+if TYPE_CHECKING:
+    from scopeproof_core.reviews.history_catalog import DecisionHistoryEntry
 
 
 class ResolutionEventStatus(StrEnum):
@@ -241,7 +246,7 @@ def attach_analysis(state: ReviewState, bundle: ReviewBundle) -> ReviewState:
 
 
 def resolution_event_statuses(
-    events: list[ResolutionEvent], active_revision_number: int
+    events: Sequence[ResolutionEvent | DecisionHistoryEntry], active_revision_number: int,
 ) -> list[ResolutionEventStatus]:
     """Classify events without changing their append-only order or gate semantics."""
     latest_by_target: dict[tuple[bool, str | None], int] = {}

@@ -432,6 +432,10 @@ criterion across revisions (including removed IDs), or a specific event number.
 Comparisons still refer to the original history. The read-only
 `decision-history` CLI exposes the same filters across revisions without note
 text and requires a matching saved-state fingerprint for event lookup.
+Compare two complete JSON histories offline with **Compare two decision
+histories** or `compare-decision-histories A.json B.json`. This exposes
+intervening revocations and divergent sequences while keeping changes to
+earlier events’ status and comparison details separate.
 To share one requirement offline, filter a saved review to that ID and choose
 **Download requirement timeline**, or add `--criterion AC-01`,
 `--expected-state-fingerprint SHA256` and `--output decision.html` to

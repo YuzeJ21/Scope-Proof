@@ -12,7 +12,9 @@ from apps.web.deferred_exports import ExportRenderer, _leased_download
 from apps.web.verification_session import offer_question_worksheet
 from scopeproof_core.reporting.final_decision import export_final_decision, final_decision_brief
 from scopeproof_core.reporting.requirement_timeline import export_requirement_timeline
+from scopeproof_core.reviews.history_catalog import build_decision_history
 from scopeproof_core.schemas.models import ReviewBundle, ReviewState, source_text_sha256
+from scopeproof_core.storage.review_handoff import MAX_HANDOFF_BYTES
 from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES
 from scopeproof_core.verification.decision_brief import DecisionBrief, decision_brief
 from scopeproof_core.verification.decision_questions import (
@@ -166,7 +168,25 @@ def render_requirement_timeline(
     state: ReviewState, visible: set[int] | None, reviewer: str, fingerprint: str,
     prepare: Callable[..., Callable[[], str]], review_expired: Event,
 ) -> None:
-    """Only a specific final event or a single requirement can be exported."""
+    """Offer complete JSON or a focused HTML brief, bound to the current saved view."""
+    if visible is None:
+        def complete(current: ReviewState) -> str:
+            catalog = build_decision_history(current, expected_state_fingerprint=fingerprint)
+            raw = catalog.model_dump_json() + "\n"
+            if len(raw.encode()) > MAX_HANDOFF_BYTES:
+                raise ValueError("History exceeds the 1 MiB offline comparison limit.")
+            return raw
+
+        lease = st.session_state["history_file_lease"] = Event()
+        download = prepare(complete, expired_by_review_change=review_expired.is_set)
+        st.download_button(
+            "Download decision history JSON",
+            _leased_download(download, lease, "History expired. Show all events again."),
+            file_name=f"scopeproof-pr-{state.review.pr_number}-decisions.json",
+            mime="application/json", on_click="ignore",
+            help="Compare two complete exports offline. Includes IDs, dates and evidence "
+            "comparisons. Omits reviewer notes. Inspect before sharing. Limit 1 MiB.",
+        )
     events = state.resolution_events
     ids = {
         event.criterion_id for i, event in enumerate(events, 1)

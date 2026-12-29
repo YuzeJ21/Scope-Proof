@@ -165,6 +165,7 @@ from scopeproof_core.storage.atomic_files import (
     rollback_created_file,
 )
 from scopeproof_core.storage.ci_queue import ci_queue
+from scopeproof_core.storage.decision_history_files import compare_decision_histories
 from scopeproof_core.storage.discovery import (
     DISCOVERY_PAGE_SIZE,
     discover_saved_review_page,
@@ -1402,6 +1403,17 @@ def _output_plan(plan: SheetPlan | PrivateReturn, args: argparse.Namespace) -> N
     if destination.suffix.lower() != ".zip":
         raise ValueError("Choose a new .zip file for the selected worksheets.")
     atomic_create_bytes(destination, plan.archive(args.sheet_zip))
+
+
+def _compare_decision_histories(args: argparse.Namespace) -> int:
+    def read(path: str) -> bytes:
+        return _read_bounded_regular_file(
+            Path(path), max_bytes=MAX_HANDOFF_BYTES, label="Decision history",
+        )
+
+    result = compare_decision_histories(read(args.file_a), read(args.file_b))
+    _print_check(result.export().rstrip("\n"))
+    return 0
 
 
 def _compare_handoffs(args: argparse.Namespace) -> int:
@@ -2855,6 +2867,13 @@ def _parser() -> argparse.ArgumentParser:
     files.add_argument("file_a", metavar="A.json")
     files.add_argument("file_b", metavar="B.json")
     files.set_defaults(handler=_compare_handoffs)
+
+    histories = commands.add_parser(
+        "compare-decision-histories", help="Compare complete saved decision histories offline",
+    )
+    histories.add_argument("file_a", metavar="A.json")
+    histories.add_argument("file_b", metavar="B.json")
+    histories.set_defaults(handler=_compare_decision_histories)
 
     handoff = commands.add_parser(
         "handoff", help="Hand off follow-ups across selected local reviews or compare a prior file",
