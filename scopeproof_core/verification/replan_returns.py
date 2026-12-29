@@ -8,7 +8,15 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from scopeproof_core.schemas.models import LocalReviewId, ReviewState
 from scopeproof_core.storage.discovery import DISCOVERY_PAGE_SIZE
-from scopeproof_core.verification.session import MAX_CHECKS, RepeatCheck, read_sheet, replan_session
+from scopeproof_core.verification.interaction_guide import InteractionGuide
+from scopeproof_core.verification.session import (
+    MAX_CHECKS,
+    QuestionRef,
+    RepeatCheck,
+    VerificationSheet,
+    read_sheet,
+    replan_session,
+)
 
 _Number = Annotated[int, Field(gt=0, le=DISCOVERY_PAGE_SIZE)]
 _Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -23,6 +31,28 @@ class ReturnOrigin(_Row):
     batch_sha256: _Digest
 
 
+class RepeatInstructions(_Row):
+    """Only references regenerated from unchanged criteria. Never carry private text."""
+
+    context_sha256: _Digest
+    questions: tuple[QuestionRef, ...] = Field(max_length=MAX_CHECKS)
+    scenarios: tuple[Annotated[str, Field(pattern=r"^AC-\d{2,}\.[1-9][0-9]*$")], ...] = Field(
+        max_length=MAX_CHECKS * 20,
+    )
+    interactions: tuple[InteractionGuide, ...] = Field(max_length=MAX_CHECKS // 2)
+
+    def selected(self, checks: Sequence[str]) -> "RepeatInstructions | None":
+        questions = tuple(q for cid in checks for q in self.questions if q.criterion_id == cid)
+        scenarios = tuple(k for cid in checks for k in self.scenarios if k.startswith(cid + "."))
+        pairs = tuple(p for p in self.interactions if set(p.checks).issubset(checks))
+        if not (questions or scenarios or pairs):
+            return None
+        return RepeatInstructions(
+            context_sha256=self.context_sha256, questions=questions, scenarios=scenarios,
+            interactions=pairs,
+        )
+
+
 class RepeatTarget(_Row):
     file_number: _Number
     earlier_head: str
@@ -34,6 +64,7 @@ class RepeatTarget(_Row):
     matches: tuple[str, ...]
     unfinished_matches: tuple[str, ...]
     other_open: tuple[str, ...]
+    repeatable: RepeatInstructions | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class ReturnOptions(_Row):
@@ -44,9 +75,28 @@ class ReturnOptions(_Row):
     guidance: str = (
         "File numbers follow the earlier sheets in order. Compare each build yourself. "
         "Only matching open checks are proposed. Select changed requirements separately. "
-        "No earlier observations, extra questions, CI or decisions transfer. A supplied "
-        "observation may be incomplete or incorrect. Inspect the original return separately."
+        "Choose instructions again only for matching checks. Interactions need both checks. "
+        "Earlier observations, CI and decisions stay on the earlier build. "
+        "Inspect the original return separately."
     )
+
+    def instructions_for(
+        self, origin: ReturnOrigin, sheet: VerificationSheet,
+    ) -> RepeatInstructions | None:
+        if origin.batch_sha256 == self.batch_sha256:
+            for option in self.options:
+                if (
+                    option.file_number != origin.file_number
+                    or option.target != sheet.context.review_id
+                ):
+                    continue
+                if not option.repeatable:
+                    return None
+                digest = sha256(sheet.context.model_dump_json().encode()).hexdigest()
+                if digest != option.repeatable.context_sha256:
+                    break
+                return option.repeatable.selected(tuple(c.criterion_id for c in sheet.checks))
+        raise ValueError("Review the earlier files and target builds again.")
 
     def select(
         self, pairs: Sequence[tuple[int, str]], choices: Sequence[tuple[str, str]], *,
@@ -109,7 +159,14 @@ def return_options(
                 plan = replan_session(state.bundle, reviewer, raw)
             except ValueError:
                 continue
+            repeatable = RepeatInstructions(
+                context_sha256=sha256(plan.current.model_dump_json().encode()).hexdigest(),
+                questions=plan.repeatable_questions,
+                scenarios=tuple(option.key for option in plan.repeatable_cases),
+                interactions=plan.repeatable_interactions,
+            )
             options.append(RepeatTarget(
+                repeatable=repeatable.selected(plan.matches),
                 file_number=n, earlier_head=plan.previous.head_sha,
                 earlier_revision=plan.previous.revision, target=key,
                 target_head=plan.current.head_sha, target_revision=plan.current.revision,

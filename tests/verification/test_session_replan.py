@@ -275,14 +275,14 @@ def test_changed_wording_missing_id_and_foreign_reviewer_cannot_supply_a_match()
             replan_session(target.bundle, "Local reviewer", json.dumps(document).encode())
 
 
-def paired_return():
+def paired_return(reviewer="Local reviewer"):
     from scopeproof_core.verification.check_ideas import CheckIdea, scenario_guides
     from scopeproof_core.verification.interaction_guide import InteractionGuide
 
     old = scenario_build("a" * 40)
     ids = ("AC-02", "AC-01")
     return filled_sheet(export_session(
-        old.bundle, "Local reviewer", ids, planned_ci=("f" * 64,),
+        old.bundle, reviewer, ids, planned_ci=("f" * 64,),
         guides={"AC-01": (scenario_guides(old.bundle.criteria[0].text)[0],)},
         extras={"AC-02": CheckIdea(quote=old.bundle.criteria[1].text, focus="permission")},
         interaction=InteractionGuide.for_pair(ids, "order"),

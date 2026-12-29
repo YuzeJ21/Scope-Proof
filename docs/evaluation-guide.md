@@ -567,8 +567,17 @@ With the CLI, preview the possible targets using
 `scopeproof handoff NEW_A NEW_B --plan-checks --reviewer QA --from-returns earlier.zip`.
 Then add `--repeat-on 1 NEW_A --repeat-on 2 NEW_B` for the desired pairs.
 Add `--unfinished-only` to limit repeats to matching unfinished checks or use
-`--choose TARGET AC_ID` for each specific check. Preview the plan before
-exporting the new ZIP.
+`--choose TARGET AC_ID` for each specific check.
+
+Look under `repeatable` for earlier question positions, case keys and pairs
+that still match the target. Add `--repeat-instructions NEW_A` for each
+target where you want those instructions again. In the workbench, choose
+**Repeat instructions from file** and inspect the regenerated text before
+downloading. Only selected matching checks qualify. A pair needs both
+members and keeps its original direction even if you reorder the sheet.
+Choose new instructions separately on other worksheets. Preview the
+plan before exporting the new ZIP. Earlier CI files and observations
+stay with their original builds.
 
 Use **Returned verification sheets** to inspect several PRs together.
 Choose up to ten files, up to 512 KiB each. Enter the original reviewer name.

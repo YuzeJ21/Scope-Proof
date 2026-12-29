@@ -71,7 +71,7 @@ from scopeproof_core.verification.handoff_returns import compare_returns, reconc
 from scopeproof_core.verification.interaction_guide import QUESTIONS
 from scopeproof_core.verification.plan import verification_plans
 from scopeproof_core.verification.reassessment import compare_for_rechecks, distinct_recheck_target
-from scopeproof_core.verification.replan_returns import return_options
+from scopeproof_core.verification.replan_returns import ReturnOptions, return_options
 from scopeproof_core.verification.rule_pairs import RuleComparison, RuleSearch, SentencePair
 from scopeproof_core.verification.session import (
     MAX_CHECKS,
@@ -848,16 +848,55 @@ def _worksheet_scenarios(
     return plan.with_scenarios(sources, reviewer, choices)
 
 
+def _repeat_instructions(
+    sources: dict[str, ReviewState], reviewer: str, plan: SheetPlan, menu: ReturnOptions,
+) -> SheetPlan:
+    targets = []
+    for row in plan.sheets:
+        origin = row.from_return
+        if not origin:
+            continue
+        key = row.review_id
+        refs = menu.instructions_for(origin, row.sheet)
+        if not refs:
+            continue
+        if row.interaction or row.scenarios or row.questions:
+            st.caption(f"{key} · Clear new instructions first to choose earlier ones.")
+            continue
+        if len(refs.interactions) > 1:
+            st.caption(f"{key} · Choose one complete pair per worksheet.")
+            continue
+        st.text(f"Earlier file {origin.file_number} · Available for {key}")
+        if refs.scenarios:
+            st.text("Case guides · " + ", ".join(refs.scenarios))
+        if refs.questions:
+            plans = verification_plans(sources[key].bundle)
+            for ref in refs.questions:
+                current = plans[ref.criterion_id]
+                st.text(compare_question(current, ref.resolve(current.requirement)))
+        for guide in refs.interactions:
+            st.text(guide.question)
+        if st.checkbox(
+            f"Repeat instructions from file {origin.file_number} on {key}",
+            key=f"repeat_instructions_{plan.preview_sha256}_{key}",
+            help="Review the full instructions below before downloading. Observations start blank.",
+        ):
+            targets.append(key)
+    return plan.with_return_instructions(sources, reviewer, menu, targets)
+
+
 def _offer_sheets(
     store: JsonReviewStore, sources: dict[str, ReviewState], expected: dict[str, str],
     reviewer: str, plan: SheetPlan,
-    *, batch: str = "",
+    *, batch: str = "", repeat_menu: ReturnOptions | None = None,
 ) -> None:
     try:
         if plan.assignment_sha256 is None and plan.rule is None:
             plan = _worksheet_interactions(sources, reviewer, plan, batch)
             plan = _worksheet_ideas(sources, reviewer, plan, batch)
             plan = _worksheet_scenarios(sources, reviewer, plan, batch)
+            if repeat_menu:
+                plan = _repeat_instructions(sources, reviewer, plan, repeat_menu)
     except ValueError as error:
         st.warning(str(error))
         return
@@ -2188,7 +2227,7 @@ def _replan_returns(
     if reports is None:
         return
     plan = sheet_plan(sources, reviewer, checks, origins=origins, manifests=reports)
-    _offer_sheets(store, sources, expected, reviewer, plan, batch=token)
+    _offer_sheets(store, sources, expected, reviewer, plan, batch=token, repeat_menu=menu)
 
 
 def _inspect_decided_returns(

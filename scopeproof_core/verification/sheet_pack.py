@@ -35,7 +35,7 @@ from scopeproof_core.verification.recovery import (
     RecoverySource,
     recovery_checklist,
 )
-from scopeproof_core.verification.replan_returns import ReturnOrigin
+from scopeproof_core.verification.replan_returns import ReturnOptions, ReturnOrigin
 from scopeproof_core.verification.rule_pairs import RuleComparison, SentencePair
 from scopeproof_core.verification.session import (
     MAX_CHECKS,
@@ -125,6 +125,32 @@ class SheetPlan(_PlanFields):
     @property
     def preview_sha256(self) -> str:
         return sha256(self.model_dump_json(exclude_computed_fields=True).encode()).hexdigest()
+
+    def with_return_instructions(
+        self, sources: Mapping[str, ReviewState], reviewer: str, menu: ReturnOptions,
+        targets: Sequence[str],
+    ) -> SheetPlan:
+        """Keep each opt-in tied to its selected earlier file and fresh worksheet."""
+        if not targets:
+            return self
+        sheets = {s.review_id: s for s in self.sheets}
+        if len(set(targets)) != len(targets) or set(targets) - sheets.keys():
+            raise ValueError("Choose each target once from the replanned worksheets.")
+        questions = {s.review_id: s.questions for s in self.sheets}
+        scenarios = {s.review_id: s.scenarios for s in self.sheets}
+        pairs = {s.review_id: s.interaction for s in self.sheets if s.interaction}
+        for key in targets:
+            row = sheets[key]
+            if not row.from_return or row.interaction or row.scenarios or row.questions:
+                raise ValueError("Choose new or earlier instructions separately for each target.")
+            refs = menu.instructions_for(row.from_return, row.sheet)
+            if not refs or len(refs.interactions) > 1:
+                raise ValueError("Choose eligible checks with at most one interaction per sheet.")
+            questions[key] = refs.questions
+            scenarios[key] = refs.scenarios
+            if refs.interactions:
+                pairs[key] = refs.interactions[0]
+        return self._rebuild(sources, reviewer, questions, scenarios, interactions=pairs)
 
     def with_interactions(
         self, sources: Mapping[str, ReviewState], reviewer: str,

@@ -1481,6 +1481,11 @@ def _handoff(args: argparse.Namespace) -> int:
         or (args.from_returns and not args.repeat_on)
     ):
         raise ValueError("Use --check-together with a new worksheet plan.")
+    if args.repeat_instructions and (
+        not args.repeat_on or args.idea_request is not None or args.preview_scenarios is not None
+        or ((args.batch_ideas or args.idea_reply) and not args.use_question)
+    ):
+        raise ValueError("Choose --repeat-instructions with --repeat-on in the final sheet plan.")
     if args.resume_unfinished and args.from_assignment is None:
         raise ValueError("Use --resume-unfinished with --plan-checks and --from-assignment.")
     if args.from_assignment is not None and (
@@ -1723,6 +1728,10 @@ def _handoff(args: argparse.Namespace) -> int:
                 _print_check(plan.scenario_menu(args.preview_scenarios).model_dump_json(indent=2))
                 return 0
             plan = plan.with_scenarios(sources, args.reviewer, args.scenario)
+            if earlier and args.repeat_instructions:
+                plan = plan.with_return_instructions(
+                    sources, args.reviewer, menu, args.repeat_instructions,
+                )
             _output_plan(plan, args)
         elif args.issue_rewrites:
             search, _ = issue_rewrites(packet, sources, *args.issue_rewrites, args.reviewer or "")
@@ -3101,6 +3110,10 @@ def _parser() -> argparse.ArgumentParser:
     handoff.add_argument(
         "--repeat-on", nargs=2, action="append", default=[], metavar=("FILE_NUMBER", "TARGET"),
         help="Repeat matching checks from this earlier file. Use --choose for changed wording.",
+    )
+    handoff.add_argument(
+        "--repeat-instructions", action="append", default=[], metavar="TARGET",
+        help="Regenerate eligible questions, cases and complete pairs for this --repeat-on target.",
     )
     handoff.add_argument(
         "--unfinished-only", action="store_true",

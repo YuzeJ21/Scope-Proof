@@ -206,8 +206,10 @@ Replan an offline checklist or a multi-PR return ZIP when builds change.
 Pair each earlier file with a selected target. Inspect matches, changed
 wording and closed requirements. Carry only selected current checks into a
 fresh session and leave every observation on the build where it was made.
-For a single sheet, choose earlier questions, case guides and ordered pairs
-again when the confirmed criteria and corresponding open checks still match.
+Choose earlier questions, case guides and ordered pairs again when the
+confirmed criteria and corresponding open checks still match. In a multi-PR
+pack, repeat eligible instructions per target and inspect the new worksheets
+together. A partially selected pair never carries its interaction forward.
 
 Search across eligible loaded files for a symbol or phrase. Compare static
 implementation and test matches, then inspect the first matching line outside

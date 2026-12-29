@@ -2397,3 +2397,45 @@ def test_peer_comparison_never_takes_another_lock_inside_active_review(monkeypat
     app, _, _, _ = _cross_build_inspection(accepted=True)
     assert any("Inbox comparison ·" in w.value for w in app.warning)
     assert not nested
+
+
+def test_rebuild_earlier_instructions_by_file_and_retire_download(monkeypatch):
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.verification.test_replan_returns import earlier_instructions
+
+    store = JsonReviewStore(default_local_review_directory())
+    states, book = earlier_instructions(store)
+    ids = [s.review.review_id for s in states]
+    files = _capture_downloads(monkeypatch, "Download replanned worksheets")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(ids).run()
+    app.file_uploader(key="handoff_sheets").set_value([
+        ("earlier.zip", book.return_zip(), "application/zip"),
+    ]).run()
+    app.text_input(key="handoff_reviewer").set_value("QA").run()
+    app.toggle(key="replan_returns").set_value(True).run()
+    next(m for m in app.multiselect if m.label == "Earlier file and target build").set_value(
+        [0, 1],
+    ).run()
+    second = next(m for m in app.multiselect if m.label.startswith("Fresh checks for file 2"))
+    second.set_value(["AC-01"]).run()
+    assert not app.exception and not files
+    option, = [c for c in app.checkbox if c.label.startswith("Repeat instructions from file")]
+    assert not option.value and "file 1" in option.label
+    option.check().run()
+    assert any("Check AC-02 then AC-01" in t.value for t in app.text)
+    assert any("Optional question" in c.value and "Count 11" in c.value for c in app.code)
+    assert not any("local-run-15" in c.value for c in app.code)
+    assert not files
+    consent = next(c for c in app.checkbox if c.label.startswith("Include the selected wording"))
+    consent.check().run()
+    issued = files[-1]
+    first, other = WorksheetArchive.read(issued()).sheets
+    assert first.checks[0].extra.focus == "permission" and first.checks[1].scenarios
+    assert not first.planned_ci and not other.checks[0].interaction
+    assert not any(row.observation.result for row in first.checks)
+    app.toggle(key="replan_unfinished").set_value(True).run()
+    assert not app.exception
+    with pytest.raises(DeferredExportUnavailable):
+        issued()
+    assert not any(c.value for c in app.checkbox if c.label.startswith("Repeat instructions"))

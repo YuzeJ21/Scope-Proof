@@ -87,3 +87,83 @@ def test_replan_from_earlier_zip_rechecks_scope_and_never_carries_work_forward(t
                               [rows[0].export().encode()])
     assert diff.missing.sheets[0].from_return.file_number == 2
     assert {p: p.read_bytes() for p in store.directory.glob("*.json")} == before
+
+
+def earlier_instructions(store):
+    from tests.verification.test_session_replan import paired_return
+
+    states, original = earlier_batch(store)
+    return states, WorksheetArchive(sheets=(read_sheet(paired_return("QA")), original.sheets[1]))
+
+
+def test_redo_reviewed_instructions_on_selected_builds_only(tmp_path, capsys):
+    from scopeproof_core.verification.sheet_pack import restore_sheet_plan
+
+    store = JsonReviewStore(tmp_path / "reviews")
+    states, book = earlier_instructions(store)
+    first, second = ids = [s.review.review_id for s in states]
+    before = {p: p.read_bytes() for p in store.directory.glob("*.json")}
+    old = tmp_path / "old.zip"
+    old.write_bytes(book.return_zip())
+    args = ["handoff", *ids, "--storage-dir", str(store.directory), "--reviewer", "QA",
+            "--plan-checks", "--from-returns", str(old)]
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    assert all(s not in raw for s in ("Never include", "local-run-15", "Observed a", "Export at"))
+    a, b = json.loads(raw)["options"]
+    assert a["repeatable"]["scenarios"] == ["AC-01.1"] and "repeatable" not in b
+    assert a["repeatable"]["questions"][0]["criterion_id"] == "AC-02"
+    assert a["repeatable"]["interactions"][0]["checks"] == ["AC-02", "AC-01"]
+    one = [*args, "--repeat-on", "1", first]
+    both = [*one, "--repeat-on", "2", second, "--choose", first, "AC-01",
+            "--choose", second, "AC-01", "--choose", first, "AC-02"]
+    assert main(both) == 0
+    plain = json.loads(capsys.readouterr().out)
+    assert all(not s.get("interaction") and not s.get("questions") for s in plain["sheets"])
+    choice = ["--repeat-instructions", first]
+    for invalid in (
+        [*args, *choice], [*both, *choice, *choice], [*both, "--repeat-instructions", second],
+        [*one, *choice, "--check-together", first, "AC-01", "AC-02", "exception"],
+    ):
+        with pytest.raises(SystemExit):
+            main(invalid)
+        assert not capsys.readouterr().out
+    assert main([*one, *choice, "--unfinished-only"]) == 0
+    limited, = json.loads(capsys.readouterr().out)["sheets"]
+    assert limited["scenarios"] == ["AC-01.1"] and limited["criteria"] == ["AC-01"]
+    assert "interaction" not in limited and "questions" not in limited
+    assert main([*both, *choice]) == 0
+    receipt = capsys.readouterr().out
+    assert "Never include" not in receipt and "local-run-15" not in receipt
+    rebuilt = restore_sheet_plan(dict(zip(ids, states, strict=True)), "QA", receipt.encode())
+    assert plain["preview_sha256"] != rebuilt.preview_sha256
+    dest = tmp_path / "fresh.zip"
+    save = ["--sheet-zip", rebuilt.preview_sha256, "--output", str(dest)]
+    with pytest.raises(SystemExit):
+        main([*both, *save])
+    assert not dest.exists()
+    assert main([*both, *choice, *save]) == 0
+    new, other = WorksheetArchive.read(dest.read_bytes()).sheets
+    assert list(new.checks[0].interaction.checks) == ["AC-02", "AC-01"]
+    assert new.checks[0].scenarios and new.checks[1].extra.focus == "permission"
+    assert not new.planned_ci and not other.planned_ci
+    assert not other.checks[0].interaction and not other.checks[0].scenarios
+    assert all(not any(c.observation.model_dump().values()) for c in new.checks + other.checks)
+    assert {p: p.read_bytes() for p in store.directory.glob("*.json")} == before
+
+
+def test_old_instruction_menu_cannot_be_used_after_an_unrelated_requirement_changes(tmp_path):
+    from scopeproof_core.verification.replan_returns import return_options
+    from scopeproof_core.verification.sheet_pack import sheet_plan
+
+    states, book = earlier_instructions(JsonReviewStore(tmp_path / "reviews"))
+    original = states[0]
+    key = original.review.review_id
+    menu = return_options({key: original}, "QA", [book.sheets[0].export().encode()])
+    checks, origins = menu.select([(1, key)], [(key, "AC-01")])
+    changed = scenario_build("b" * 40, second="Change the export filter.")
+    changed.review.review_id = changed.bundle.review.review_id = key
+    sources = {key: changed}
+    plan = sheet_plan(sources, "QA", checks, origins=origins)
+    with pytest.raises(ValueError, match="target builds"):
+        plan.with_return_instructions(sources, "QA", menu, [key])
