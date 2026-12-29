@@ -25,6 +25,9 @@ from scopeproof_core.verification.worksheet_archive import MAX_WORKBOOK_BYTES, W
 from scopeproof_core.verification.worksheet_ci import (
     WorkbookCI,
     WorkbookInputs,
+    WorkbookReruns,
+    WorksheetRerun,
+    compare_workbook_reruns,
     compare_worksheet_rerun,
     inspect_worksheet_ci,
     scan_workbook,
@@ -250,6 +253,10 @@ def _rerun_preview(editor: _Editor, files: tuple[bytes, ...]) -> None:
     except ValueError as error:
         st.warning(str(error))
         return
+    _rerun_details(report, editor.index)
+
+
+def _rerun_details(report: WorksheetRerun, index: int) -> None:
     st.caption(report.guidance)
     st.text(f"Proposed manifest · SHA-256 {report.proposed_sha256}")
     if report.check_sources:
@@ -259,7 +266,7 @@ def _rerun_preview(editor: _Editor, files: tuple[bytes, ...]) -> None:
         )
     for check in report.checks:
         st.text(check.summary())
-    focus = report.checks[editor.index]
+    focus = report.checks[index]
     if focus.proposed_to_assigned:
         st.text(
             f"{focus.criterion_id} · Proposed test → assigned test · " + ", ".join(
@@ -268,12 +275,57 @@ def _rerun_preview(editor: _Editor, files: tuple[bytes, ...]) -> None:
         )
 
 
-def _report_context(editor: _Editor, selection: WorkbookInputs | None) -> None:
+def _batch_reruns(
+    editor: _Editor, inputs: WorkbookInputs | None,
+) -> tuple[bool, WorkbookReruns | None]:
+    book = editor.workbook
+    if not inputs or not book or len(book.sheets) < 2:
+        return False, None
+    uploads = st.file_uploader(
+        "Compare new CI reports across worksheets", type=["json"], accept_multiple_files=True,
+        key=f"reruns_{editor.ci_key}",
+        max_upload_size=(MAX_CI_CONTINUATION_BYTES + 2**20 - 1) // 2**20,
+        help="Optional. Choose one new manifest or continued comparison per affected worksheet.",
+    )
+    if not uploads:
+        return False, None
+    try:
+        if len(uploads) > len(book.sheets):
+            raise ValueError("Choose up to one new report for each worksheet in the ZIP.")
+        check_upload_sizes([f.size for f in uploads], len(book.sheets))
+        result = compare_workbook_reruns(book, inputs, [f.getvalue() for f in uploads])
+    except ValueError as error:
+        st.warning(str(error))
+        st.caption("No reruns compared. Clear these files to compare one worksheet directly.")
+        return True, None
+    st.caption(result.guidance)
+    for title, numbers in (
+        ("No new report", result.without_reruns),
+        ("Missing originals", result.missing_originals),
+        ("No CI planned", result.no_ci_planned),
+    ):
+        if numbers:
+            st.caption(f"{title} · worksheets " + ", ".join(map(str, numbers)))
+    for match in result.matches:
+        ctx = book.sheets[match.sheet_number - 1].context
+        st.text(
+            f"Worksheet {match.sheet_number} · Proposed file {match.file_number} · "
+            f"{ctx.repository} #{ctx.pr_number} · {ctx.head_sha[:12]}"
+        )
+        with st.expander(f"Inspect proposed CI for worksheet {match.sheet_number}"):
+            index = editor.index if match.sheet_number == editor.position + 1 else 0
+            _rerun_details(match.report, index)
+    return True, result
+
+
+def _report_context(
+    editor: _Editor, selection: WorkbookInputs | None, *, batch: bool,
+) -> None:
     sheet = editor.sheet
     if not sheet.planned_ci:
         return
     cid = sheet.checks[editor.index].criterion_id
-    if selection and selection.files[editor.position]:
+    if not batch and selection and selection.files[editor.position]:
         with st.expander("Check for CI changes since assignment"):
             _rerun_preview(editor, selection.files[editor.position])
     with st.expander(f"Inspect original CI for {cid}"):
@@ -328,7 +380,9 @@ def _report_context(editor: _Editor, selection: WorkbookInputs | None) -> None:
                 render_scan(scan, focus=cid, key=f"inspect_zip_{editor.key}")
 
 
-def _worksheet_list(editor: _Editor, ci: WorkbookCI | None = None) -> None:
+def _worksheet_list(
+    editor: _Editor, ci: WorkbookCI | None = None, reruns: WorkbookReruns | None = None,
+) -> None:
     book = editor.updated_archive()
     st.markdown("**Worksheets in this ZIP**")
     groups = shared_references(book.sheets)
@@ -341,6 +395,21 @@ def _worksheet_list(editor: _Editor, ci: WorkbookCI | None = None) -> None:
     if len(groups) > 3:
         st.caption(f"{len(groups)} shared references. Inspect each group in the check list below.")
     hints = {(r.sheet_number, r.criterion_id): r.label() for r in ci.items} if ci else {}
+    updates = {}
+    for match in reruns.matches if reruns else ():
+        for row in match.report.checks:
+            flags = []
+            if row.conflicts or row.assigned_conflicts:
+                flags.append("Rerun conflict")
+            if row.added or row.removed:
+                flags.append("Mapping changed")
+            if row.lost_rows:
+                flags.append("Prior results missing")
+            if row.failed or row.skipped or row.missing or not row.proposed_to_assigned:
+                flags.append("Check proposed results")
+            if row.attempt_gaps or match.report.check_sources:
+                flags.append("Check sources")
+            updates[match.sheet_number, row.criterion_id] = " · ".join(flags) or "Inspect rerun"
     labels = {}
     for n, sheet in enumerate(book.sheets, 1):
         context = sheet.context
@@ -356,6 +425,8 @@ def _worksheet_list(editor: _Editor, ci: WorkbookCI | None = None) -> None:
             suffix = f" · Shared reference group {group_id}" if group_id else ""
             if hint := hints.get((n, check.criterion_id)):
                 suffix += f" · {hint}"
+            if update := updates.get((n, check.criterion_id)):
+                suffix += f" · {update}"
             labels[n - 1, i] = f"File {n} · {check.criterion_id} · {progress}{suffix}"
         if not editor.prepared and n != editor.position + 1 and st.button(
             f"Open worksheet {n}", key=f"switch_{editor.key}_{n}",
@@ -448,7 +519,7 @@ def _case_entry(editor: _Editor, key: str, entry: tuple[int, int, bool]) -> None
         st.rerun()
 
 
-def _edit(editor: _Editor, ci: WorkbookCI | None) -> None:
+def _edit(editor: _Editor, ci: WorkbookCI | None, reruns: WorkbookReruns | None) -> None:
     check = editor.sheet.checks[editor.index]
     st.markdown(f"**Check {editor.index + 1} of {len(editor.sheet.checks)}**")
     st.text(f"{check.criterion_id} · Required {check.required_level.value}")
@@ -529,7 +600,7 @@ def _edit(editor: _Editor, ci: WorkbookCI | None) -> None:
         editor.index = indices[position + 1]
         st.rerun()
     if editor.workbook:
-        _worksheet_list(editor, ci)
+        _worksheet_list(editor, ci, reruns)
     label = "Prepare return ZIP" if editor.workbook else "Prepare return file"
     if st.button(label, key=f"{key}_prepare"):
         try:
@@ -620,11 +691,12 @@ def render_session_capture(bundle: ReviewBundle | None) -> None:
                 "keeps their observations unchanged. Only matching open checks are included."
             )
         reports = _select_reports(editor)
-        _report_context(editor, reports)
+        batch, reruns = _batch_reruns(editor, reports)
+        _report_context(editor, reports, batch=batch)
         if editor.prepared:
             _preview(editor, bundle)
         else:
-            _edit(editor, reports.summary if reports else None)
+            _edit(editor, reports.summary if reports else None, reruns)
         if st.checkbox(
             "Discard this worksheet and its edits", key=f"discard_{editor.key}",
         ) and st.button("Close worksheet", key=f"close_{editor.key}"):

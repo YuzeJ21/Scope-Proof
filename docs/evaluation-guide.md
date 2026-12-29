@@ -818,7 +818,17 @@ exact last assigned file. Inspect conflicting results across all inputs,
 dropped rows, mapping changes, skips and attempt gaps for each check.
 The proposed report stays separate from the assignment and return. In
 the command above, replace `--criterion AC-01` with
-`--compare-rerun updated.json`. For a ZIP also specify `--sheet-number`.
+`--compare-rerun updated.json`. To target one worksheet in a ZIP, also
+specify `--sheet-number`.
+
+For a pack, use **Compare new CI reports across worksheets** or repeat
+`--compare-rerun FILE` without a sheet number. Choose one proposed manifest
+or continued comparison per affected worksheet. Numbers identify uploads
+in the order supplied. **Jump to a worksheet check** flags conflicts,
+lost results and changed mappings. Missing inputs never narrow an ambiguous
+match. Clear the batch and choose a specific worksheet if several reviews
+share a build. A mismatched file prevents the entire rerun preview. The
+original evidence remains available.
 
 To find a missing report, use **Find mapped tests in a report ZIP** or
 add `--candidate-zip artifact.zip` to the command above. Compare the

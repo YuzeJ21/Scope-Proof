@@ -445,3 +445,46 @@ def test_inspect_new_rerun_while_recording_offline_observations(monkeypatch):
     expected = json.loads(worksheet)
     expected["checks"][0]["observation"]["scenario"] = "Do not replace"
     assert json.loads(returns[-1]()) == expected and not app.session_state["review_state"]
+
+
+def test_batch_reruns_follow_navigation_without_entering_the_return(monkeypatch):
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.verification.test_worksheet_ci import pack_reruns
+
+    returns = _capture_downloads(monkeypatch, "Download return ZIP")
+    book, pair, other, first, second = pack_reruns()
+    app = new_app()
+    _open(app, book)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    _field(app, "What did you check?").set_value("Independent draft").run()
+
+    def upload(label, *data):
+        picker = next(u for u in app.file_uploader if u.label == label)
+        picker.set_value([("same.json", d, "application/json") for d in data]).run()
+        assert not app.exception
+
+    upload("Original CI files for this ZIP", other, pair)
+    label = "Compare new CI reports across worksheets"
+    upload(label, second, first)
+    assert any("Worksheet 1 · Proposed file 2" in t.value for t in app.text)
+    assert any("Worksheet 2 · Proposed file 1" in t.value for t in app.text)
+    jump = next(t for t in app.selectbox if t.label == "Jump to a worksheet check")
+    option = next(s for s in jump.options if "File 2" in s and "Rerun conflict" in s)
+    jump.select(option).run()
+    _click(app, "Open selected check")
+    assert not _field(app, "What did you check?").value
+    assert any("Worksheet 2 · Proposed file 1" in t.value for t in app.text)
+    upload(label, first, first)
+    assert any("one new report" in w.value for w in app.warning)
+    assert not any("Proposed file" in t.value for t in app.text)
+    _click(app, "Open worksheet 1")
+    assert _field(app, "What did you check?").value == "Independent draft"
+    upload(label, first, second)
+    _click(app, "Prepare return ZIP")
+    next(w for w in app.checkbox if w.label.startswith("Include all worksheets")).check().run()
+    original = WorksheetArchive.read(book)
+    result = WorksheetArchive.read(returns[-1](), returns_only=True)
+    assert result.sheets[0].checks[0].observation.scenario == "Independent draft"
+    assert result.sheets[0].planned_ci == original.sheets[0].planned_ci
+    assert result.sheets[1] == original.sheets[1]

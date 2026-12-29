@@ -244,6 +244,7 @@ from scopeproof_core.verification.worksheet_archive import (
     returned_files,
 )
 from scopeproof_core.verification.worksheet_ci import (
+    compare_workbook_reruns,
     compare_worksheet_rerun,
     inspect_worksheet_ci,
     scan_workbook,
@@ -708,18 +709,24 @@ def _worksheet_ci(args: argparse.Namespace) -> int:
         for p in args.manifest
     ])
     if args.compare_rerun is not None:
+        batch = archive and args.sheet_number is None
         number = args.sheet_number if archive else 1
         if (
             args.scan_workbook or args.candidate_zip is not None or args.criterion is not None
-            or number is None or not 1 <= number <= len(book.sheets)
             or (not archive and args.sheet_number is not None)
+            or len(args.compare_rerun) > (len(book.sheets) if batch else 1)
+            or (not batch and not 1 <= number <= len(book.sheets))
         ):
-            raise ValueError("Use --compare-rerun alone. For a ZIP choose --sheet-number.")
-        candidate = _read_bounded_regular_file(
-            Path(args.compare_rerun), max_bytes=MAX_CI_CONTINUATION_BYTES, label="Proposed CI",
-        )
-        result = compare_worksheet_rerun(
-            book.sheets[number - 1], sources.files[number - 1], candidate,
+            raise ValueError("Use --compare-rerun alone, at most once per selected worksheet.")
+        candidates = [
+            _read_bounded_regular_file(
+                Path(path), max_bytes=MAX_CI_CONTINUATION_BYTES, label="Proposed CI",
+            ) for path in args.compare_rerun
+        ]
+        result = compare_workbook_reruns(book, sources, candidates) if batch else (
+            compare_worksheet_rerun(
+                book.sheets[number - 1], sources.files[number - 1], candidates[0],
+            )
         )
         _print_check(result.model_dump_json(indent=2))
         return 0
@@ -2471,8 +2478,8 @@ def _parser() -> argparse.ArgumentParser:
     worksheet_ci.add_argument("--sheet-number", type=int, help="Worksheet position in a ZIP")
     worksheet_ci.add_argument("--manifest", action="append", required=True, metavar="FILE")
     worksheet_ci.add_argument(
-        "--compare-rerun", metavar="FILE",
-        help="Compare a proposed manifest or continued pair against the planned reports.",
+        "--compare-rerun", metavar="FILE", action="append",
+        help="Compare a manifest or continued pair. Repeat for different worksheets in a ZIP.",
     )
     worksheet_ci.add_argument(
         "--candidate-zip", metavar="FILE",

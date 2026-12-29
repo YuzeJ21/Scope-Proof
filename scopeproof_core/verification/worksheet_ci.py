@@ -466,25 +466,40 @@ class WorksheetRerun(BaseModel, frozen=True, strict=True, extra="forbid"):
     )
 
 
-def _proposed_manifest(sheet: VerificationSheet, raw: bytes) -> tuple[CIStatusManifest, str]:
+def _proposed_manifest(
+    sheets: Sequence[VerificationSheet], raw: bytes,
+) -> tuple[int, CIStatusManifest, str]:
+    # Match against every worksheet, even if some originals are missing. Supplying fewer
+    # original files must never disambiguate two reviews of the same PR and build.
+    identity = previous = None
     try:
         try:
             manifest = load_ci_status_manifest(raw)
         except ValueError:
             identity, previous, current = _read_pair(raw)
-            if _review_identity(sheet) != identity or previous.sha256 != sheet.planned_ci[-1]:
-                raise ValueError from None
             previous.decode()
             raw = current.decode()
             manifest = load_ci_status_manifest(raw)
-        if not _matches_sheet(sheet, manifest):
-            raise ValueError
     except ValueError:
+        raise ValueError("Choose a valid new manifest or continued CI comparison.") from None
+    matches = [
+        i for i, sheet in enumerate(sheets) if _matches_sheet(sheet, manifest)
+        and (identity is None or (
+            _review_identity(sheet) == identity and sheet.planned_ci
+            and previous.sha256 == sheet.planned_ci[-1]
+        ))
+    ]
+    if len(matches) > 1:
+        raise ValueError(
+            "This report matches several worksheets. Choose a specific worksheet or "
+            "use a saved comparison starting from the assigned CI file."
+        )
+    if not matches:
         raise ValueError(
             "Choose a manifest for this PR, commit and criteria or a saved comparison "
             "starting from the assigned CI file."
-        ) from None
-    return manifest, sha256(raw).hexdigest()
+        )
+    return matches[0], manifest, sha256(raw).hexdigest()
 
 
 def compare_worksheet_rerun(
@@ -492,7 +507,13 @@ def compare_worksheet_rerun(
 ) -> WorksheetRerun:
     """Inspect proposed evidence separately. Never rewrite the sheet's original input pins."""
     reports = _reports(sheet, originals)
-    proposed, digest = _proposed_manifest(sheet, raw)
+    _, proposed, digest = _proposed_manifest((sheet,), raw)
+    return _compare_proposal(sheet, reports, proposed, digest)
+
+
+def _compare_proposal(
+    sheet: VerificationSheet, reports: _Reports, proposed: CIStatusManifest, digest: str,
+) -> WorksheetRerun:
     if proposed == reports.current or proposed == reports.previous:
         raise ValueError("Choose a different report from the original worksheet inputs.")
     assigned = reports.current
@@ -549,4 +570,56 @@ def compare_worksheet_rerun(
             i for i, r in enumerate(proposed.runs, 1)
             if r.head_sha != head or r.run_id in warnings or source_link_warning(r)
         ),
+    )
+
+
+class RerunMatch(BaseModel, frozen=True, strict=True, extra="forbid"):
+    sheet_number: _Number
+    file_number: _Number
+    report: WorksheetRerun
+
+
+class WorkbookReruns(BaseModel, frozen=True, strict=True, extra="forbid"):
+    format: Literal["scopeproof-workbook-reruns-v1"] = "scopeproof-workbook-reruns-v1"
+    matches: tuple[RerunMatch, ...] = Field(min_length=1, max_length=10)
+    without_reruns: tuple[_Number, ...]
+    missing_originals: tuple[_Number, ...]
+    no_ci_planned: tuple[_Number, ...]
+    guidance: str = (
+        "Proposed file numbers follow the order supplied. Worksheet numbers follow the original "
+        "ZIP. Missing reports leave verification open. No report is attached to a return."
+    )
+
+
+def compare_workbook_reruns(
+    book: WorksheetArchive, inputs: WorkbookInputs, updates: Sequence[bytes],
+) -> WorkbookReruns:
+    """Match a batch once, failing the entire preview for ambiguous or incompatible inputs."""
+    size = len(book.sheets)
+    if not 1 <= len(updates) <= size or len(inputs.files) != size:
+        raise ValueError("Choose up to one new report for each worksheet in the ZIP.")
+    check_upload_sizes([len(raw) for raw in updates], size)
+    matches = {}
+    for number, raw in enumerate(updates, 1):
+        try:
+            i, proposed, digest = _proposed_manifest(book.sheets, raw)
+            if i in matches:
+                raise ValueError("Choose only one new report per worksheet.")
+            if not inputs.files[i]:
+                raise ValueError(f"Restore the original CI files for worksheet {i + 1} first.")
+            sheet = book.sheets[i]
+            original = _reports(sheet, inputs.files[i])
+            matches[i] = RerunMatch(
+                sheet_number=i + 1, file_number=number,
+                report=_compare_proposal(sheet, original, proposed, digest),
+            )
+        except ValueError as error:
+            raise ValueError(f"Proposed input {number} · {error}") from None
+    return WorkbookReruns(
+        matches=tuple(matches[i] for i in sorted(matches)),
+        without_reruns=tuple(i + 1 for i in range(size) if i not in matches),
+        missing_originals=tuple(
+            i + 1 for i, s in enumerate(book.sheets) if s.planned_ci and not inputs.files[i]
+        ),
+        no_ci_planned=tuple(i + 1 for i, s in enumerate(book.sheets) if not s.planned_ci),
     )

@@ -206,3 +206,57 @@ def test_new_rerun_against_original_worksheet_keeps_disputes_and_lost_positions(
     with pytest.raises(SystemExit):
         main([*args, "2", "--manifest", str(extra)])
     assert not capsys.readouterr().out
+
+
+def pack_reruns():
+    book, pair, other = offline_zip()
+    _, _, _, continued = proposed_rerun()
+    new = json.loads(other)
+    new["runs"][0]["outcomes"]["private_other_test"] = "passed"
+    return book, pair, other, continued, json.dumps(new).encode()
+
+
+def test_route_reruns_across_pack_and_reject_ambiguous_or_incomplete_batches(tmp_path, capsys):
+    from scopeproof_core.verification.session import read_sheet
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+
+    book, first, second, continued, new = pack_reruns()
+    paths = [tmp_path / (str(i) + ".json") for i in range(5)]
+    for p, raw in zip(paths, (book, first, second, continued, new), strict=True):
+        p.write_bytes(raw)
+    batch, a, b, c, d = map(str, paths)
+    args = ["worksheet-ci", batch, "--reviewer", "QA", "--manifest", a]
+    flags = ["--manifest", b, "--compare-rerun", d, "--compare-rerun", c]
+    assert main([*args, *flags]) == 0
+    raw = capsys.readouterr().out
+    assert "private" not in raw and "https:" not in raw and "category_filter" not in raw
+    output = json.loads(raw)
+    assert not output["without_reruns"]
+    left, right = output["matches"]
+    assert (left["sheet_number"], left["file_number"]) == (1, 2)
+    assert (right["sheet_number"], right["file_number"]) == (2, 1)
+    assert left["report"]["checks"][1]["removed"] == [1]
+    assert right["report"]["checks"][0]["conflicts"] == [1]
+    assert main([*args, "--compare-rerun", c]) == 0
+    partial = json.loads(capsys.readouterr().out)
+    assert partial["without_reruns"] == [2] and partial["missing_originals"] == [2]
+    for bad in (
+        ["--compare-rerun", d], [*flags[:-1], d], [*flags, "--sheet-number", "1"],
+        [*flags[:-1], a], [*flags, "--compare-rerun", c],
+    ):
+        with pytest.raises(SystemExit):
+            main([*args, *bad])
+        assert not capsys.readouterr().out
+    # Two distinct saved reviews of the same PR, criteria and commit. A loose manifest
+    # cannot identify which one was intended, even when only one has original inputs.
+    sheet = WorksheetArchive.read(book).sheets[0]
+    clone = json.loads(sheet.export())
+    clone["context"]["review_id"] = "another"
+    duplicate = read_sheet(json.dumps(clone).encode())
+    paths[0].write_bytes(WorksheetArchive(sheets=(sheet, duplicate)).return_zip())
+    paths[4].write_bytes(proposed_rerun()[2])
+    with pytest.raises(SystemExit):
+        main([*args, "--compare-rerun", d])
+    assert "several worksheets" in capsys.readouterr().err
+    assert main([*args, "--compare-rerun", c]) == 0
+    assert json.loads(capsys.readouterr().out)["without_reruns"] == [2]
