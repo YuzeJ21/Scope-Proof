@@ -692,6 +692,9 @@ def render_verification_session(
     for item in session.checks:
         cid = item.criterion_id
         st.text(f"{cid} · {item.status}")
+        if reminders := item.case_reminders():
+            st.caption("Check the editable case labels against the observations and limitations.")
+            st.text(reminders)
         if item.missing:
             st.caption("Missing fields · " + ", ".join(item.missing))
         if item.status in {"Context changed", "No longer open", "Restore CI inputs"}:

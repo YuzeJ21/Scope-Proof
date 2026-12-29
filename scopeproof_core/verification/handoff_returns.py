@@ -277,7 +277,10 @@ def reconcile_returns(
             else:
                 status = "Review checks"
                 checks = tuple(
-                    CheckProgress(criterion_id=c.criterion_id, status=c.status, missing=c.missing)
+                    CheckProgress(
+                        criterion_id=c.criterion_id, status=c.status,
+                        missing=c.missing, case_notes=c.case_notes,
+                    )
                     for c in summary.checks
                 )
                 for index, check in enumerate(checks):

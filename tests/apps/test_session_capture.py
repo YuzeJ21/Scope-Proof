@@ -488,3 +488,48 @@ def test_batch_reruns_follow_navigation_without_entering_the_return(monkeypatch)
     assert result.sheets[0].checks[0].observation.scenario == "Independent draft"
     assert result.sheets[0].planned_ci == original.sheets[0].planned_ci
     assert result.sheets[1] == original.sheets[1]
+
+
+def test_revisit_an_unlabelled_case_from_pack_preview_without_losing_notes(monkeypatch):
+    from scopeproof_core.verification.session import CaseNote, read_sheet
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.saved_comparison_fixture import saved_requirements_states
+    from tests.verification.test_session_scenarios import case_sheet
+
+    _, guided = case_sheet()
+    other = saved_requirements_states()[0]
+    first = read_sheet(export_session(other.bundle, "Local reviewer", ["AC-01"]).encode())
+    guided = guided.with_case_note(0, CaseNote(guide=1, case=2, setup="Ten rows", result="Nine"))
+    draft = guided.checks[0].observation.model_copy(update={
+        "environment": "Test", "artifact_reference": "Local",
+    })
+    guided = guided.with_observation(0, draft)
+    book = WorksheetArchive(sheets=(first, guided))
+    downloads = _capture_downloads(monkeypatch, "Download return ZIP")
+    app = new_app()
+    _open(app, book.return_zip())
+    _click(app, "Open checks")
+    _field(app, "What did you check?").set_value("First draft").run()
+    _click(app, "Prepare return ZIP")
+    next(w for w in app.checkbox if w.label.startswith("Include all worksheets")).check().run()
+    old = downloads[-1]
+    picker = next(t for t in app.selectbox if t.label == "Case note to revisit")
+    assert all("File 2" in s for s in picker.options)
+    assert not any("Boundary · Case 2" in s for s in picker.options)
+    picker.select(next(s for s in picker.options if "Boundary · Case 3" in s)).run()
+    _click(app, "Revisit selected case")
+    with pytest.raises(DeferredExportUnavailable):
+        old()
+    assert next(s for s in app.selectbox if s.label == "Case to record").value == (1, 3)
+    assert _field(app, "What did you observe?").value == draft.result
+    _click(app, "Record why this case was not run")
+    _field(app, "Reason not run").set_value("No extra data").run()
+    _click(app, "Add to limitations")
+    _click(app, "Prepare return ZIP")
+    assert any("Not run label" in t.value for t in app.text)
+    next(w for w in app.checkbox if w.label.startswith("Include all worksheets")).check().run()
+    returned = WorksheetArchive.read(downloads[-1](), returns_only=True)
+    assert returned.sheets[0].checks[0].observation.scenario == "First draft"
+    check, = returned.sheets[1].checks
+    assert check.observation.result == draft.result
+    assert "No extra data" in check.observation.limitations

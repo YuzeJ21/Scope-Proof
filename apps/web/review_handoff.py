@@ -2298,6 +2298,9 @@ def _returned_sheets(
             cid = check.criterion_id
             origin = f"File {row.check_files[index]} · " if row.check_files else ""
             st.text(f"{origin}{cid} · {check.status}")
+            if reminders := check.case_reminders():
+                st.caption("Review the case notes separately. Labels cannot establish execution.")
+                st.text(reminders)
             if cid in notes:
                 st.caption(f"Check shared artifact reference · Group {notes[cid][0]}")
             if check.missing:

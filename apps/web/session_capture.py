@@ -48,6 +48,7 @@ class _Editor:
     workbook: WorksheetArchive | None = field(default=None, repr=False)
     position: int = 0
     case_entry: tuple[int, int, bool] | None = None
+    focus_case: tuple[int, int] | None = None
     edit_number: int = 0
 
     def updated_archive(self) -> WorksheetArchive:
@@ -94,6 +95,7 @@ def prepared_observations(bundle: ReviewBundle, reviewer: str) -> bytes | None:
 
 def _open_worksheet(
     book: WorksheetArchive, position: int, *, index: int | None = None, ci_key: str | None = None,
+    focus_case: tuple[int, int] | None = None,
 ) -> None:
     sheet = book.sheets[position]
     if index is None:
@@ -101,6 +103,7 @@ def _open_worksheet(
     # Keep workbook-level pickers. Never transfer fields or a single-sheet candidate ZIP.
     st.session_state["observation_editor"] = _Editor(
         sheet, index, workbook=book, position=position, ci_key=ci_key or uuid4().hex,
+        focus_case=focus_case,
     )
     st.session_state.pop("opening_verification_file", None)
     st.rerun()
@@ -456,12 +459,18 @@ def _worksheet_list(
 
 
 def _choose_case(editor: _Editor, key: str) -> None:
-    guides = editor.sheet.checks[editor.index].scenarios
+    check = editor.sheet.checks[editor.index]
+    notes = {(r.guide, r.case): r.status for r in check.case_notes()}
     labels = {
-        (number, case): f"Sentence {guide.sentence} · {guide.focus.title()} · Case {case} · {text}"
-        for number, guide in enumerate(guides, 1)
+        (number, case): (
+            f"Sentence {guide.sentence} · {guide.focus.title()} · Case {case} · "
+            f"{notes[number, case]} · {text}"
+        ) for number, guide in enumerate(check.scenarios, 1)
         for case, text in enumerate(guide.cases, 1)
     }
+    if editor.focus_case is not None:
+        st.session_state[f"{key}_case"] = editor.focus_case
+        editor.focus_case = None
     selected = st.selectbox(
         "Case to record", list(labels), index=None, key=f"{key}_case",
         format_func=labels.__getitem__, placeholder="Optional · choose a case from this check",
@@ -615,7 +624,54 @@ def _edit(editor: _Editor, ci: WorkbookCI | None, reruns: WorkbookReruns | None)
             st.rerun()
 
 
+def _revisit_cases(editor: _Editor) -> None:
+    book = editor.updated_archive() if editor.workbook else None
+    sheets = book.sheets if book else (editor.sheet,)
+    choices = {}
+    counts = {}
+    for position, sheet in enumerate(sheets):
+        for index, check in enumerate(sheet.checks):
+            for row in check.case_notes():
+                counts[row.status] = counts.get(row.status, 0) + 1
+                if not row.revisit or (editor.editable and index not in editor.editable):
+                    continue
+                guide = check.scenarios[row.guide - 1]
+                prefix = f"File {position + 1} · " if book else ""
+                choices[position, index, row.guide, row.case] = (
+                    f"{prefix}{check.criterion_id} · Sentence {guide.sentence} · "
+                    f"{guide.focus.title()} · Case {row.case} · {row.status}"
+                )
+    if not counts:
+        return
+    st.text("Case notes · " + " · ".join(f"{label} {n}" for label, n in counts.items()))
+    st.caption(
+        "This counts editable labels only. Check free-form notes and repeated entries against "
+        "the original evidence. Labels cannot establish execution or acceptance."
+    )
+    if not choices:
+        return
+    selection = st.selectbox(
+        "Case note to revisit", list(choices), format_func=choices.__getitem__, index=None,
+        key=f"revisit_case_{editor.key}_{editor.edit_number}",
+    )
+    if selection is None or not st.button(
+        "Revisit selected case", key=f"revisit_{editor.key}_{selection}",
+    ):
+        return
+    position, index, guide, case = selection
+    if book:
+        _open_worksheet(
+            book, position, index=index, ci_key=editor.ci_key, focus_case=(guide, case),
+        )
+    editor.prepared = editor.reviewing = False
+    editor.index = index
+    editor.focus_case = guide, case
+    editor.edit_number += 1
+    st.rerun()
+
+
 def _preview(editor: _Editor, bundle: ReviewBundle | None) -> None:
+    _revisit_cases(editor)
     if editor.workbook:
         _worksheet_list(editor)
         output = editor.updated_archive().return_zip()

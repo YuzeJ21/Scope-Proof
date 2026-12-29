@@ -86,6 +86,8 @@ checks and regenerate chosen cases when the confirmed criteria still match.
 Every fresh observation starts blank. During capture, record each case’s
 actual inputs and observations against its guide. Record unrun cases only
 as limitations and keep the combined draft editable before return.
+Revisit missing, partial, unrun or repeated case labels across the pack
+without interpreting note presence as execution or coverage.
 
 Compare two saved builds of a PR and plan a session from changes. Inspect
 affected decisions alongside other open checks. When requirements differ,

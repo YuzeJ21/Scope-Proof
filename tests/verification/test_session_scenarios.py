@@ -115,3 +115,50 @@ def test_select_several_grounded_scenarios_preserving_original_versions(tmp_path
     assert changed.checks[0].status == "Context changed"
     assert not changed.checks[0].additional_question
     assert path.read_bytes() == before
+
+
+def test_case_note_review_tracks_label_gaps_without_approving_observations(tmp_path, capsys):
+    from scopeproof_core.verification.session import CaseNote
+
+    state, original = case_sheet()
+    note = CaseNote(guide=1, case=2, setup="private setup", result="private observation")
+    skipped = CaseNote(guide=2, case=1, not_run="private reason")
+    entered = original.with_case_note(0, note).with_case_note(0, skipped)
+    draft = entered.checks[0].observation
+    filled = entered.with_observation(0, draft.model_copy(update={
+        "artifact_reference": "private record", "environment": "private setup",
+    }))
+    assert not filled.checks[0].observation.missing()
+    source = JsonReviewStore(tmp_path / "reviews").save(state)
+    before = source.read_bytes()
+    payload = tmp_path / "returned.json"
+    payload.write_text(filled.export())
+    args = ["verification-session", state.review.review_id, "--reviewer", "Local reviewer",
+            "--storage-dir", str(source.parent), "--inspect", str(payload)]
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    assert "private" not in raw
+    check, = json.loads(raw)["checks"]
+    assert check["status"] == "Inspect observation"
+    labels = {(c["guide"], c["case"]): c["status"] for c in check["case_notes"]}
+    assert labels[1, 1] == "No label" and labels[1, 2] == "Action and result labels"
+    assert labels[1, 3] == "No label" and labels[2, 1] == "Not run label"
+    assert source.read_bytes() == before
+    assert main(["handoff", state.review.review_id, "--reviewer", "Local reviewer",
+                 "--storage-dir", str(source.parent), "--return-sheet", str(payload)]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["reviews"][0]["checks"][0]["case_notes"] == check["case_notes"]
+
+    repeated = entered.with_case_note(0, note)
+    assert repeated.checks[0].case_notes()[1].status == "Repeated or mixed labels"
+    mixed = entered.with_case_note(0, CaseNote(guide=1, case=2, not_run="private"))
+    assert mixed.checks[0].case_notes()[1].status == "Repeated or mixed labels"
+    edited = entered.with_observation(0, draft.model_copy(update={"result": "general result"}))
+    assert edited.checks[0].case_notes()[1].status == "Partial labels"
+    assert "case_notes" not in filled.export()
+    changed = json.loads(filled.export())
+    changed["checks"][0]["plan_sha256"] = "0" * 64
+    row, = review_session(
+        state.bundle, "Local reviewer", json.dumps(changed).encode(),
+    ).checks
+    assert row.status == "Context changed" and not row.case_notes

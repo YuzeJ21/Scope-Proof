@@ -771,6 +771,14 @@ combined text before returning it. The environment and artifact reference
 apply to the whole check. Explain any exceptions and keep the original
 evidence separate. A note does not confirm coverage of other cases.
 
+Use **Case note to revisit** in a return preview to reopen the exact case
+on a worksheet or in a pack. Review missing labels, partial entries,
+unrun cases and repeated or mixed labels. Continue editing to clarify a
+note or add an observation. A limitation remains in the draft until you
+edit it. The CLI inspection and handoff summaries list the same case
+numbers without exposing observation text. The labels are editable.
+Inspect free-form notes and original evidence before deciding what ran.
+
 Choose **Prepare return file** and then **Review these observations** to
 inspect the draft in the same workbench. Nothing is saved automatically.
 

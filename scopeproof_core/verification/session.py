@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Callable, Sequence
 from hashlib import sha256
 from typing import Annotated, Literal
@@ -88,6 +89,34 @@ class _Context(_Record):
     reviewer_sha256: _Digest
 
 
+def _case_label(guide: ScenarioGuide, case: int) -> str:
+    return f"Sentence {guide.sentence} · {guide.focus.title()} · Case {case}"
+
+
+class CaseLabels(_Record):
+    """Only the shape of editable note labels. No observation text or execution claim."""
+
+    guide: int = Field(ge=1, le=20)
+    case: int = Field(ge=1)
+    status: Literal[
+        "No label", "Not run label", "Partial labels", "Repeated or mixed labels",
+        "Action and result labels",
+    ]
+
+    @property
+    def revisit(self) -> bool:
+        return self.status != "Action and result labels"
+
+
+def _labels(text: str, separator: str, prefix: str = "") -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for row in text.split(separator):
+        label, _, value = row.partition(" — ")
+        if label.startswith(prefix) and value.strip():
+            counts[label.removeprefix(prefix)] += 1
+    return counts
+
+
 class _Check(_Record):
     criterion_id: _Id
     requirement: str = Field(min_length=1)
@@ -98,6 +127,32 @@ class _Check(_Record):
     extra: CheckIdea | None = None
     scenarios: tuple[ScenarioGuide, ...] = Field(default=(), max_length=20)
     interaction: InteractionGuide | None = None
+
+    def case_notes(self) -> tuple[CaseLabels, ...]:
+        """Recompute markers after every edit. Free-form text can never prove case coverage."""
+        if not self.scenarios:
+            return ()
+        draft = self.observation
+        setups = _labels(draft.scenario, "\n")
+        results = _labels(draft.result, " | ")
+        skipped = _labels(draft.limitations, "\n", "Not run · ")
+        entries = []
+        for i, guide in enumerate(self.scenarios, 1):
+            for case in range(1, len(guide.cases) + 1):
+                key = _case_label(guide, case)
+                a, b, skip = setups[key], results[key], skipped[key]
+                if max(a, b, skip) > 1 or (skip and (a or b)):
+                    status = "Repeated or mixed labels"
+                elif skip:
+                    status = "Not run label"
+                elif a and b:
+                    status = "Action and result labels"
+                elif a or b:
+                    status = "Partial labels"
+                else:
+                    status = "No label"
+                entries.append(CaseLabels(guide=i, case=case, status=status))
+        return tuple(entries)
 
     @model_validator(mode="after")
     def grounded_question(self) -> _Check:
@@ -208,7 +263,7 @@ class VerificationSheet(_Record):
         guide = check.scenarios[note.guide - 1]
         if note.case > len(guide.cases):
             raise ValueError("Choose a case in this guide.")
-        label = f"Sentence {guide.sentence} · {guide.focus.title()} · Case {note.case}"
+        label = _case_label(guide, note.case)
         fields = check.observation.model_dump()
 
         def append(field: str, text: str, separator: str = "\n") -> None:
@@ -348,6 +403,13 @@ class CheckProgress(_Record):
         "Restore CI inputs",
     ]
     missing: tuple[str, ...] = ()
+    case_notes: tuple[CaseLabels, ...] = Field(default=(), exclude_if=lambda v: not v)
+
+    def case_reminders(self) -> str:
+        return "\n".join(
+            f"Guide {row.guide} · Case {row.case} · {row.status}"
+            for row in self.case_notes if row.revisit
+        )
 
 
 class ReviewedCheck(CheckProgress):
@@ -610,6 +672,7 @@ def review_session(
         if plan and item.status not in {"Context changed", "Restore CI inputs"}:
             item = ReviewedCheck(
                 criterion_id=cid, status=item.status, missing=item.missing, draft=item.draft,
+                case_notes=check.case_notes(),
                 ci_recheck=recheck(cid) if recheck else "",
                 additional_question="\n\n".join([
                     *([sheet.interaction_text(check)] if check.interaction else []),
