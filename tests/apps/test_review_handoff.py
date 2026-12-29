@@ -2098,3 +2098,36 @@ def test_compare_files_without_saved_reviews_and_expire_on_replacement(
     with pytest.raises(DeferredExportUnavailable):
         output()
     assert not list(default_local_review_directory().glob("*.json"))
+
+
+def test_inspect_shared_ci_source_across_builds_and_replace_reports():
+    from tests.storage.test_ci_queue import cited_jobs
+
+    records, first, other, sibling = cited_jobs()
+    store = JsonReviewStore(default_local_review_directory())
+    for state in records.values():
+        store.save(state)
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(records)).run()
+    app.toggle(key="batch_ci_review").set_value(True).run()
+
+    def upload(left):
+        app.file_uploader(key="triage_ci_inputs").set_value([
+            ("one.json", left, "application/json"), ("two.json", other, "application/json"),
+        ]).run()
+        assert not app.exception
+
+    upload(first)
+    assert any("Same test reported passing and failing" in w.value for w in app.warning)
+    for rid, cid in [("a", "AC-01"), ("b", "AC-02")]:
+        assert any(f"{rid} · current row 1 · {cid}" in t.value for t in app.text)
+    upload(sibling)
+    assert not any("Same test reported passing and failing" in w.value for w in app.warning)
+    assert not any(b.label == "Inspect shared CI citation" for b in app.button)
+    upload(first)
+    target = next(s for s in app.selectbox if s.label == "Shared CI citation to inspect")
+    index = next(i for i, label in enumerate(target.options) if "b · AC-02" in label)
+    target.set_value(index).run()
+    next(b for b in app.button if b.label == "Inspect shared CI citation").click().run()
+    assert not app.exception and app.session_state["reopened_review_id"] == "b"
+    assert all(store.load(k) == v for k, v in records.items())

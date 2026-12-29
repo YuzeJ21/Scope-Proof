@@ -305,6 +305,13 @@ earlier observations on this commit, changed mappings or conflicting job
 citations. Check the tested commit and mappings before confirming. Turn off
 recovery to return to the original inputs. Keep the new comparison separately.
 
+When two PRs or commits cite the same Actions job or source link, compare
+their report rows in **Check new CI across reviews** or the shared issue
+view. Each citation uses its own input and mappings. **Inspect shared CI
+citation** opens only the chosen review and its reports. An opposing result
+means the same test identifier has a pass on one build and a failure on
+another. A shared link alone cannot establish what ran or which result to trust.
+
 The CLI lists follow-ups without copying notes, test names or URLs.
 Supply earlier then current for a pair. Selected records without reports
 are listed separately.

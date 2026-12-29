@@ -1,6 +1,8 @@
 """Prioritize reinspection across independently supplied CI inputs and saved PRs."""
 
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -10,10 +12,21 @@ from scopeproof_core.reporting.ci_comparison import (
     manifest_requirement_reviews,
     requirement_reviews,
 )
-from scopeproof_core.reporting.ci_snapshot import build_ci_status_snapshot, reported_skips
+from scopeproof_core.reporting.ci_snapshot import (
+    CIStatusSnapshot,
+    build_ci_status_snapshot,
+    reported_skips,
+)
 from scopeproof_core.reviews.ci_comparison import compare_ci_status
+from scopeproof_core.reviews.ci_history import ActionsJob, attempt_source_key
 from scopeproof_core.reviews.ci_note import check_decision_note
-from scopeproof_core.reviews.ci_status import CriterionCIStatus, load_ci_status_manifest
+from scopeproof_core.reviews.ci_status import (
+    CIStatusManifest,
+    CIStatusRun,
+    CriterionCIStatus,
+    criteria_by_test,
+    load_ci_status_manifest,
+)
 from scopeproof_core.reviews.inbox import SavedSignals
 from scopeproof_core.schemas.models import HumanDecision, LocalReviewId, ReviewState
 from scopeproof_core.storage.discovery import DISCOVERY_PAGE_SIZE
@@ -52,6 +65,21 @@ class CIFollowUp(_Entry):
     worksheet_eligible: bool
 
 
+class SourceUse(_Entry):
+    review_id: LocalReviewId
+    role: Literal["previous", "current"]
+    report_row: int = Field(ge=1, le=100)
+    criterion_ids: tuple[str, ...] = Field(min_length=1)
+    opposed_criteria: tuple[str, ...] = Field(default=(), exclude_if=lambda ids: not ids)
+
+
+class SharedCISource(_Entry):
+    kind: Literal["Actions job", "source link"]
+    different_heads: bool
+    opposing_results: bool
+    uses: tuple[SourceUse, ...] = Field(min_length=2)
+
+
 class CIQueue(_Entry):
     format: Literal["scopeproof-ci-queue-v1"] = "scopeproof-ci-queue-v1"
     guidance: str = (
@@ -63,6 +91,7 @@ class CIQueue(_Entry):
     reviews: tuple[CIReview, ...]
     without_reports: tuple[LocalReviewId, ...]
     items: tuple[CIFollowUp, ...]
+    shared_sources: tuple[SharedCISource, ...] = Field(default=(), exclude_if=lambda v: not v)
 
     def worksheet_options(self) -> dict[str, list[str]]:
         """Keep the priority order and exclude decisions requiring inspection only."""
@@ -107,9 +136,75 @@ def _reasons(
     return tuple(reasons)
 
 
-def _inspect(
-    state: ReviewState, files: Sequence[bytes],
-) -> tuple[CIReview, list[CIFollowUp]]:
+@dataclass(frozen=True, repr=False)
+class _Inspection:
+    review: CIReview
+    current: CIStatusSnapshot
+    previous: CIStatusManifest | None
+    rows: tuple[RequirementReview, ...]
+    conflicts: set[str]
+
+
+@dataclass(frozen=True, repr=False)
+class _Citation:
+    build: tuple[str, int, str]
+    review_id: str
+    role: Literal["previous", "current"]
+    row: int
+    run: CIStatusRun
+    mapping: dict[str, list[str]]
+
+
+def _shared_sources(
+    sources: Mapping[str, ReviewState], inspections: Sequence[_Inspection],
+) -> tuple[SharedCISource, ...]:
+    """Compare cited rows only. Never join a stale observation or transfer a test mapping."""
+    groups = defaultdict(list)
+    for scan in inspections:
+        rid = scan.review.review_id
+        review = sources[rid].review
+        build = (review.repository.casefold(), review.pr_number, review.head_sha)
+        for role, manifest in (("previous", scan.previous), ("current", scan.current.manifest)):
+            if manifest is None:
+                continue
+            mapping = criteria_by_test(manifest.expected_tests)
+            for n, run in enumerate(manifest.runs, 1):
+                if run.head_sha == review.head_sha and run.outcomes:
+                    key = (review.input_origin, attempt_source_key(run))
+                    groups[key].append(_Citation(build, rid, role, n, run, mapping))
+
+    shared = []
+    for (_, source), citations in groups.items():
+        builds = {c.build for c in citations}
+        if len(builds) < 2:
+            continue
+        observed = defaultdict(set)
+        for c in citations:
+            for test, result in c.run.outcomes.items():
+                observed[test, result].add(c.build)
+        uses = []
+        opposite = {"passed": "failed", "failed": "passed"}
+        for c in citations:
+            affected, opposed = set(), set()
+            for test, result in c.run.outcomes.items():
+                affected.update(c.mapping[test])
+                if result in opposite:
+                    others = observed.get((test, opposite[result]))
+                    if others and (len(others) > 1 or c.build not in others):
+                        opposed.update(c.mapping[test])
+            uses.append(SourceUse(
+                review_id=c.review_id, role=c.role, report_row=c.row,
+                criterion_ids=tuple(sorted(affected)), opposed_criteria=tuple(sorted(opposed)),
+            ))
+        shared.append(SharedCISource(
+            kind="Actions job" if isinstance(source, ActionsJob) else "source link",
+            different_heads=len({build[2] for build in builds}) > 1,
+            opposing_results=any(u.opposed_criteria for u in uses), uses=tuple(uses),
+        ))
+    return tuple(shared)
+
+
+def _inspect(state: ReviewState, files: Sequence[bytes]) -> _Inspection:
     bundle = state.bundle
     if not (
         bundle and state.criteria_revision.confirmed and bundle.review.can_analyze
@@ -117,8 +212,10 @@ def _inspect(
     ):
         raise ValueError
     conflicts = set()
+    previous = None
     if len(files) == 2:
         comparison = compare_ci_status(bundle, files[0], files[1])
+        previous = comparison.previous_manifest
         current = comparison.current_snapshot
         inputs = (comparison.previous_sha256, comparison.current_sha256)
         if inputs[0] == inputs[1]:
@@ -143,17 +240,26 @@ def _inspect(
         fingerprint=JsonReviewStore.state_fingerprint(state), inputs=inputs,
         final_acceptance=accepted, note_inputs=note.status, checked=len(rows),
     )
+    return _Inspection(review, current, previous, rows, conflicts)
+
+
+def _items(
+    state: ReviewState, scan: _Inspection, warnings: Mapping[tuple[str, str], set[str]],
+) -> list[CIFollowUp]:
+    bundle = state.bundle
+    current, review = scan.current, scan.review
     saved = SavedSignals.from_bundle(bundle)
     open_checks = verification_plans(bundle)
     decisions = {r.criterion_id: r.decision for r in bundle.resolutions}
     skips = reported_skips(current.manifest, state.review.head_sha)
     statuses = {item.criterion_id: item for item in current.criteria}
     items = []
-    for row in rows:
+    for row in scan.rows:
         cid = row.criterion_id
         status = statuses[cid]
         decision = decisions.get(cid)
-        reasons = _reasons(row, status, cid in conflicts, saved)
+        reasons = _reasons(row, status, cid in scan.conflicts, saved)
+        reasons += tuple(sorted(warnings.get((review.review_id, cid), ())))
         if any(t.test_id in skips and t.status != "skipped" for t in status.tests):
             reasons += ("Skipped in another report",)
         if decision is HumanDecision.CHANGE_REQUIRED:
@@ -163,7 +269,7 @@ def _inspect(
         if not reasons:
             action = "Review requirement"
             reasons = ("Awaiting a human decision",)
-        elif accepted:
+        elif review.final_acceptance:
             action = "Revisit acceptance"
         elif decision is not None:
             action = "Recheck decision"
@@ -178,14 +284,14 @@ def _inspect(
                 if t.status != "passed" or t.test_id in skips
             ),
         ))
-    return review, items
+    return items
 
 
 def ci_queue(sources: Mapping[str, ReviewState], reports: Mapping[str, Sequence[bytes]]) -> CIQueue:
     """Use the same criterion-level comparison as the individual report. Never export test names."""
     if not 1 <= len(sources) <= DISCOVERY_PAGE_SIZE or not reports or reports.keys() - sources:
         raise ValueError("Supply CI manifests for one or more selected reviews.")
-    reviews, items, missing = [], [], []
+    inspections, items, missing = [], [], []
     for key, state in sources.items():
         if key != state.review.review_id:
             raise ValueError("Reload the selected reviews.")
@@ -193,15 +299,32 @@ def ci_queue(sources: Mapping[str, ReviewState], reports: Mapping[str, Sequence[
             missing.append(key)
             continue
         try:
-            review, follow_ups = _inspect(state, reports[key])
+            inspections.append(_inspect(state, reports[key]))
         except ValueError:
             raise ValueError(
                 f"Choose one or two distinct manifests for {key}. Check the PR, reviewed "
                 "commit and confirmed requirements."
             ) from None
-        reviews.append(review)
-        items.extend(follow_ups)
+    shared = _shared_sources(sources, inspections)
+    warnings = defaultdict(set)
+    for group in shared:
+        for use in group.uses:
+            for cid in use.criterion_ids:
+                labels = warnings[use.review_id, cid]
+                labels.add("Shared CI source across builds")
+                if group.different_heads:
+                    labels.add("Different commits cited")
+            for cid in use.opposed_criteria:
+                warnings[use.review_id, cid].add("Opposing results across builds")
+    for scan in inspections:
+        items.extend(_items(sources[scan.review.review_id], scan, warnings))
     items.sort(key=lambda r: (_ORDER.index(r.action), not any(
-        reason in r.reasons for reason in ("Failed", "Conflicting reports", "Mapping removed")
+        reason in r.reasons
+        for reason in (
+            "Failed", "Conflicting reports", "Mapping removed", "Opposing results across builds",
+        )
     )))
-    return CIQueue(reviews=tuple(reviews), items=tuple(items), without_reports=tuple(missing))
+    return CIQueue(
+        reviews=tuple(s.review for s in inspections), items=tuple(items),
+        without_reports=tuple(missing), shared_sources=shared,
+    )

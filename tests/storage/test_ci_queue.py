@@ -156,3 +156,83 @@ def test_batch_ci_priority_missing_review_and_redacted_output(tmp_path, capsys):
     captured = capsys.readouterr()
     assert not captured.out and "private_other_test" not in captured.err
     assert all(p.read_bytes() == data for p, data in records.items())
+
+
+def cited_run(state, url, outcome="passed", *, test="private_shared", cid="AC-01"):
+    review = state.review
+    return json.dumps(dict(
+        schema_version="criterion-ci-status-v1",
+        repository=review.repository, pr_number=review.pr_number,
+        criteria_sha256=normalized_criteria_sha256(state.bundle.criteria),
+        expected_tests={cid: [test]},
+        runs=[dict(run_id="private_job", head_sha=review.head_sha, source_url=url,
+                   outcomes={test: outcome})],
+    )).encode()
+
+
+def cited_jobs():
+    from tests.storage.test_shared_issues import split_reviews
+
+    records = split_reviews()
+    root = "https://github.com/constructed/export/actions/runs/77/"
+    first = cited_run(records["a"], root + "attempts/1/job/42#step:2")
+    other = cited_run(records["b"], root + "job/42", "failed", cid="AC-02")
+    sibling = cited_run(records["a"], root + "job/43")
+    return records, first, other, sibling
+
+
+def test_shared_job_keeps_previous_references_and_opposing_results_private(tmp_path, capsys):
+    from scopeproof_core.storage.ci_queue import ci_queue
+    from scopeproof_core.storage.json_store import JsonReviewStore
+
+    records, first, other, sibling = cited_jobs()
+    store = JsonReviewStore(tmp_path)
+    for state in records.values():
+        store.save(state)
+    args = ["handoff", *records, "--storage-dir", str(tmp_path), "--triage-ci"]
+    for n, (rid, payload) in enumerate([("a", first), ("a", sibling), ("b", other)]):
+        path = tmp_path / f"{n}.json"
+        path.write_bytes(payload)
+        args.extend(["--plan-ci", rid, str(path)])
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    assert all(s not in raw for s in ("private_", "github.com", "job/42", "PRIVATE"))
+    queue = json.loads(raw)
+    group, = queue["shared_sources"]
+    assert group["kind"] == "Actions job" and group["opposing_results"]
+    assert not group["different_heads"]
+    assert [(u["review_id"], u["role"], u["report_row"], u["criterion_ids"])
+            for u in group["uses"]] == [
+        ("a", "previous", 1, ["AC-01"]), ("b", "current", 1, ["AC-02"]),
+    ]
+    flagged = [i for i in queue["items"] if "Opposing results across builds" in i["reasons"]]
+    assert {(i["review_id"], i["criterion_id"], i["reported"]) for i in flagged} == {
+        ("a", "AC-01", "passed"), ("b", "AC-02", "failed"),
+    }
+    assert all(not i["worksheet_eligible"] for i in flagged)
+    assert queue["without_reports"] == ["c"]
+    assert "shared_sources" not in ci_queue(records, {"a": [sibling], "b": [other]}).model_dump()
+    assert all(store.load(k) == v for k, v in records.items())
+
+
+def test_same_link_across_heads_but_not_duplicate_reviews_or_unrelated_tests(tmp_path):
+    from scopeproof_core.storage.ci_queue import ci_queue
+    from scopeproof_core.storage.json_store import JsonReviewStore
+    from tests.github.test_selected_public_sources import ticket_review
+    from tests.verification.test_reassessment import saved_builds
+
+    url = "https://ci.example.org/private_run"
+    states = {k: ticket_review(k, 1) for k in ("a", "b")}
+    reports = {k: [cited_run(s, url)] for k, s in states.items()}
+    assert not ci_queue(states, reports).shared_sources
+    old, new = saved_builds(JsonReviewStore(tmp_path))
+    states = {s.review.review_id: s for s in (old, new)}
+    reports = {
+        old.review.review_id: [cited_run(old, url)],
+        new.review.review_id: [cited_run(new, url, "failed", test="unrelated")],
+    }
+    queue = ci_queue(states, reports)
+    group, = queue.shared_sources
+    assert group.kind == "source link" and group.different_heads and not group.opposing_results
+    assert any(i.review_id == old.review.review_id and i.criterion_id == "AC-01"
+               and "Different commits cited" in i.reasons for i in queue.items)

@@ -404,6 +404,61 @@ def _check_attempts(
     return None
 
 
+def _shared_ci_citations(
+    queue: CIQueue, sources: dict[str, ReviewState], reports: dict[str, list[bytes]],
+    expected: dict[str, str], reviewer: str, token: str,
+) -> InboxTarget | None:
+    if not queue.shared_sources:
+        return None
+    groups = queue.shared_sources
+    st.warning(
+        f"{len(groups)} CI sources cited across builds. Check the tested commit and "
+        "mapping on each side before relying on a result."
+    )
+    index = 0
+    if len(groups) > 1:
+        index = st.selectbox(
+            "Shared CI source", range(len(groups)), key=f"group_{token}",
+            format_func=lambda i: f"{i + 1} · {groups[i].kind} · {len(groups[i].uses)} rows"
+            + (" · Opposing results" if groups[i].opposing_results else ""),
+        )
+    group = groups[index]
+    st.caption(f"{group.kind} · {len(group.uses)} citations · Rows count from one in each input")
+    if group.different_heads:
+        st.warning("Reports cite this source for different commits.")
+    if group.opposing_results:
+        st.warning("Same test reported passing and failing across builds. Inspect both citations.")
+    key = f"{token}_{index}"
+    offset = 0
+    if len(group.uses) > 10:
+        page = st.selectbox(
+            "Citation page", range(1, (len(group.uses) + 9) // 10 + 1), key=f"uses_{key}",
+        )
+        offset = (page - 1) * 10
+    choices = []
+    for use in group.uses[offset:offset + 10]:
+        rid = use.review_id
+        review = sources[rid].review
+        st.text(
+            f"PR #{review.pr_number} · {review.head_sha[:12]} · "
+            f"{rid} · {use.role} row {use.report_row} · " + ", ".join(use.criterion_ids)
+        )
+        if use.opposed_criteria:
+            st.text("Opposing results · " + ", ".join(use.opposed_criteria))
+        choices.extend((rid, cid) for cid in use.criterion_ids)
+    targets = list(dict.fromkeys(choices))
+    target = st.selectbox(
+        "Shared CI citation to inspect", range(len(targets)),
+        format_func=lambda i: " · ".join(targets[i]), key=f"target_{key}_{offset}",
+    )
+    if st.button("Inspect shared CI citation", key=f"inspect_{key}_{offset}_{target}"):
+        rid, cid = targets[target]
+        return InboxTarget(
+            rid, cid, inspection=CIInspection(expected[rid], reviewer, cid, tuple(reports[rid])),
+        )
+    return None
+
+
 def _triage_ci(
     store: JsonReviewStore, sources: dict[str, ReviewState], labels: dict[str, str],
     expected: dict[str, str],
@@ -450,6 +505,8 @@ def _triage_ci(
                     key, cid,
                     inspection=CIInspection(expected[key], reviewer, cid, tuple(files[key])),
                 )
+    if request := _shared_ci_citations(queue, sources, files, expected, reviewer, f"queue_{token}"):
+        return request
     if request := _check_attempts(sources, files, numbers, reviewer, token, expected):
         return request
     if not queue.items:
@@ -945,6 +1002,10 @@ def _shared_issues(
         st.warning(str(error))
         return None
     pin = sha256(repr((raw, reviewer)).encode()).hexdigest()
+    if comparison.ci and (request := _shared_ci_citations(
+        comparison.ci, sources, reports, expected, reviewer, f"issue_{pin}",
+    )):
+        return request
 
     def render() -> str:
         try:
