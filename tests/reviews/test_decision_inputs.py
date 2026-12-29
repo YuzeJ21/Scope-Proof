@@ -141,7 +141,7 @@ def test_trace_requires_complete_inputs_and_resolved_link_citations(tmp_path):
     assert not mismatch.events[0].trace.reports
 
 
-def moved_decision(tmp_path):
+def moved_decision(tmp_path, *, wording=None):
     from scopeproof_core.reviews.lifecycle import attach_analysis, confirm_criteria, revise_criteria
     from scopeproof_core.schemas.models import HumanDecision
     from tests.saved_comparison_fixture import _constructed_state
@@ -149,7 +149,10 @@ def moved_decision(tmp_path):
     _, record, previous, current = _decision_inputs(tmp_path, revoke=True)
     store = JsonReviewStore(record.parent)
     state = store.load(record.stem)
-    shifted = state.bundle.criteria[0].model_copy(update={"criterion_id": "AC-03"})
+    original = state.bundle.criteria[0]
+    shifted = original.model_copy(update={
+        "criterion_id": "AC-03", "text": wording or original.text,
+    })
     active = _constructed_state(
         record.stem, state.review.head_sha, added_path=True, requirement_text="Export PDF",
         additional_criteria=(shifted,),
@@ -221,3 +224,56 @@ def test_follow_a_renumbered_requirement_alongside_the_reused_id(tmp_path, capsy
     with pytest.raises(ValueError):
         DecisionInputs.model_validate_json(json.dumps(forged))
     assert record.read_bytes() == original
+
+
+def test_locate_changed_wording_before_recovering_the_missing_reports(tmp_path, capsys):
+    record, state, _, _, _ = moved_decision(tmp_path, wording="Download a spreadsheet")
+    before = record.read_bytes()
+    args = ["locate-decision-ci", record.stem, "--storage-dir", str(record.parent),
+            "--criterion", "AC-03"]
+    assert main([*args, "--revision-check", "1", "AC-01"]) == 0
+    index = DecisionInputs.model_validate_json(capsys.readouterr().out)
+    old = index.events[0]
+    assert index.file_count == 0 and old.lookup == "missing_inputs"
+    assert old.compared.decision == "accepted_exception" and not old.compared.reports
+    assert [i.role for i in old.inputs] == ["previous", "current"] and not any(
+        i.files for i in old.inputs
+    )
+    assert not any(e.warnings for e in index.events)
+    forged = index.model_dump(mode="json")
+    forged["events"][0]["lookup"] = "located"
+    with pytest.raises(ValueError):
+        DecisionInputs.model_validate_json(json.dumps(forged))
+    find = [*args, "--find-earlier", "1"]
+    assert main(find) == 0
+    assert "No leads" in capsys.readouterr().out
+    request = [*find, "--reviewer", "QA"]
+    assert main([*request, "--rule-request"]) == 0
+    prompt = capsys.readouterr().out
+    assert all(value not in prompt for value in (
+        "Private", "QA", "AC-01", "AC-03", "acme", "private_test", state.review.head_sha,
+    ))
+    data = json.loads(prompt.splitlines()[-1])
+    assert data["requirements"] == [["Export CSV"]] and data["anchor"] == ["Download a spreadsheet"]
+    answer = tmp_path / "reply.json"
+    lead = {"anchor": 1, "requirement": 1, "other": 1}
+    reply = {"context": data["context"], "matches": [lead]}
+    answer.write_text(json.dumps(reply))
+    respond = ["--rule-reply", str(answer)]
+    assert main([*request, *respond]) == 0
+    leads = capsys.readouterr().out
+    assert "Local suggestion" in leads and "--revision-check 1 AC-01" in leads
+    assert all(s not in leads for s in (
+        "accepted_exception", "Private rationale", "Private update", "private_test",
+    ))
+    for bad in ([*find, *respond], [*find, "--reviewer", "Other", *respond],
+                [*args, "--find-earlier", "2"], [*args, "--rule-request"],
+                [*request, "--revision-check", "1", "AC-01"],
+                [*request, "--rule-request", *respond]):
+        with pytest.raises(SystemExit):
+            main(bad)
+        assert not capsys.readouterr().out
+    answer.write_text(json.dumps({**reply, "matches": [lead, {**lead, "other": 3}]}))
+    with pytest.raises(SystemExit):
+        main([*request, *respond])
+    assert not capsys.readouterr().out and record.read_bytes() == before

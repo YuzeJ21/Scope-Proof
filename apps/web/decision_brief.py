@@ -15,8 +15,10 @@ from scopeproof_core.reporting.requirement_timeline import export_requirement_ti
 from scopeproof_core.reviews.ci_continuation import MAX_CI_CONTINUATION_BYTES
 from scopeproof_core.reviews.decision_inputs import (
     MAX_DECISION_FILES,
+    PreviousCheck,
     RequirementAtDecision,
     earlier_checks,
+    earlier_wording,
     locate_decision_inputs,
     traceable_ids,
 )
@@ -199,8 +201,72 @@ def _show_decision_trace(trace: RequirementAtDecision) -> None:
         st.text("\n".join(lines) or f"{report.role.title()} · No mapped tests")
 
 
+def _search_earlier_wording(
+    state: ReviewState, cid: str, reviewer: str, key: str, choices: dict[str, PreviousCheck],
+) -> None:
+    if not st.toggle("Search earlier wording", key=f"search_{key}"):
+        return
+    revision = st.selectbox(
+        "Revision to search", sorted({c.revision for c in choices.values()}, reverse=True),
+        key=f"revision_{key}",
+    )
+    try:
+        rules = earlier_wording(state, cid, revision, reviewer)
+    except ValueError:
+        st.caption("Choose an earlier ID manually. This selection exceeds the search limits.")
+        return
+    raw = ""
+    suggestions = ()
+    if reviewer.strip() and st.toggle(
+        "Prepare a local rewrite request", key=f"local_rules_{rules.context}",
+    ):
+        st.caption(
+            "Review the current wording and all confirmed requirements in that revision "
+            "before copying. Use a local assistant with tools disabled. ScopeProof sends nothing."
+        )
+        st.code(rules.prompt(), language=None, wrap_lines=True)
+        raw = st.text_area(
+            "Earlier wording reply", max_chars=MAX_REPLY_BYTES,
+            key=f"earlier_reply_{rules.context}",
+        )
+        if raw:
+            try:
+                suggestions = rules.read(raw)
+            except ValueError as error:
+                st.warning(str(error))
+    leads = rules.leads(suggestions)
+    if not leads:
+        st.caption("No sentence leads. Choose an earlier ID manually to inspect the full text.")
+        return
+    st.caption(
+        "Compare complete wording before relying on a sentence match. "
+        "Opening a lead replaces only the earlier ID selected for that revision."
+    )
+    grouped = {}
+    for pointer, reason in leads.items():
+        other = rules.ids[pointer.requirement - 1]
+        grouped.setdefault(other, []).append(rules.describe(pointer, reason))
+    for other, descriptions in grouped.items():
+        st.text("\n\n".join(descriptions))
+        if other == cid:
+            st.caption("Already present in the same-ID trace.")
+        elif st.button(
+            f"Compare revision {revision} · {other}",
+            key=f"compare_lead_{rules.context}_{source_text_sha256(raw)}_{other}",
+        ):
+            keep = [
+                label for label in st.session_state.get(key, ())
+                if label in choices and choices[label].revision != revision
+            ]
+            label = next(
+                name for name, item in choices.items()
+                if item.revision == revision and item.criterion_id == other
+            )
+            st.session_state[key] = [*keep, label]
+
+
 def _compare_earlier_ids(
-    state: ReviewState, key: str, cid: str,
+    state: ReviewState, key: str, cid: str, reviewer: str,
 ) -> tuple[tuple[int, str], ...]:
     choices = {item.label(): item for item in earlier_checks(state, cid)}
     if not choices:
@@ -211,8 +277,10 @@ def _compare_earlier_ids(
             f"{len(matches)} earlier checks use the same wording under another ID. "
             "Choose one to inspect the earlier decision."
         )
+    picker = f"previous_ids_{key}_{cid}"
+    _search_earlier_wording(state, cid, reviewer, picker, choices)
     picked = st.multiselect(
-        "Compare earlier requirement IDs", list(choices), key=f"previous_ids_{key}_{cid}",
+        "Compare earlier requirement IDs", list(choices), key=picker,
         help="Choose one other ID per revision. Matching wording cannot establish continuity. "
         "Both decision histories stay separate.",
     )
@@ -246,6 +314,7 @@ def _compare_earlier_ids(
 
 def _locate_files(
     state: ReviewState, key: str, prepare: Callable[..., Callable[[], str]], review_expired: Event,
+    reviewer: str,
 ) -> None:
     if not any(e.criterion_id is None for e in state.resolution_events) or not st.toggle(
         "Locate files cited by final decisions", key=f"find_decision_files_{key}",
@@ -259,7 +328,10 @@ def _locate_files(
         help="Choose up to ten original manifests or saved comparisons in any order.",
     )
     if not uploads:
-        return
+        st.caption(
+            "Start with a current requirement to see prior decisions and missing files. "
+            "Upload original reports when available. No CI results are assumed."
+        )
     if len(uploads) > MAX_DECISION_FILES or any(
         f.size > MAX_CI_CONTINUATION_BYTES for f in uploads
     ):
@@ -271,8 +343,16 @@ def _locate_files(
         help="Compare each revision with the confirmed current definition. Test positions "
         "restart in each file. Missing files or unresolved links hide the affected report rows.",
     )
+    if not uploads:
+        if not cid:
+            return
+        if not state.bundle or not state.criteria_revision.confirmed or not any(
+            c.criterion_id == cid for c in state.criteria_revision.criteria
+        ):
+            st.caption("Choose a confirmed current requirement or supply the original files.")
+            return
     try:
-        checks = _compare_earlier_ids(state, key, cid) if cid else ()
+        checks = _compare_earlier_ids(state, key, cid, reviewer) if cid else ()
     except ValueError:
         st.warning("Choose at most one earlier ID per revision.")
         return
@@ -348,7 +428,7 @@ def render_requirement_timeline(
     """Offer complete JSON or a focused HTML brief, bound to the current saved view."""
     if visible is None:
         context = f"{fingerprint}_{source_text_sha256(reviewer)}"
-        _locate_files(state, context, prepare, review_expired)
+        _locate_files(state, context, prepare, review_expired, reviewer)
 
         def complete(current: ReviewState) -> str:
             catalog = build_decision_history(current, expected_state_fingerprint=fingerprint)

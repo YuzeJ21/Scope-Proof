@@ -33,6 +33,7 @@ from scopeproof_core.schemas.models import (
     normalized_criteria_sha256,
 )
 from scopeproof_core.storage.json_store import JsonReviewStore
+from scopeproof_core.verification.rule_pairs import RuleSearch
 
 MAX_DECISION_FILES = 10
 _File = Annotated[int, Field(ge=1, le=MAX_DECISION_FILES)]
@@ -143,7 +144,7 @@ class DecisionInputs(_Row):
     guidance: Literal[_GUIDANCE] = _GUIDANCE
     review_id: LocalReviewId
     state_fingerprint: Fingerprint
-    file_count: int = Field(gt=0, le=MAX_DECISION_FILES)
+    file_count: int = Field(ge=0, le=MAX_DECISION_FILES)
     events: tuple[DecisionLocation, ...]
     unreadable: tuple[_File, ...]
     unreferenced: tuple[_File, ...]
@@ -152,6 +153,15 @@ class DecisionInputs(_Row):
     def _trace_scope(self) -> "DecisionInputs":
         traced = self.format != "scopeproof-decision-inputs-v1"
         comparing = self.format == "scopeproof-decision-inputs-v3"
+        if not self.file_count and (
+            not comparing or self.unreadable or self.unreferenced
+            or any(
+                e.lookup in {"located", "mapping_sources_required", "invalid_reports"}
+                or e.comparisons or e.warnings or any(i.files for i in e.inputs)
+                for e in self.events
+            )
+        ):
+            raise ValueError("An index without files cannot establish any report results.")
         if comparing != (self.previous_checks is not None):
             raise ValueError("Earlier ID choices require the comparison index.")
         if any((event.trace is not None) != traced for event in self.events):
@@ -316,6 +326,24 @@ def earlier_checks(state: ReviewState, cid: str) -> tuple[PreviousCheck, ...]:
     return tuple(sorted(rows, key=lambda r: ("text" in r.changed_fields, -r.revision)))
 
 
+def earlier_wording(
+    state: ReviewState, cid: str, revision: int, reviewer: str,
+) -> RuleSearch:
+    """Offer sentence pointers without providing decisions or CI to the assistant."""
+    if revision not in {row.revision for row in earlier_checks(state, cid)}:
+        raise ValueError("Choose an earlier revision from the available comparison options.")
+    prior = next(
+        b for b in state.analysis_history if b.criteria_revision_number == revision
+        and b.review.review_id == state.review.review_id and b.review.can_analyze
+    )
+    anchor = next(c for c in state.criteria_revision.criteria if c.criterion_id == cid)
+    return RuleSearch.for_build(
+        anchor.text, {c.criterion_id: c.text for c in prior.criteria},
+        selection=f"decision-history:{JsonReviewStore.state_fingerprint(state)}:{cid}",
+        other=str(revision), reviewer=reviewer,
+    )
+
+
 def _trace(
     state: ReviewState, cid: str, n: int, bundle: ReviewBundle | None, previous: int | None,
     reports: tuple[ReportPositions, ...], *, anchor: str,
@@ -354,7 +382,11 @@ def locate_decision_inputs(
     state: ReviewState, files: tuple[bytes, ...], *, criterion_id: str | None = None,
     previous_options: bool = False, revision_checks: tuple[tuple[int, str], ...] = (),
 ) -> DecisionInputs:
-    if not 1 <= len(files) <= MAX_DECISION_FILES or any(
+    if not files:
+        if not criterion_id:
+            raise ValueError("Select a current criterion to trace a decision without CI files.")
+        previous_options = True
+    if len(files) > MAX_DECISION_FILES or any(
         len(raw) > MAX_CI_CONTINUATION_BYTES for raw in files
     ):
         raise ValueError("Choose up to ten original CI manifests or saved comparisons.")

@@ -124,7 +124,11 @@ from scopeproof_core.reviews.ci_status import (
     saved_test_positions,
 )
 from scopeproof_core.reviews.comparison import compare_reviews
-from scopeproof_core.reviews.decision_inputs import MAX_DECISION_FILES, locate_decision_inputs
+from scopeproof_core.reviews.decision_inputs import (
+    MAX_DECISION_FILES,
+    earlier_wording,
+    locate_decision_inputs,
+)
 from scopeproof_core.reviews.junit_lookup import find_titles, junit_name_request
 from scopeproof_core.reviews.junit_suggestions import assigned_name_cautions
 from scopeproof_core.reviews.lifecycle import (
@@ -1531,6 +1535,16 @@ def _output_plan(plan: SheetPlan | PrivateReturn, args: argparse.Namespace) -> N
 
 
 def _locate_decision_ci(args: argparse.Namespace) -> int:
+    search = args.find_earlier is not None
+    if search and (
+        not args.criterion or args.inputs or args.previous_options or args.revision_check
+    ):
+        raise ValueError("Find earlier wording separately with --criterion and --find-earlier.")
+    if not search and (args.rule_request or args.rule_reply is not None or args.reviewer):
+        raise ValueError("Use the local assistant options only with --find-earlier.")
+    if (args.rule_request or args.rule_reply is not None) and not args.reviewer.strip():
+        raise ValueError("Provide --reviewer for the local wording exchange.")
+    reply = _read_idea_reply(args.rule_reply, None) if args.rule_reply is not None else None
     if len(args.inputs) > MAX_DECISION_FILES:
         raise ValueError("Choose up to ten manifests or saved comparisons.")
     files = tuple(
@@ -1542,6 +1556,24 @@ def _locate_decision_ci(args: argparse.Namespace) -> int:
         if state.review.review_id != args.review_id:
             raise ValueError("Choose the original saved review.")
         _require_saved_fingerprint(state, args.expected_state_fingerprint)
+        if search:
+            rules = earlier_wording(state, args.criterion, args.find_earlier, args.reviewer)
+            if args.rule_request:
+                _print_check(rules.prompt())
+                return 0
+            suggested = rules.read(reply) if reply is not None else ()
+            lines = ["Private reading leads only. Review the complete definitions independently."]
+            for pointer, reason in rules.leads(suggested).items():
+                cid = rules.ids[pointer.requirement - 1]
+                follow = (
+                    "Already in the same-ID trace." if cid == args.criterion
+                    else f"--revision-check {args.find_earlier} {cid}"
+                )
+                lines.append(f"{rules.describe(pointer, reason)}\n{follow}")
+            if len(lines) == 1:
+                lines.append("No leads. Inspect earlier IDs manually with --previous-options.")
+            _print_check("\n\n".join(lines))
+            return 0
         checks = []
         for revision, cid in args.revision_check or ():
             if not re.fullmatch(r"0|[1-9][0-9]{0,9}", revision):
@@ -3300,7 +3332,18 @@ def _parser() -> argparse.ArgumentParser:
         "locate-decision-ci", help="Match supplied CI files against saved final decisions",
     )
     locate.add_argument("review_id")
-    locate.add_argument("inputs", nargs="+", metavar="FILE", help="Up to ten files in any order")
+    locate.add_argument(
+        "inputs", nargs="*", metavar="FILE",
+        help="Up to ten files in any order. Omit to trace a current criterion before recovery.",
+    )
+    locate.add_argument(
+        "--find-earlier", type=int, metavar="REVISION",
+        help="Search one earlier revision privately for sentences related to --criterion.",
+    )
+    locate.add_argument("--reviewer", default="", help="Bind the optional local wording exchange")
+    rewrite = locate.add_mutually_exclusive_group()
+    rewrite.add_argument("--rule-request", action="store_true", help="Print wording for local use")
+    rewrite.add_argument("--rule-reply", metavar="FILE", help="Inspect local sentence pointers")
     locate.add_argument("--storage-dir", default=".scopeproof/reviews")
     locate.add_argument("--criterion", help="Trace one criterion at each final event")
     locate.add_argument(

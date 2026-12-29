@@ -3310,6 +3310,27 @@ stays in `trace`. The additional `compared` trace shows only the selected
 revision’s own event order, decision and cited rows. An old exception or
 result cannot resolve the current check.
 
+Start without CI files to see which reports are missing. In the workbench
+choose a current check before uploading. **Search earlier wording** looks
+for shared language in a retained revision with other IDs. If the wording
+changed substantially, **Prepare a local rewrite request** shows the
+current requirement and every confirmed requirement from that revision.
+Inspect the wording first. Use a local assistant with tools disabled.
+ScopeProof makes no model call. You can also select an ID manually.
+
+```sh
+scopeproof locate-decision-ci REVIEW_ID --criterion AC-03 --previous-options
+scopeproof locate-decision-ci REVIEW_ID --criterion AC-03 --find-earlier 1
+scopeproof locate-decision-ci REVIEW_ID --criterion AC-03 --find-earlier 1 --reviewer QA --rule-request
+scopeproof locate-decision-ci REVIEW_ID --criterion AC-03 --find-earlier 1 --reviewer QA --rule-reply pointers.json
+scopeproof locate-decision-ci REVIEW_ID --criterion AC-03 --revision-check 1 AC-01
+```
+
+The search prints private wording. Valid replies point only to sentences
+in the original selection. Choose an ID yourself to inspect the saved
+decision and missing roles. Supply the original files with the same ID
+selection when available. A file-free index has no CI results.
+
 To compare snapshots, select **All events** in **Resolution history** and
 choose **Download decision history JSON** at each point. Alternatively save
 the unfiltered output of `scopeproof decision-history REVIEW_ID`. These files

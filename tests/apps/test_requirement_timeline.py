@@ -268,3 +268,57 @@ def test_compare_retained_id_without_replacing_the_active_decision(tmp_path, mon
         compared()
     assert "previous_checks" not in downloads[-1]()
     assert record.read_bytes() == before
+
+
+def test_find_rewrite_locally_then_supply_original_ci_without_losing_the_selection(
+    tmp_path, monkeypatch, capsys,
+):
+    import json
+
+    from scopeproof_core.cli import main
+    from tests.reviews.test_decision_inputs import moved_decision
+
+    record, state, _, _, saved = moved_decision(tmp_path, wording="Download a spreadsheet")
+    original = record.read_bytes()
+    monkeypatch.setenv(WORKBENCH_STORAGE_ENV, str(record.parent))
+    downloads = _capture_downloads(monkeypatch, "Download decision file index")
+    app = _reopen(new_app(), state.review.review_id)
+    app.text_input(key="decision_reviewer").set_value("QA").run()
+    next(t for t in app.toggle if t.label == "Locate files cited by final decisions").set_value(
+        True,
+    ).run()
+    pick = next(s for s in app.selectbox if s.label == "Trace a requirement across decisions")
+    pick.set_value("AC-03").run()
+    assert not app.exception and "missing_inputs" in downloads[-1]()
+    next(t for t in app.toggle if t.label == "Search earlier wording").set_value(True).run()
+    assert any("No sentence leads" in c.value for c in app.caption)
+    request = next(t for t in app.toggle if t.label == "Prepare a local rewrite request")
+    request.set_value(True).run()
+    args = ["locate-decision-ci", record.stem, "--storage-dir", str(record.parent),
+            "--criterion", "AC-03"]
+    assert main([*args, "--find-earlier", "1", "--reviewer", "QA", "--rule-request"]) == 0
+    prompt = capsys.readouterr().out.strip()
+    assert any(c.value == prompt for c in app.code)
+    reply = {
+        "context": json.loads(prompt.splitlines()[-1])["context"],
+        "matches": [{"anchor": 1, "requirement": 1, "other": 1}],
+    }
+    next(a for a in app.text_area if a.label == "Earlier wording reply").set_value(
+        json.dumps(reply),
+    ).run()
+    assert "accepted_exception" not in downloads[-1]()
+    assert any("Local suggestion" in t.value and "Export CSV" in t.value for t in app.text)
+    next(b for b in app.button if b.label == "Compare revision 1 · AC-01").click().run()
+    missing = downloads[-1]
+    assert main([*args, "--revision-check", "1", "AC-01"]) == 0
+    assert missing() == capsys.readouterr().out
+    assert any("Event 1 · accepted exception" in t.value for t in app.text)
+    assert not any("Current #1 · Conflict" in t.value for t in app.text)
+    upload = next(w for w in app.file_uploader if w.label == "Decision CI files")
+    upload.set_value([("pair.json", saved, "application/json")]).run()
+    assert not app.exception and any("Current #1 · Conflict" in t.value for t in app.text)
+    with pytest.raises(DeferredExportUnavailable):
+        missing()
+    app.text_input(key="decision_reviewer").set_value("Different reviewer").run()
+    assert not any("Local suggestion" in t.value for t in app.text)
+    assert record.read_bytes() == original
