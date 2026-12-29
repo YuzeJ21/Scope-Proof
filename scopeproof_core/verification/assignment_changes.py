@@ -186,6 +186,26 @@ def compare_progress(current: AssignmentProgress, raw: bytes) -> ProgressChanges
 _AnswerField = Literal["artifact_reference", "scenario", "environment", "result", "limitations"]
 
 
+_Match = Literal["Earlier only", "Latest only", "Both", "Neither"]
+
+
+def _saved_matches(
+    first: TrackedCheck, last: TrackedCheck, names: list[str],
+) -> dict[str, _Match]:
+    """Use the decision comparison's missing-field and limitation normalization rules."""
+    left, right = first.observation_review, last.observation_review
+    if not (left and right and left.saved and left.saved == right.saved):
+        return {}
+    results = {}
+    for name in names:
+        a = name not in left.missing_fields and name not in left.different_fields
+        b = name not in right.missing_fields and name not in right.different_fields
+        results[name] = (
+            ("Both" if b else "Earlier only") if a else ("Latest only" if b else "Neither")
+        )
+    return results
+
+
 class ResponseChange(_Row):
     review_id: LocalReviewId
     criterion_id: str = Field(pattern=r"^AC-\d{2,}$")
@@ -199,8 +219,27 @@ class ResponseChange(_Row):
     added_fields: tuple[_AnswerField, ...]
     changed_fields: tuple[_AnswerField, ...]
     cleared_fields: tuple[_AnswerField, ...]
+    matches_saved: dict[_AnswerField, _Match] = Field(default_factory=dict)
+    saved: dict[str, str] | None = Field(default=None, exclude=True, repr=False)
     before: ObservationDraft | None = Field(default=None, exclude=True, repr=False)
     after: ObservationDraft | None = Field(default=None, exclude=True, repr=False)
+
+    def reminder(self) -> str:
+        if self.matches_saved:
+            summary = "Matches the linked observation · " + ", ".join(
+                f"{k.replace('_', ' ')} ({v})" for k, v in self.matches_saved.items()
+            )
+        else:
+            fields = (*self.changed_fields, *self.added_fields, *self.cleared_fields)
+            summary = (
+                "Changed fields · " + ", ".join(f.replace("_", " ") for f in fields)
+                if fields else f"{self.earlier} → {self.latest}"
+            )
+            summary += ". No comparison with a linked observation"
+        return (
+            f"Opened response comparison · {self.criterion_id} · {summary}. "
+            "Check the selected returns before deciding. Timing and execution are unverified."
+        )
 
 
 class ResponseChanges(_Row):
@@ -216,7 +255,9 @@ class ResponseChanges(_Row):
         "Earlier and latest follow your selections. File numbers count from one within each "
         "set. Only unique responses matching the issued check are compared field by field. "
         "A missing file does not mean fields were cleared. The saved decision is current. "
-        "Neither response proves what ran, when it ran or which version informed a decision."
+        "Matches compare changed fields with the linked observation where available. "
+        "Required fields left blank cannot match. Neither response proves what ran, "
+        "when it ran or which version informed a decision."
     )
 
     def export(self) -> str:
@@ -275,7 +316,9 @@ def compare_responses(
             action = "Inspect separately"
         elif row.decision or row.current == "Review closed":
             action = "Revisit decision"
+        matches = _saved_matches(first, row, [*changed, *added, *cleared])
         changes.append(ResponseChange(
+            matches_saved=matches, saved=row.observation_review.saved if matches else None,
             review_id=row.review_id, criterion_id=row.criterion_id, current=row.current,
             decision=row.decision, earlier=first.response, latest=row.response, action=action,
             earlier_files=first.files, latest_files=row.files, before=a, after=b,

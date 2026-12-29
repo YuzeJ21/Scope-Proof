@@ -729,6 +729,13 @@ includes local IDs, fingerprints, status and field names. It omits answer
 values. A missing file cannot establish that someone cleared an answer.
 Inspect repeated returns and mismatched plans separately.
 
+When both answers can be compared with a linked observation, the summary
+shows which version matches each edited field. Earlier and latest refer to
+your file choices. Matching text cannot establish when the work was done.
+Opening a check closes the private values. A reminder follows the check
+to the decision and final acceptance controls while the comparison, saved
+review and reviewer remain the same.
+
 To prepare a separate follow-up ZIP, include all received files and choose
 **Plan still-missing checks**. Only checks with no response that remain open
 on the same build are eligible. Restore any original CI manifests in the

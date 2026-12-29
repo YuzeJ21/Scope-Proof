@@ -313,6 +313,7 @@ if old_timeline := st.session_state.pop("timeline_download_lease", None):
 retire_ci_snapshot_download()
 retire_session_download()
 retire_handoff_download()
+st.session_state.pop("response_comparison_pin", None)
 handoff_launch = st.session_state.pop("handoff_launch", None)
 finish_request = st.session_state.pop("finish_return_request", None)
 prior_reanalysis_download = st.session_state.pop("reanalysis_download_expired", None)
@@ -527,6 +528,7 @@ def _retire_current_review_downloads() -> None:
 
 
 def _reset_analysis() -> None:
+    st.session_state.pop("response_notice", None)
     detach_ci_inspection()
     st.session_state.pop("handoff_return", None)
     _retire_current_review_downloads()
@@ -1014,6 +1016,7 @@ def _prepare_from_text(text: str, checklist: list[Criterion] | None = None) -> N
 def _hydrate_reopened_review(state: ReviewState) -> None:
     """Restore persisted review state without claiming its source snapshot is loaded."""
     detach_ci_inspection()
+    st.session_state.pop("response_notice", None)
     st.session_state.pop("handoff_return", None)
     _retire_current_review_downloads()
     clear_source_attachment()
@@ -2321,6 +2324,12 @@ with st.expander("Resume a saved review", expanded=False):
                 ):
                     st.session_state["handoff_inspection"] = inbox_request.inspection
                     st.session_state["decision_reviewer"] = inbox_request.inspection.reviewer
+                if (
+                    inbox_request.response
+                    and inbox_request.response.fingerprint == expected_saved_fingerprint
+                ):
+                    st.session_state["response_notice"] = inbox_request.response
+                    st.session_state["decision_reviewer"] = inbox_request.response.reviewer
                 if inbox_request.launch:
                     st.session_state["handoff_launch"] = inbox_request.launch
                 if inbox_request.criterion_id:
@@ -5084,6 +5093,17 @@ else:
         ):
             detach_ci_inspection()
             inspection = None
+        response_notice = st.session_state.get("response_notice")
+        if response_notice and (
+            review_truth_conflict or response_notice.fingerprint != expected_export_fingerprint
+            or response_notice.reviewer != decision_reviewer.strip() or inbox_return
+            or response_notice.pin != st.session_state.get("response_comparison_pin")
+        ):
+            st.session_state.pop("response_notice", None)
+            response_notice = None
+        if response_notice and response_notice.criterion_id == selected_id:
+            with decision_brief_slot:
+                st.warning(response_notice.message)
         shared_ci_notice = inspection.reminder() if inspection else ""
         if inspection and not final_acceptance_recorded and (
             reminder := inspection.reminder(selected_id)
@@ -5257,6 +5277,8 @@ else:
         new_reference_warning = False
         junit_follow_up = None
         with acceptance_ci_notice.container():
+            if response_notice:
+                st.warning(response_notice.message)
             if shared_ci_notice:
                 st.warning(shared_ci_notice)
             if not review_truth_conflict and not acceptance_note_conflict:

@@ -266,6 +266,17 @@ def detach_ci_inspection() -> None:
 
 
 @dataclass(frozen=True)
+class ResponseNotice:
+    """Carry only a redacted reminder from an explicitly opened comparison."""
+
+    fingerprint: str
+    reviewer: str = field(repr=False)
+    criterion_id: str
+    message: str
+    pin: str
+
+
+@dataclass(frozen=True)
 class InboxTarget:
     review_id: str
     criterion_id: str | None
@@ -273,6 +284,7 @@ class InboxTarget:
     returned: ReturnLaunch | None = None
     finish: bool = False
     inspection: CIInspection | None = None
+    response: ResponseNotice | None = None
 
 
 def continue_inbox_after_decision(
@@ -3118,6 +3130,7 @@ def _response_changes(
         except (ValueError, OSError):
             raise DeferredExportUnavailable(_EXPIRED) from None
 
+    st.session_state["response_comparison_pin"] = pin
     lease = st.session_state["response_changes_lease"] = Event()
     st.download_button(
         "Download response changes", data=_leased_download(render, lease, _EXPIRED),
@@ -3139,6 +3152,9 @@ def _response_changes(
         "Added fields": ", ".join(row.added_fields),
         "Changed fields": ", ".join(row.changed_fields),
         "Cleared fields": ", ".join(row.cleared_fields),
+        "Matches saved observation": ", ".join(
+            f"{k.replace('_', ' ')} ({v})" for k, v in row.matches_saved.items()
+        ) or "Not compared",
     } for row in rows], hide_index=True)
     i = st.selectbox(
         "Response change to inspect", range(len(rows)), key=f"response_choice_{pin}",
@@ -3148,19 +3164,27 @@ def _response_changes(
     if row.action == "Inspect separately":
         st.warning("Check repeated returns, the original plan and review context separately.")
         return None
-    if row.before and row.after and st.toggle(
-        "Show changed values privately", key=f"show_changes_{pin}_{i}",
-    ):
+    reveal = f"show_changes_{pin}_{i}"
+    open_key = f"open_response_{pin}_{i}"
+    if st.session_state.get(open_key):
+        st.session_state[reveal] = False
+        notice = ResponseNotice(
+            expected[row.review_id], reviewer.strip(), row.criterion_id, row.reminder(), pin,
+        )
+        return InboxTarget(row.review_id, row.criterion_id, response=notice)
+    if row.before and row.after and st.toggle("Show changed values privately", key=reveal):
         for name in (*row.changed_fields, *row.cleared_fields, *row.added_fields):
             st.text(name.replace("_", " ").capitalize())
+            if row.saved:
+                st.caption("Saved observation")
+                st.code(row.saved[name] or "(empty)", language=None, wrap_lines=True)
             for label, draft in (("Earlier", row.before), ("Latest", row.after)):
                 st.caption(label)
                 st.code(getattr(draft, name) or "(empty)", language=None, wrap_lines=True)
-    if st.button(
+    st.button(
         "Open affected decision" if row.action == "Revisit decision" else "Open affected check",
-        key=f"open_response_{pin}_{i}", help="Open the saved requirement without staging a return.",
-    ):
-        return InboxTarget(row.review_id, row.criterion_id)
+        key=open_key, help="Open the saved requirement without staging a return.",
+    )
     return None
 
 

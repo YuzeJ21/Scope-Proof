@@ -143,7 +143,8 @@ observations intact and flag any changed answer before download.
 Compare progress for the same issued ZIP across work sessions. Find
 changed decisions and omitted inputs even when the return order changes.
 Compare the original responses privately, including after a decision.
-Share which fields changed without exporting the answers.
+Share which fields changed without exporting the answers. Compare both
+versions with the saved observation and retain only a reminder while deciding.
 Inspect proposed CI beside a returned observation without attaching the
 proposal. Route ambiguous reports explicitly across matching worksheets
 and issued ZIPs. Keep saved comparisons pinned to their original reviews.

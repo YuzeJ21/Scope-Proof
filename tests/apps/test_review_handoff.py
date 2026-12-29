@@ -3395,3 +3395,60 @@ def test_private_return_comparison_expires_and_never_stages_an_answer(
     assert not app.exception and app.session_state["selected_criterion"] == "AC-03"
     assert "handoff_return" not in app.session_state
     assert all(store.load(k) == s for k, s in states.items())
+
+
+def test_follow_changed_response_to_the_linked_observation_and_retire_private_values(monkeypatch):
+    from tests.verification.test_assignment_progress import closed_assignment
+
+    store = JsonReviewStore(default_local_review_directory())
+    state, issued, returned = closed_assignment(store)
+    original = {p: p.read_bytes() for p in store.directory.glob("*.json")}
+    earlier = json.loads(returned)
+    earlier["checks"][0]["observation"].update(
+        result="Private original result", environment="Old private lab",
+        scenario="Old private steps",
+    )
+    latest = json.loads(returned)
+    latest["checks"][0]["observation"].update(scenario="New private steps", limitations="")
+    downloads = _capture_downloads(monkeypatch, "Download response changes")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value([state.review.review_id]).run()
+    app.toggle(key="track_worksheets").set_value(True).run()
+    app.file_uploader(key="issued_worksheets").set_value(
+        ("issued.zip", issued, "application/zip"),
+    ).run()
+    app.text_input(key="handoff_reviewer").set_value("QA").run()
+    app.file_uploader(key="handoff_sheets").set_value([
+        ("new.json", json.dumps(latest).encode(), "application/json"),
+    ]).run()
+    app.toggle(key="compare_responses").set_value(True).run()
+    picker = next(u for u in app.file_uploader if u.label == "Earlier response files")
+    picker.set_value([("old.json", json.dumps(earlier).encode(), "application/json")]).run()
+    assert not app.exception
+    text = downloads[-1]()
+    assert not any(s in text.lower() for s in ("private", "missing header", "one sample"))
+    row, = json.loads(text)["changes"]
+    assert row["matches_saved"] == {
+        "scenario": "Neither", "result": "Earlier only", "environment": "Latest only",
+        "limitations": "Earlier only",
+    }
+    next(t for t in app.toggle if t.label == "Show changed values privately").set_value(True).run()
+    assert any("Old private lab" in c.value for c in app.code)
+    assert any("Private original result" in c.value for c in app.code)
+    next(b for b in app.button if b.label == "Open affected decision").click().run()
+    assert not app.exception and app.session_state["review_state"] == state
+    assert not any("private steps" in c.value or "private lab" in c.value for c in app.code)
+    assert any("AC-01" in w.value and "Earlier only" in w.value and "result" in w.value
+               and "Neither" in w.value for w in app.warning)
+    assert "handoff_return" not in app.session_state
+    assert "private steps" not in repr(app.session_state["response_notice"])
+    latest["checks"][0]["observation"]["scenario"] = "Another private correction"
+    app.file_uploader(key="handoff_sheets").set_value([
+        ("new.json", json.dumps(latest).encode(), "application/json"),
+    ]).run()
+    assert "response_notice" not in app.session_state
+    next(b for b in app.button if b.label == "Open affected decision").click().run()
+    assert "response_notice" in app.session_state
+    app.text_input(key="decision_reviewer").set_value("Other").run()
+    assert "response_notice" not in app.session_state
+    assert {p: p.read_bytes() for p in original} == original
