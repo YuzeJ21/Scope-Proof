@@ -25,6 +25,7 @@ from scopeproof_core.verification.worksheet_archive import MAX_WORKBOOK_BYTES, W
 from scopeproof_core.verification.worksheet_ci import (
     WorkbookCI,
     WorkbookInputs,
+    compare_worksheet_rerun,
     inspect_worksheet_ci,
     scan_workbook,
     scan_worksheet,
@@ -234,11 +235,47 @@ def _select_reports(editor: _Editor) -> WorkbookInputs | None:
     return result
 
 
+def _rerun_preview(editor: _Editor, files: tuple[bytes, ...]) -> None:
+    sheet = editor.sheet
+    upload = st.file_uploader(
+        "Compare a new CI report", type=["json"],
+        key=f"new_report_{editor.ci_key}_{editor.position}",
+        max_upload_size=(MAX_CI_CONTINUATION_BYTES + 2**20 - 1) // 2**20,
+        help="Choose a manifest or a saved comparison starting from the last assigned CI file.",
+    )
+    if upload is None:
+        return
+    try:
+        report = compare_worksheet_rerun(sheet, files, upload.getvalue())
+    except ValueError as error:
+        st.warning(str(error))
+        return
+    st.caption(report.guidance)
+    st.text(f"Proposed manifest · SHA-256 {report.proposed_sha256}")
+    if report.check_sources:
+        st.warning(
+            "Review commit and source details on proposed report rows "
+            + ", ".join(map(str, report.check_sources))
+        )
+    for check in report.checks:
+        st.text(check.summary())
+    focus = report.checks[editor.index]
+    if focus.proposed_to_assigned:
+        st.text(
+            f"{focus.criterion_id} · Proposed test → assigned test · " + ", ".join(
+                f"{i} → {n or 'new'}" for i, n in enumerate(focus.proposed_to_assigned, 1)
+            )
+        )
+
+
 def _report_context(editor: _Editor, selection: WorkbookInputs | None) -> None:
     sheet = editor.sheet
     if not sheet.planned_ci:
         return
     cid = sheet.checks[editor.index].criterion_id
+    if selection and selection.files[editor.position]:
+        with st.expander("Check for CI changes since assignment"):
+            _rerun_preview(editor, selection.files[editor.position])
     with st.expander(f"Inspect original CI for {cid}"):
         for index, digest in enumerate(sheet.planned_ci, 1):
             role = "Current" if index == len(sheet.planned_ci) else "Previous"

@@ -244,6 +244,7 @@ from scopeproof_core.verification.worksheet_archive import (
     returned_files,
 )
 from scopeproof_core.verification.worksheet_ci import (
+    compare_worksheet_rerun,
     inspect_worksheet_ci,
     scan_workbook,
     scan_worksheet,
@@ -706,6 +707,22 @@ def _worksheet_ci(args: argparse.Namespace) -> int:
         _read_bounded_regular_file(Path(p), max_bytes=MAX_CI_CONTINUATION_BYTES, label="CI input")
         for p in args.manifest
     ])
+    if args.compare_rerun is not None:
+        number = args.sheet_number if archive else 1
+        if (
+            args.scan_workbook or args.candidate_zip is not None or args.criterion is not None
+            or number is None or not 1 <= number <= len(book.sheets)
+            or (not archive and args.sheet_number is not None)
+        ):
+            raise ValueError("Use --compare-rerun alone. For a ZIP choose --sheet-number.")
+        candidate = _read_bounded_regular_file(
+            Path(args.compare_rerun), max_bytes=MAX_CI_CONTINUATION_BYTES, label="Proposed CI",
+        )
+        result = compare_worksheet_rerun(
+            book.sheets[number - 1], sources.files[number - 1], candidate,
+        )
+        _print_check(result.model_dump_json(indent=2))
+        return 0
     if args.scan_workbook:
         if (
             not archive or not args.candidate_zip or args.criterion is not None
@@ -2453,6 +2470,10 @@ def _parser() -> argparse.ArgumentParser:
     worksheet_ci.add_argument("--criterion")
     worksheet_ci.add_argument("--sheet-number", type=int, help="Worksheet position in a ZIP")
     worksheet_ci.add_argument("--manifest", action="append", required=True, metavar="FILE")
+    worksheet_ci.add_argument(
+        "--compare-rerun", metavar="FILE",
+        help="Compare a proposed manifest or continued pair against the planned reports.",
+    )
     worksheet_ci.add_argument(
         "--candidate-zip", metavar="FILE",
         help="Search without importing. Omit --criterion to compare all checks on one worksheet.",

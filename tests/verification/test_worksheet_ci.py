@@ -130,3 +130,79 @@ def test_offline_ci_inspection_has_positions_and_requires_all_bound_reports(tmp_
     with pytest.raises(SystemExit):
         main(args)
     assert not capsys.readouterr().out and source.read_bytes() == worksheet
+
+
+def proposed_rerun():
+    from scopeproof_core.reviews.ci_comparison import compare_ci_status
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation
+
+    state, *_ = gap_sources()
+    worksheet, files = offline_inputs()
+    data = json.loads(files[-1])
+    data["expected_tests"]["AC-03"] = ["fresh_private"]
+    data["runs"] = [dict(
+        data["runs"][0], outcomes={"category_filter": "failed", "fresh_private": "skipped"},
+    )]
+    proposed = json.dumps(data).encode()
+    pair = compare_ci_status(state.bundle, files[-1], proposed)
+    return worksheet, files, proposed, export_ci_continuation(pair).encode()
+
+
+def test_new_rerun_against_original_worksheet_keeps_disputes_and_lost_positions(tmp_path, capsys):
+    worksheet, files, proposed, pair = proposed_rerun()
+    path = tmp_path / "q.json"
+    path.write_bytes(worksheet)
+    rerun = tmp_path / "rerun.json"
+    args = ["worksheet-ci", str(path), "--reviewer", "QA", "--compare-rerun", str(rerun)]
+    for i, raw in enumerate(reversed(files)):
+        source = tmp_path / f"planned{i}.json"
+        source.write_bytes(raw)
+        args.extend(["--manifest", str(source)])
+    rerun.write_bytes(pair)
+    assert main(args) == 0
+    output = capsys.readouterr().out
+    assert all(k not in output for k in ["private", "category_filter", "https:", "csv_header"])
+    result = json.loads(output)
+    assert result["planned_ci"] == json.loads(worksheet)["planned_ci"]
+    assert result["proposed_sha256"] == sha256(proposed).hexdigest()
+    one, two = result["checks"]
+    assert one["criterion_id"] == "AC-01" and one["conflicts"] == [1]
+    assert one["lost_rows"] == [1, 2] and one["failed"] == [1]
+    assert two["criterion_id"] == "AC-03"
+    assert two["removed"] == [1] and two["added"] == [1] and two["skipped"] == [1]
+    rerun.write_bytes(proposed)
+    assert main(args) == 0 and capsys.readouterr().out == output
+
+    def altered(raw, **fields):
+        return json.dumps(dict(json.loads(raw), **fields)).encode()
+
+    invalid = json.loads(pair)
+    invalid["review"]["criteria_revision_number"] += 1
+    stale = json.loads(proposed)
+    stale["runs"][0]["head_sha"] = "c" * 40
+    for data in (
+        files[0], files[1], altered(proposed, pr_number=1234), json.dumps(invalid).encode(),
+        altered(proposed, criteria_sha256="a" * 64), json.dumps(stale).encode(),
+        json.dumps(dict(json.loads(pair), previous=json.loads(pair)["current"])).encode(),
+    ):
+        rerun.write_bytes(data)
+        with pytest.raises(SystemExit):
+            main(args)
+        output = capsys.readouterr()
+        assert not output.out and "private" not in output.err
+    assert path.read_bytes() == worksheet
+
+    book, issued, other = offline_zip()
+    pack, original = tmp_path / "checks.zip", tmp_path / "pair.json"
+    pack.write_bytes(book)
+    original.write_bytes(issued)
+    rerun.write_bytes(pair)
+    args = ["worksheet-ci", str(pack), "--reviewer", "QA", "--manifest", str(original),
+            "--compare-rerun", str(rerun), "--sheet-number"]
+    assert main([*args, "1"]) == 0
+    assert json.loads(capsys.readouterr().out) == result
+    extra = tmp_path / "other.json"
+    extra.write_bytes(other)
+    with pytest.raises(SystemExit):
+        main([*args, "2", "--manifest", str(extra)])
+    assert not capsys.readouterr().out

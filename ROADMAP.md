@@ -160,7 +160,9 @@ mapped tests across the saved requirements before choosing a member.
 Use the selected requirement to locate missing attempts, later reruns or
 other jobs from a saved attempt in one-run JSON reports. Choose several
 reports from the same ZIP without uploading it again.
-Offline, search a report ZIP across worksheets once, flag shared test IDs
+During offline verification, compare a proposed rerun with the original
+assignment. Surface lost reports, changed mappings and contradictions
+without changing the return. Search a report ZIP across worksheets once, flag shared test IDs
 and inspect each build separately. Compare skips, missing positions and
 contradictions with the original mappings while keeping drafts intact.
 Copy a job link

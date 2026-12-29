@@ -811,6 +811,15 @@ scopeproof worksheet-ci checks.json --reviewer QA --criterion AC-01 \
   --manifest current.json --manifest earlier.json
 ```
 
+If a rerun arrives during verification, keep the original reports selected.
+Open **Check for CI changes since assignment**. Supply a new manifest
+for the same PR, criteria and commit or a comparison starting from the
+exact last assigned file. Inspect conflicting results across all inputs,
+dropped rows, mapping changes, skips and attempt gaps for each check.
+The proposed report stays separate from the assignment and return. In
+the command above, replace `--criterion AC-01` with
+`--compare-rerun updated.json`. For a ZIP also specify `--sheet-number`.
+
 To find a missing report, use **Find mapped tests in a report ZIP** or
 add `--candidate-zip artifact.zip` to the command above. Compare the
 member numbers with `scopeproof inspect-ci-artifact artifact.zip` in the

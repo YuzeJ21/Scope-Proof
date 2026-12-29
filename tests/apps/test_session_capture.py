@@ -408,3 +408,40 @@ def test_capture_in_place_can_return_to_the_same_review_without_transferring_fil
     assert app.text_input(key=runtime_key(app, "runtime_result")).value == "One row missing"
     assert not app.session_state["review_state"].review.final_acceptance
     assert path.read_bytes() == before
+
+
+def test_inspect_new_rerun_while_recording_offline_observations(monkeypatch):
+    from tests.verification.test_worksheet_ci import proposed_rerun
+
+    returns = _capture_downloads(monkeypatch, "Download return file")
+    worksheet, files, proposed, pair = proposed_rerun()
+    app = new_app()
+    _open(app, worksheet)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    _field(app, "What did you check?").set_value("Do not replace").run()
+    label = "Original CI files for this worksheet"
+    original = next(u for u in app.file_uploader if u.label == label)
+    original.set_value([
+        (str(i) + ".json", b, "application/json") for i, b in enumerate(files)
+    ]).run()
+
+    def compare(raw):
+        field = next(u for u in app.file_uploader if u.label == "Compare a new CI report")
+        field.set_value(("file.json", raw, "application/json")).run()
+        assert not app.exception
+
+    compare(pair)
+    assert any("AC-01" in t.value and "Conflicting" in t.value for t in app.text)
+    assert any("AC-03" in t.value and "Removed" in t.value for t in app.text)
+    assert _field(app, "What did you check?").value == "Do not replace"
+    _click(app, "Next check")
+    assert any("AC-03" in t.value and "Removed" in t.value for t in app.text)
+    compare(files[-1])
+    assert not any("Removed" in t.value for t in app.text)
+    assert any("different" in w.value for w in app.warning)
+    compare(proposed)
+    _click(app, "Prepare return file")
+    expected = json.loads(worksheet)
+    expected["checks"][0]["observation"]["scenario"] = "Do not replace"
+    assert json.loads(returns[-1]()) == expected and not app.session_state["review_state"]
