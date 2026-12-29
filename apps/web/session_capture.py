@@ -25,6 +25,7 @@ from scopeproof_core.verification.worksheet_ci import (
     WorkbookCI,
     WorkbookInputs,
     inspect_worksheet_ci,
+    scan_workbook,
     scan_worksheet,
     workbook_inputs,
 )
@@ -90,7 +91,7 @@ def _open_worksheet(
     sheet = book.sheets[position]
     if index is None:
         index = next((i for i, c in enumerate(sheet.checks) if c.observation.missing()), 0)
-    # Keep only the book's report picker. Never transfer the fields or candidate ZIP.
+    # Keep workbook-level pickers. Never transfer fields or a single-sheet candidate ZIP.
     st.session_state["observation_editor"] = _Editor(
         sheet, index, workbook=book, position=position, ci_key=ci_key or uuid4().hex,
     )
@@ -141,6 +142,65 @@ def _open_file() -> None:
         st.rerun()
 
 
+def _search_workbook(book: WorksheetArchive, inputs: WorkbookInputs, editor: _Editor) -> None:
+    upload = st.file_uploader(
+        "Search a report ZIP across worksheets", type=["zip"],
+        key=f"workbook_zip_{editor.ci_key}", max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20,
+        help="Optional local lookup. Only worksheets with all their original files are searched.",
+    )
+    if upload is None:
+        return
+    try:
+        search = scan_workbook(book, inputs, upload.getvalue())
+    except ValueError as error:
+        st.warning(str(error))
+        return
+    index = search.index
+    st.caption(index.guidance)
+    if index.not_searched:
+        st.caption("Not searched · worksheets " + ", ".join(map(str, index.not_searched)))
+    if any(member.multiple_worksheets for member in index.members):
+        st.warning(
+            "Several worksheets share test IDs in the same report. Check the original job "
+            "and tested commit before attributing a result to any PR."
+        )
+    rows = []
+    for member in index.members:
+        for lead in member.leads or (None,):
+            rows.append({
+                "Member": member.member, "Report type": member.kind,
+                "Same bytes as": str(member.same_bytes_as or ""),
+                "Worksheet": str(lead.sheet_number) if lead else "No lead",
+                "Current checks": ", ".join(lead.current) if lead else "",
+                "Previous checks": ", ".join(lead.previous) if lead else "",
+            })
+    st.dataframe(rows, hide_index=True)
+    if not search.targets:
+        return
+    key = f"workbook_inspect_{editor.ci_key}_{sha256(index.model_dump_json().encode()).hexdigest()}"
+    number = st.selectbox(
+        "Inspect report leads on worksheet", list(search.targets), index=None, key=key,
+        placeholder="Choose a worksheet without switching drafts",
+    )
+    if number is None:
+        return
+    sheet = book.sheets[number - 1]
+    context = sheet.context
+    st.text(f"Preview only · {context.repository} PR #{context.pr_number} · {context.head_sha}")
+    scan = search.inspect(number)
+    focus = next((
+        c.criterion_id for c in scan.checks
+        if c.current.members or (c.previous and c.previous.members)
+    ), sheet.checks[0].criterion_id)
+    render_scan(
+        scan, focus=focus, key=f"{key}_{number}", label="Inspect workbook ZIP members for",
+    )
+    st.caption(
+        f"End of preview. You are editing worksheet {editor.position + 1} · "
+        f"PR #{editor.sheet.context.pr_number}. No observations were filled."
+    )
+
+
 def _select_reports(editor: _Editor) -> WorkbookInputs | None:
     book = editor.workbook or WorksheetArchive(sheets=(editor.sheet,))
     if not any(s.planned_ci for s in book.sheets):
@@ -166,6 +226,8 @@ def _select_reports(editor: _Editor) -> WorkbookInputs | None:
             {"Worksheet": row.sheet_number, "Check": row.criterion_id, "CI follow-up": row.label()}
             for row in result.summary.items
         ], hide_index=True)
+        if len(book.sheets) > 1:
+            _search_workbook(book, result, editor)
     return result
 
 

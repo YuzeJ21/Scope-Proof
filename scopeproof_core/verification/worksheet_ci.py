@@ -1,11 +1,11 @@
-"""Inspect one worksheet's original reports locally without an active review or network."""
+"""Inspect worksheet reports locally without an active review or network."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 from scopeproof_core.reviews.ci_comparison import ConflictingObservation, report_conflicts
 from scopeproof_core.reviews.ci_continuation import parse_ci_continuation
@@ -22,12 +22,15 @@ from scopeproof_core.verification.recovery import (
     recovery_checklist,
 )
 from scopeproof_core.verification.report_candidates import (
+    Positions,
+    ReportArchive,
     ReportCandidates,
     ReportScan,
     find_reports,
+    scan_parsed,
     scan_reports,
 )
-from scopeproof_core.verification.session import VerificationSheet
+from scopeproof_core.verification.session import MAX_CHECKS, VerificationSheet
 from scopeproof_core.verification.worksheet_archive import WorksheetArchive
 
 _Row = Annotated[int, Field(ge=1, le=100)]
@@ -270,3 +273,120 @@ def workbook_inputs(book: WorksheetArchive, uploads: Sequence[bytes]) -> Workboo
                 lost_reports=len(view.lost_observations) if view else 0,
             ))
     return WorkbookInputs(WorkbookCI(items=tuple(items)), tuple(files))
+
+
+_Number = Annotated[int, Field(ge=1, le=10)]
+_Member = Annotated[int, Field(ge=1, le=32)]
+_Checks = Annotated[
+    tuple[Annotated[str, Field(pattern=r"^AC-\d{2,}$")], ...], Field(max_length=MAX_CHECKS),
+]
+
+
+class WorksheetLead(BaseModel, frozen=True, strict=True, extra="forbid"):
+    sheet_number: _Number
+    current: _Checks
+    previous: _Checks
+
+
+class WorkbookMember(BaseModel, frozen=True, strict=True, extra="forbid"):
+    member: _Member
+    kind: Literal["Unverified JUnit", "ScopeProof manifest", "Constructed example",
+                  "Unsupported report"]
+    same_bytes_as: _Member | None
+    leads: tuple[WorksheetLead, ...] = Field(max_length=10)
+
+    @computed_field
+    @property
+    def multiple_worksheets(self) -> bool:
+        return len(self.leads) > 1
+
+
+class WorkbookReportIndex(BaseModel, frozen=True, strict=True, extra="forbid"):
+    format: Literal["scopeproof-workbook-report-index-v1"] = "scopeproof-workbook-report-index-v1"
+    archive_sha256: _Digest
+    not_searched: tuple[_Number, ...]
+    members: tuple[WorkbookMember, ...] = Field(min_length=1, max_length=32)
+    guidance: str = (
+        "Leads only, in original ZIP order. Worksheet numbers follow the opened pack. "
+        "Only sheets with all original CI files were searched. Exact test IDs can recur "
+        "across builds. JUnit cannot identify a commit. Inspect each worksheet separately "
+        "and confirm the job, attempt, checkout and mapping. Nothing was imported."
+    )
+
+
+@dataclass(frozen=True, repr=False)
+class _SearchTarget:
+    criteria: tuple[str, ...]
+    head: str
+    reports: _Reports
+
+
+@dataclass(frozen=True, repr=False)
+class WorkbookSearch:
+    index: WorkbookReportIndex
+    archive: ReportArchive
+    targets: dict[int, _SearchTarget]
+
+    def inspect(self, number: int) -> ReportScan:
+        if number not in self.targets:
+            raise ValueError("Select a worksheet with all original CI files.")
+        target = self.targets[number]
+        return scan_parsed(
+            self.archive, target.criteria, target.head,
+            target.reports.current, target.reports.previous,
+        )
+
+
+def _matched(row: Positions | None) -> bool:
+    return bool(row and (row.passed or row.failed or row.skipped))
+
+
+def scan_workbook(
+    book: WorksheetArchive, inputs: WorkbookInputs, candidate_zip: bytes,
+) -> WorkbookSearch:
+    """Index one ZIP by worksheet without attributing a result to any build."""
+    archive = ReportArchive.read(candidate_zip)
+    leads: list[list[WorksheetLead]] = [[] for _ in archive.parsed]
+    targets = {}
+    skipped = []
+    for n, (sheet, files) in enumerate(zip(book.sheets, inputs.files, strict=True), 1):
+        if not files:
+            skipped.append(n)
+            continue
+        reports = _reports(sheet, files)
+        head = sheet.context.head_sha
+        ids = tuple(check.criterion_id for check in sheet.checks)
+        targets[n] = _SearchTarget(ids, head, reports)
+        # Use the same exclusions as single-check inspection. Retain no outcome matrix.
+        current: list[list[str]] = [[] for _ in leads]
+        previous: list[list[str]] = [[] for _ in leads]
+        for cid in ids:
+            detail = archive.detail(cid, head, reports.current, reports.previous)
+            for i, row in enumerate(detail.reports):
+                if _matched(row.current):
+                    current[i].append(cid)
+                if _matched(row.previous):
+                    previous[i].append(cid)
+        for i, matches in enumerate(leads):
+            if current[i] or previous[i]:
+                matches.append(WorksheetLead(
+                    sheet_number=n, current=tuple(current[i]), previous=tuple(previous[i]),
+                ))
+
+    kinds = {"junit": "Unverified JUnit", "manifest": "ScopeProof manifest",
+             "constructed": "Constructed example"}
+    members = []
+    seen = {}
+    for number, (_, report) in enumerate(archive.parsed, 1):
+        duplicate = None
+        if report:
+            duplicate = seen.get(report.artifact_sha256)
+            seen.setdefault(report.artifact_sha256, number)
+        members.append(WorkbookMember(
+            member=number, kind=kinds[report.format] if report else "Unsupported report",
+            same_bytes_as=duplicate, leads=tuple(leads[number - 1]),
+        ))
+    index = WorkbookReportIndex(
+        archive_sha256=archive.digest, not_searched=tuple(skipped), members=tuple(members),
+    )
+    return WorkbookSearch(index, archive, targets)

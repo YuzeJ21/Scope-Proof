@@ -42,6 +42,88 @@ def triage_reports(manifest):
     )
 
 
+def mixed_workbook():
+    from scopeproof_core.importers.ci_attempt import parse_ci_attempt
+    from scopeproof_core.verification.session import export_session, read_sheet
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.verification.test_recovery_checklist import gap_sources
+    from tests.verification.test_return_manifests import planned_returns
+
+    first, _, original = gap_sources()
+    (_, second), _, (_, other, _) = planned_returns()
+    xml = b'<testsuite name="private"><testcase name="shared"/></testsuite>'
+    test_id, = parse_ci_attempt(xml).outcomes
+    sheets, files, reports = [], [], []
+    for state, data in ((first, original), (second, other)):
+        manifest = json.loads(data)
+        manifest["expected_tests"]["AC-01"].append(test_id)
+        raw = json.dumps(manifest).encode()
+        files.append(raw)
+        checks = export_session(
+            state.bundle, "QA", ["AC-01"], planned_ci=(sha256(raw).hexdigest(),),
+        )
+        sheets.append(read_sheet(checks.encode()))
+        row = dict(manifest["runs"][0], outcomes={test_id: "failed"})
+        reports.append(dict(manifest, runs=[row]))
+    wrong = dict(reports[0], runs=[dict(reports[0]["runs"][0], head_sha="a" * 40)])
+    return WorksheetArchive(sheets=tuple(sheets)).return_zip(), files, archive(
+        ("private/a.json", json.dumps(reports[0]).encode()),
+        ("shared.xml", xml), ("other.json", json.dumps(reports[1]).encode()),
+        ("copy.xml", xml), ("wrong.json", json.dumps(wrong).encode()), ("bad.xml", b"<x"),
+    )
+
+
+def test_search_several_worksheets_once_without_assigning_shared_junit(
+    tmp_path, capsys, monkeypatch,
+):
+    from scopeproof_core.importers import ci_artifact
+
+    book, files, candidate = mixed_workbook()
+    sheet = tmp_path / "book.zip"
+    sheet.write_bytes(book)
+    artifact = tmp_path / "mixed.zip"
+    artifact.write_bytes(candidate)
+    args = ["worksheet-ci", str(sheet), "--scan-workbook", "--candidate-zip", str(artifact),
+            "--reviewer", "QA"]
+    for n, data in enumerate(files):
+        path = tmp_path / f"source{n}.json"
+        path.write_bytes(data)
+        args.extend(["--manifest", str(path)])
+    parse = ci_artifact.parse_ci_attempt
+    seen = []
+
+    def counted(payload):
+        seen.append(payload)
+        return parse(payload)
+
+    monkeypatch.setattr(ci_artifact, "parse_ci_attempt", counted)
+    assert main(args) == 0
+    assert len(seen) == 6
+    raw = capsys.readouterr().out
+    assert not any(t in raw for t in ("private", "https:", ".xml", ".json", "QA", "passed"))
+    data = json.loads(raw)
+    assert data["archive_sha256"] == sha256(candidate).hexdigest()
+    a, common, b, copy, wrong, broken = data["members"]
+    assert [r["sheet_number"] for r in a["leads"]] == [1]
+    assert [r["sheet_number"] for r in b["leads"]] == [2]
+    assert common["kind"] == "Unverified JUnit" and common["multiple_worksheets"]
+    assert [r["sheet_number"] for r in common["leads"]] == [1, 2]
+    assert common["leads"][0]["current"] == ["AC-01"]
+    assert copy["same_bytes_as"] == 2 and not wrong["leads"] and not broken["leads"]
+    assert main(args[:-2]) == 0
+    partial = json.loads(capsys.readouterr().out)
+    assert partial["not_searched"] == [2] and not partial["members"][2]["leads"]
+    for invalid in ([*args, "--sheet-number", "1"], [*args, "--criterion", "AC-01"],
+                    [*args, "--reviewer", "Other"]):
+        with pytest.raises(SystemExit):
+            main(invalid)
+        assert not capsys.readouterr().out
+    artifact.write_bytes(archive(("a.json", files[0]), ("../hidden.xml", b"<x/>")))
+    with pytest.raises(SystemExit):
+        main(args)
+    assert not capsys.readouterr().out and sheet.read_bytes() == book
+
+
 def test_worksheet_zip_maps_one_parse_to_all_selected_checks_and_keeps_disagreements(
     tmp_path, capsys, monkeypatch,
 ):

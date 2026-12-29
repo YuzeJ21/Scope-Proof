@@ -1,5 +1,6 @@
 """Find exact mapped test IDs across a validated ZIP without importing any results."""
 
+from dataclasses import dataclass
 from hashlib import sha256
 from typing import Annotated, Literal
 
@@ -68,14 +69,29 @@ def _conflicts(rows: list[Positions | None]) -> tuple[int, ...]:
     return tuple(sorted(passed & failed))
 
 
+@dataclass(frozen=True, repr=False)
+class ReportArchive:
+    """Bounded in-memory lookup. Keep names and parsed reports out of exported indexes."""
+
+    digest: str
+    parsed: tuple[tuple[str, ParsedCIAttempt | None], ...]
+
+    @classmethod
+    def read(cls, payload: bytes) -> "ReportArchive":
+        return cls(sha256(payload).hexdigest(), tuple(iter_ci_reports(payload)))
+
+    def detail(
+        self, cid: str, head: str, current: CIStatusManifest, previous: CIStatusManifest | None,
+    ) -> ReportCandidates:
+        return _detail(self.parsed, self.digest, cid, head, current, previous)
+
+
 def find_reports(
     payload: bytes, cid: str, head: str, current: CIStatusManifest,
     previous: CIStatusManifest | None = None,
 ) -> ReportCandidates:
     """Compare against caller-validated manifests. Never use candidate mappings as authority."""
-    return _detail(
-        tuple(iter_ci_reports(payload)), sha256(payload).hexdigest(), cid, head, current, previous,
-    )
+    return ReportArchive.read(payload).detail(cid, head, current, previous)
 
 
 def _detail(
@@ -203,14 +219,20 @@ def scan_reports(
     previous: CIStatusManifest | None = None,
 ) -> ReportScan:
     """Inspect once, in memory. Never combine different worksheets or untrusted mappings."""
+    return scan_parsed(ReportArchive.read(payload), criteria, head, current, previous)
+
+
+def scan_parsed(
+    archive: ReportArchive, criteria: tuple[str, ...], head: str, current: CIStatusManifest,
+    previous: CIStatusManifest | None = None,
+) -> ReportScan:
     if not 1 <= len(criteria) <= 512 or len(set(criteria)) != len(criteria):
         raise ValueError("Choose distinct requirements from one build.")
-    digest = sha256(payload).hexdigest()
-    parsed = tuple(iter_ci_reports(payload))
+    digest, parsed = archive.digest, archive.parsed
     checks = []
     details = {}
     for cid in criteria:
-        view = _detail(parsed, digest, cid, head, current, previous)
+        view = archive.detail(cid, head, current, previous)
         details[cid] = view
         checks.append(CheckHits(
             criterion_id=cid, current=_hits(view, current, head, parsed, previous=False),

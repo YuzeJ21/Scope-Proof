@@ -762,6 +762,20 @@ tests, duplicate reports and disagreements before choosing the report in
 the import flow. Confirm the original job, checkout and test mapping.
 The ZIP search leaves the worksheet and original CI history unchanged.
 
+For a pack of several worksheets, add the original CI files, then choose
+**Search a report ZIP across worksheets**. The CLI equivalent is
+
+```sh
+scopeproof worksheet-ci checks.zip --reviewer QA --scan-workbook \
+  --manifest comparison.json --manifest other-pr.json --candidate-zip artifact.zip
+```
+
+The index lists matching check IDs by worksheet and mapping. It omits file
+names, test names and outcomes. `not_searched` identifies worksheets without
+a complete set of original inputs. A test can appear on several PRs. Choose
+**Inspect report leads on worksheet** to compare one build without moving
+your draft. A match never attaches a report or fills an observation.
+
 Omit `--criterion` to scan all checks on one worksheet in a single pass.
 For example, use the first worksheet in a handoff with its pinned comparison.
 

@@ -146,8 +146,9 @@ The preview holds up to 300 jobs per attempt. Load up to 300 artifacts
 from the whole run separately, 20 at a time. Search loaded file names,
 IDs and live ZIP digests locally. For a ZIP with multiple reports, locate
 mapped tests across the saved requirements before choosing a member.
-Offline, search one worksheet at a time. Compare skips, missing positions
-and contradictions with the original mappings while keeping drafts intact.
+Offline, search a report ZIP across worksheets once, flag shared test IDs
+and inspect each build separately. Compare skips, missing positions and
+contradictions with the original mappings while keeping drafts intact.
 Copy a job link
 to JUnit results and verify the checkout separately. A listing does not
 establish which jobs produced reports.

@@ -237,6 +237,7 @@ from scopeproof_core.verification.worksheet_archive import (
 )
 from scopeproof_core.verification.worksheet_ci import (
     inspect_worksheet_ci,
+    scan_workbook,
     scan_worksheet,
     workbook_inputs,
 )
@@ -697,6 +698,17 @@ def _worksheet_ci(args: argparse.Namespace) -> int:
         _read_bounded_regular_file(Path(p), max_bytes=MAX_CI_CONTINUATION_BYTES, label="CI input")
         for p in args.manifest
     ])
+    if args.scan_workbook:
+        if (
+            not archive or not args.candidate_zip or args.criterion is not None
+            or args.sheet_number is not None
+        ):
+            raise ValueError("Use --scan-workbook with a worksheet ZIP and --candidate-zip only.")
+        candidate = _read_bounded_regular_file(
+            Path(args.candidate_zip), max_bytes=MAX_CI_ARTIFACT_BYTES, label="Candidate ZIP",
+        )
+        _print_check(scan_workbook(book, sources, candidate).index.model_dump_json(indent=2))
+        return 0
     if archive and args.criterion is None and args.sheet_number is None and not args.candidate_zip:
         _print_check(sources.summary.model_dump_json(indent=2))
         return 0
@@ -2381,6 +2393,10 @@ def _parser() -> argparse.ArgumentParser:
     worksheet_ci.add_argument(
         "--candidate-zip", metavar="FILE",
         help="Search without importing. Omit --criterion to compare all checks on one worksheet.",
+    )
+    worksheet_ci.add_argument(
+        "--scan-workbook", action="store_true",
+        help="Index one candidate ZIP against each worksheet with its original CI files.",
     )
     worksheet_ci.set_defaults(handler=_worksheet_ci)
     session = commands.add_parser(

@@ -119,6 +119,43 @@ def test_open_zip_switch_reviews_resume_and_reconcile_one_return(tmp_path, monke
     assert all(p.read_bytes() == raw for p, raw in before.items())
 
 
+def test_workbook_report_search_keeps_drafts_and_does_not_route_an_ambiguous_report(monkeypatch):
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.verification.test_candidate_reports import mixed_workbook
+
+    book, files, candidate = mixed_workbook()
+    downloads = _capture_downloads(monkeypatch, "Download return ZIP")
+    app = new_app()
+    _open(app, book)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    _field(app, "What did you check?").set_value("Private draft on one").run()
+    original = next(u for u in app.file_uploader if u.label == "Original CI files for this ZIP")
+    original.set_value([("m.json", b, "application/json") for b in files[::-1]]).run()
+    upload = next(
+        u for u in app.file_uploader if u.label == "Search a report ZIP across worksheets"
+    )
+    upload.set_value(("mixed.zip", candidate, "application/zip")).run()
+    assert not app.exception and any("Several worksheets" in w.value for w in app.warning)
+    assert not any("ZIP report" in d.value for d in app.dataframe)
+    picker = next(s for s in app.selectbox if s.label == "Inspect report leads on worksheet")
+    picker.set_value(2).run()
+    frame, = [d.value for d in app.dataframe if "ZIP report" in d.value]
+    assert list(frame["Current failures"])[:3] == ["Excluded", "", "2"]
+    assert _field(app, "What did you check?").value == "Private draft on one"
+    assert not _field(app, "What did you observe?").value
+    _click(app, "Open worksheet 2")
+    assert not _field(app, "What did you check?").value
+    assert any("Several worksheets" in w.value for w in app.warning)
+    _click(app, "Prepare return ZIP")
+    next(w for w in app.checkbox if w.label.startswith("Include all worksheets")).check().run()
+    payload = downloads[-1]()
+    first, second = WorksheetArchive.read(payload, returns_only=True).sheets
+    assert first.checks[0].observation.scenario == "Private draft on one"
+    assert not any(second.checks[0].observation.model_dump().values())
+    assert b"shared.xml" not in payload and b"junit.private" not in payload
+
+
 def test_use_one_ci_selection_across_checks_and_keep_it_out_of_returns(monkeypatch):
     from scopeproof_core.verification.worksheet_archive import WorksheetArchive
     from tests.verification.test_worksheet_ci import offline_zip
