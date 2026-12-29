@@ -102,6 +102,89 @@ def follow_up_args(store, tmp_path, states, issued, returned):
     ]
 
 
+def unfinished_assignment(store):
+    states, plan, issued, raw = progress_inputs(store)
+    response = json.loads(raw)
+    response["checks"][0]["observation"].update(result="", environment="Private pending lab")
+    response["checks"][1]["observation"].update(scenario="Old closed notes")
+    return states, plan, issued, json.dumps(response).encode()
+
+
+def test_resume_assignment_keeps_only_open_drafts_and_binds_every_return(tmp_path, capsys):
+    store = JsonReviewStore(tmp_path / "reviews")
+    states, plan, issued, returned = unfinished_assignment(store)
+    first, second = states
+    args = follow_up_args(store, tmp_path, states, issued, returned)
+    plain = [*args]
+    args.append("--resume-unfinished")
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    assert all(s not in raw for s in (
+        "Private pending lab", "Private assessment", "closed notes", "local-run-15", "QA",
+    ))
+    from scopeproof_core.verification.assignment_progress import AssignmentResume
+
+    preview = AssignmentResume.model_validate_json(raw)
+    with pytest.raises(ValueError):
+        preview.archive(preview.preview_sha256)
+    report = json.loads(raw)
+    assert [(r["review_id"], r["criterion_id"], r["response"]) for r in report["checks"]] == [
+        (first, "AC-01", "Incomplete"), (second, "AC-01", "Missing"),
+    ]
+    path = tmp_path / "resume.zip"
+    save = ["--sheet-zip", report["preview_sha256"], "--output", str(path)]
+    for invalid in ([*plain, *save], [*args, "--choose", first, "AC-03"],
+                    [*args, "--reviewer", "Other"], [*args, "--choose", second, "AC-01", *save],
+                    [*args, "--received", str(tmp_path / "received.json"), *save]):
+        with pytest.raises(SystemExit):
+            main(invalid)
+        assert not path.exists() and not capsys.readouterr().out
+    response = tmp_path / "received.json"
+    response.write_bytes(returned.replace(b"Private pending lab", b"Other pending lab"))
+    with pytest.raises(SystemExit):
+        main([*args, *save])
+    assert not path.exists()
+    response.write_bytes(returned)
+    assert main([*args, *save]) == 0
+    first_sheet, other_sheet = WorksheetArchive.read(path.read_bytes(), returns_only=True).sheets
+    row, = first_sheet.checks
+    assert row == read_sheet(returned).checks[0] and other_sheet == plan.sheets[1].sheet
+    assert b"Old closed notes" not in path.read_bytes()
+    with pytest.raises(SystemExit):
+        main([*args, *save])
+    response.write_bytes(filled_sheet(plan.sheets[0].sheet.export()))
+    assert main(args) == 0
+    assert [c["review_id"] for c in json.loads(capsys.readouterr().out)["checks"]] == [second]
+    assert all(store.load(k) == s for k, s in states.items())
+
+
+def test_private_resume_requires_all_original_ci_in_order():
+    from scopeproof_core.verification.assignment_progress import resume_assignment
+    from tests.verification.test_return_manifests import planned_returns
+
+    states, _, inputs = planned_returns()
+    key = states[0].review.review_id
+    saved = {key: states[0]}
+    reports = [inputs[2], inputs[0]]
+    original = sheet_plan(saved, "QA", [(key, "AC-03")], manifests={key: reports})
+    issued = original.archive(original.preview_sha256)
+    blank = original.sheets[0].sheet.export().encode()
+    for bad in ({}, {key: reports[::-1]}, {key: reports[1:]}):
+        with pytest.raises(ValueError):
+            resume_assignment(saved, "QA", issued, [blank], manifests=bad)
+    resume = resume_assignment(saved, "QA", issued, [blank], manifests={key: reports})
+    assert resume.checks[0].response == "Blank"
+    sheet, = WorksheetArchive.read(resume.archive(resume.preview_sha256), returns_only=True).sheets
+    assert sheet == read_sheet(blank)
+    edited = json.loads(blank)
+    edited["checks"][0]["question"] = "An altered question"
+    for disputed in ([blank, blank], [json.dumps(edited).encode()]):
+        with pytest.raises(ValueError):
+            resume_assignment(
+                saved, "QA", issued, disputed, choices=[(key, "AC-03")], manifests={key: reports},
+            )
+
+
 def test_only_still_missing_work_is_eligible_for_a_fresh_plan(tmp_path, capsys):
     from scopeproof_core.verification.sheet_pack import restore_sheet_plan
 

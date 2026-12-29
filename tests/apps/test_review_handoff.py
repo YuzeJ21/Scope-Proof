@@ -1398,6 +1398,49 @@ def test_open_disjoint_sheets_together_without_staging_or_blending_observations(
     assert path.read_bytes() == before and not state.review.final_acceptance
 
 
+def test_resume_unfinished_assignment_matches_cli_and_expires_on_draft_changes(
+    monkeypatch, capsys, tmp_path,
+):
+    from scopeproof_core.cli import main
+    from tests.verification.test_assignment_progress import follow_up_args, unfinished_assignment
+
+    store = JsonReviewStore(default_local_review_directory())
+    states, _, issued, returned = unfinished_assignment(store)
+    args = [*follow_up_args(store, tmp_path, states, issued, returned), "--resume-unfinished"]
+    assert main(args) == 0
+    pin = json.loads(capsys.readouterr().out)["preview_sha256"]
+    expected = tmp_path / "resume.zip"
+    assert main([*args, "--sheet-zip", pin, "--output", str(expected)]) == 0
+    downloads = _capture_downloads(monkeypatch, "Download private resume ZIP")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(states)).run()
+    app.toggle(key="track_worksheets").set_value(True).run()
+    app.file_uploader(key="issued_worksheets").set_value(
+        ("issued.zip", issued, "application/zip"),
+    ).run()
+    app.text_input(key="handoff_reviewer").set_value("QA").run()
+
+    def attach(data):
+        app.file_uploader(key="handoff_sheets").set_value(
+            [("one.json", data, "application/json")],
+        ).run()
+        assert not app.exception
+
+    attach(returned)
+    app.toggle(key="resume_assignments").set_value(True).run()
+    assert not downloads and not any("Private pending lab" in t.value for t in app.text)
+    consent = next(c for c in app.checkbox if c.label.startswith("Include private draft"))
+    assert not consent.value
+    consent.check().run()
+    old = downloads[-1]
+    assert old() == expected.read_bytes()
+    attach(returned.replace(b"Private pending lab", b"New pending lab"))
+    with pytest.raises(DeferredExportUnavailable):
+        old()
+    assert not next(c.value for c in app.checkbox if c.label.startswith("Include private draft"))
+    assert len(downloads) == 1 and all(store.load(k) == s for k, s in states.items())
+
+
 def test_plan_missing_after_decision_and_expire_on_new_response(monkeypatch, capsys, tmp_path):
     from scopeproof_core.cli import main
     from tests.verification.test_assignment_progress import follow_up_args, progress_inputs

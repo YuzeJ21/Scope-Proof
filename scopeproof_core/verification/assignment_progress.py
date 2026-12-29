@@ -88,6 +88,12 @@ class AssignmentProgress(_Row):
             if c.response == "Missing" and c.current in {"Open", "Restore CI inputs"}
         ]
 
+    def resumable(self) -> tuple[TrackedCheck, ...]:
+        return tuple(
+            c for c in self.checks if c.current in {"Open", "Restore CI inputs"}
+            and c.response in {"Missing", "Blank", "Incomplete"}
+        )
+
 
 def _current(
     state: ReviewState, reviewer: str, sheet: VerificationSheet,
@@ -219,6 +225,14 @@ def follow_up_plan(
     if not eligible or len(set(choices)) != len(choices) or set(choices) - set(eligible):
         raise ValueError("Choose only missing responses for unchanged, still-open checks.")
     selected = [item for item in eligible if not choices or item in choices]
+    return _original_plan(sources, reviewer, issued, files, progress, selected, manifests)
+
+
+def _original_plan(
+    sources: Mapping[str, ReviewState], reviewer: str, issued: bytes, files: Sequence[bytes],
+    progress: AssignmentProgress, selected: Sequence[tuple[str, str]],
+    manifests: Mapping[str, Sequence[bytes]] | None,
+) -> SheetPlan:
     originals = {
         s.context.review_id: s for s in WorksheetArchive.read(issued, issued_only=True).sheets
     }
@@ -227,3 +241,67 @@ def follow_up_plan(
         binding.update(sha256(raw).digest())
     fresh = sheet_plan(sources, reviewer, selected, manifests=manifests)
     return fresh.match_assignment(sources, reviewer, originals, binding.hexdigest())
+
+
+class ResumeCheck(_Row):
+    review_id: LocalReviewId
+    criterion_id: str = Field(pattern=r"^AC-\d{2,}$")
+    response: Literal["Missing", "Blank", "Incomplete"]
+    files: tuple[int, ...] = Field(max_length=1)
+
+
+class AssignmentResume(_Row):
+    """Private data stays in the in-memory return ZIP, outside the preview."""
+
+    format: Literal["scopeproof-resume-assignment-v1"] = "scopeproof-resume-assignment-v1"
+    checks: tuple[ResumeCheck, ...] = Field(min_length=1)
+    preview_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    workbook: WorksheetArchive | None = Field(default=None, exclude=True, repr=False)
+    guidance: str = (
+        "Private working copy. Incomplete checks include the exact returned draft. Missing "
+        "and blank checks start empty. Use Fill a verification file to continue. Keep the "
+        "originals. Compare each finished check once, replacing its earlier partial response. "
+        "No observation was verified and no decision was recorded."
+    )
+
+    def archive(self, expected: str) -> bytes:
+        if self.workbook is None or self.preview_sha256 != expected:
+            raise ValueError("Preview the selected checks, original assignment and returns again.")
+        return self.workbook.return_zip()
+
+
+def resume_assignment(
+    sources: Mapping[str, ReviewState], reviewer: str, issued: bytes, files: Sequence[bytes],
+    *, choices: Sequence[tuple[str, str]] = (),
+    manifests: Mapping[str, Sequence[bytes]] | None = None,
+) -> AssignmentResume:
+    """Resume one undisputed partial response per check, on the original current build only."""
+    progress = assignment_progress(sources, reviewer, issued, files)
+    eligible = {(r.review_id, r.criterion_id): r for r in progress.resumable()}
+    if not eligible or len(set(choices)) != len(choices) or set(choices) - eligible.keys():
+        raise ValueError("Choose unchanged open checks with missing, blank or incomplete returns.")
+    selected = [pair for pair in eligible if not choices or pair in choices]
+    plan = _original_plan(sources, reviewer, issued, files, progress, selected, manifests)
+    drafts: dict[int, dict[str, ObservationDraft]] = {}
+    checks = []
+    sheets = []
+    for entry in plan.sheets:
+        sheet = entry.sheet
+        for index, check in enumerate(sheet.checks):
+            row = eligible[entry.review_id, check.criterion_id]
+            checks.append(ResumeCheck(
+                review_id=row.review_id, criterion_id=row.criterion_id,
+                response=row.response, files=row.files,
+            ))
+            if row.response == "Incomplete":
+                number, = row.files
+                if number not in drafts:
+                    returned = read_sheet(files[number - 1])
+                    drafts[number] = {c.criterion_id: c.observation for c in returned.checks}
+                sheet = sheet.with_observation(index, drafts[number][row.criterion_id])
+        sheets.append(sheet)
+    workbook = WorksheetArchive(sheets=tuple(sheets))
+    # The original plan binds every return in order, even when only excluded fields change.
+    pin = sha256(b"assignment-resume-v1\0" + bytes.fromhex(plan.preview_sha256))
+    pin.update(workbook.return_zip())
+    return AssignmentResume(checks=tuple(checks), preview_sha256=pin.hexdigest(), workbook=workbook)

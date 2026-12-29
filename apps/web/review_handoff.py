@@ -50,8 +50,10 @@ from scopeproof_core.storage.review_handoff import (
 from scopeproof_core.storage.shared_issues import SharedIssue, issue_rewrites, shared_issues
 from scopeproof_core.verification.assignment_progress import (
     AssignmentProgress,
+    AssignmentResume,
     assignment_progress,
     follow_up_plan,
+    resume_assignment,
 )
 from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES
 from scopeproof_core.verification.ci_files import (
@@ -181,7 +183,7 @@ def retire_handoff_download() -> None:
     for name in (
         "shared_issue_lease", "issue_pack_lease", "rule_pack_lease", "handoff_differences_lease",
         "requirement_trace_lease", "ci_pack_lease", "reuse_lease", "reassessment_pack_lease",
-        "replan_pack_lease", "follow_up_pack_lease", "selected_evidence_lease",
+        "replan_pack_lease", "follow_up_pack_lease", "selected_evidence_lease", "resume_pack_lease",
         "review_handoff_lease", "overlap_repeat_lease", "sheet_pack_lease", "missing_pack_lease",
     ):
         lease = st.session_state.pop(name, None)
@@ -266,7 +268,7 @@ def _matched_ci(
     if triage:
         label = "Check CI manifests across reviews"
     elif restore:
-        label = "Restore original CI manifests for the missing checks"
+        label = "Restore original CI manifests for the selected checks"
     uploads = st.file_uploader(
         label,
         key=upload_key, on_change=detach,
@@ -1929,6 +1931,32 @@ def _inspect_decided_returns(
     return None
 
 
+def _offer_resume(
+    store: JsonReviewStore, expected: dict[str, str], resume: AssignmentResume,
+) -> None:
+    st.caption(resume.guidance)
+    pin = resume.preview_sha256
+    if not st.checkbox(
+        "Include private draft fields, wording and review identifiers in this working ZIP",
+        key=f"resume_consent_{pin}",
+    ):
+        return
+    # Retain only the selected worksheets. No CI uploads or excluded responses in the callback.
+    def render() -> bytes:
+        try:
+            with locked_handoff_sources(store, tuple(expected), expected=expected):
+                return resume.archive(pin)
+        except (OSError, ValueError):
+            raise DeferredExportUnavailable(_EXPIRED) from None
+
+    lease = st.session_state["resume_pack_lease"] = Event()
+    st.download_button(
+        "Download private resume ZIP", data=_leased_download(render, lease, _EXPIRED),
+        file_name="scopeproof-resume.zip", mime="application/zip",
+        key=f"resume_package_{pin}", on_click="ignore",
+    )
+
+
 def _track_assignments(
     store: JsonReviewStore, expected: dict[str, str],
     sources: dict[str, ReviewState], reviewer: str, issued: bytes, payloads: tuple[bytes, ...],
@@ -1964,23 +1992,41 @@ def _track_assignments(
             row.observation_review.label() if row.observation_review else "—"
         ),
     } for row in rows], hide_index=True)
-    eligible = progress.missing_open()
-    if eligible and st.toggle(
+    resume = incomplete > 0 and st.toggle(
+        "Resume unfinished assignments privately", key="resume_assignments",
+        help="Continue partial drafts alongside missing and blank checks on these builds.",
+    )
+    pending = {(r.review_id, r.criterion_id): r.response for r in progress.resumable()}
+    eligible = list(pending) if resume else progress.missing_open()
+    if eligible and (resume or st.toggle(
         "Plan still-missing checks", key="follow_up_assignments",
         help="Prepare a new private ZIP from the original checks still awaiting any response.",
-    ):
-        st.caption(
-            "Include all returns received so far. Only absent checks still open on this build "
-            "can be assigned. Existing questions and scenarios are preserved. "
-            "Restore any original CI inputs in order or omit the affected checks."
-        )
+    )):
+        if resume:
+            st.caption(
+                "Include all returns so far. Unfinished drafts stay with their original checks. "
+                "Completed, changed and disputed responses are excluded. Restore the original "
+                "CI inputs in order or omit those checks."
+            )
+        else:
+            st.caption(
+                "Include all returns received so far. Only absent checks still open on this build "
+                "can be assigned. Existing questions and scenarios are preserved. "
+                "Restore any original CI inputs in order or omit the affected checks."
+            )
         binding = sha256(progress.model_dump_json().encode())
+        if resume:
+            binding.update(b"private-resume")
         for raw in payloads:
             binding.update(sha256(raw).digest())
         token = binding.hexdigest()
         selected_indices = st.multiselect(
-            "Missing checks to assign", range(len(eligible)), default=list(range(len(eligible))),
-            format_func=lambda n: " · ".join(eligible[n]), key=f"follow_up_checks_{token}",
+            "Unfinished checks to resume" if resume else "Missing checks to assign",
+            range(len(eligible)), default=list(range(len(eligible))),
+            format_func=lambda n: " · ".join(eligible[n]) + (
+                f" · {pending[eligible[n]]}" if resume else ""
+            ),
+            key=f"follow_up_checks_{token}",
         )
         choices = [eligible[n] for n in selected_indices]
         needs_reports = {
@@ -1992,13 +2038,18 @@ def _track_assignments(
         ) if needed else {}
         if choices and manifests is not None:
             try:
-                plan = follow_up_plan(
-                    sources, reviewer, issued, payloads, choices=choices, manifests=manifests,
-                )
+                if resume:
+                    private = resume_assignment(
+                        sources, reviewer, issued, payloads, choices=choices, manifests=manifests,
+                    )
+                    _offer_resume(store, expected, private)
+                else:
+                    plan = follow_up_plan(
+                        sources, reviewer, issued, payloads, choices=choices, manifests=manifests,
+                    )
+                    _offer_sheets(store, sources, expected, reviewer, plan, batch=token)
             except ValueError as error:
                 st.warning(str(error))
-            else:
-                _offer_sheets(store, sources, expected, reviewer, plan, batch=token)
     options = {
         (r.review_id, r.criterion_id): f"{r.review_id} · {r.criterion_id} · {r.current}"
         for r in rows if r.current not in ("Different review context", "Outside assignment")

@@ -455,6 +455,19 @@ with `--plan-ci REVIEW_ID FILE`. Preview the new plan before adding
 `--sheet-zip PREVIEW_SHA256 --output outstanding.zip`. A later response or
 saved decision requires a fresh preview.
 
+To continue your own partially filled work across PRs, choose **Resume
+unfinished assignments privately**. Select open checks and restore the
+original CI files. Confirm that the ZIP may include private observation
+fields. Open it with **Fill a verification file**. Missing and blank checks
+start empty. An incomplete return keeps its draft on the original check.
+Completed, closed, changed and repeated checks stay out of this working copy.
+
+In the CLI add `--resume-unfinished` to the `--from-assignment` command
+for both preview and download. The preview lists check IDs and source file
+numbers without draft values. Use its digest with `--sheet-zip` and a new
+output file. Keep earlier responses separately. Submitting the old and
+updated versions of a check together flags that check as repeated.
+
 If a build changed while the worksheets were out, select the replacement
 reviews. Under **Returned verification sheets**, choose **Plan fresh checks
 from earlier returns**. Pair each earlier file with a target. Check changed

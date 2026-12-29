@@ -176,7 +176,12 @@ from scopeproof_core.storage.reassessment_queue import decision_queue
 from scopeproof_core.storage.requirement_trace import compare_selected_checks, trace_requirement
 from scopeproof_core.storage.review_handoff import MAX_HANDOFF_BYTES, locked_handoff_sources
 from scopeproof_core.storage.shared_issues import issue_rewrites, shared_issues
-from scopeproof_core.verification.assignment_progress import assignment_progress, follow_up_plan
+from scopeproof_core.verification.assignment_progress import (
+    AssignmentResume,
+    assignment_progress,
+    follow_up_plan,
+    resume_assignment,
+)
 from scopeproof_core.verification.check_ideas import (
     MAX_REPLY_BYTES,
     SENTENCE_FOCUSES,
@@ -1317,7 +1322,7 @@ def _worksheet_replies(args: argparse.Namespace) -> dict[str, tuple[str, list[st
     }
 
 
-def _output_plan(plan: SheetPlan, args: argparse.Namespace) -> None:
+def _output_plan(plan: SheetPlan | AssignmentResume, args: argparse.Namespace) -> None:
     if args.sheet_zip is None:
         _print_check(plan.model_dump_json(indent=2))
         return
@@ -1340,6 +1345,8 @@ def _handoff(args: argparse.Namespace) -> int:
     if (suggest_rules or args.plan_side) and not (args.reviewer and args.reviewer.strip()):
         raise ValueError("Choose the reviewer for this local sentence comparison.")
     rule_reply = _read_idea_reply(args.rule_reply, None) if args.rule_reply is not None else None
+    if args.resume_unfinished and args.from_assignment is None:
+        raise ValueError("Use --resume-unfinished with --plan-checks and --from-assignment.")
     if args.from_assignment is not None and (
         not args.plan_checks or args.from_ci or args.from_reassessment or args.from_returns
         or args.idea_request is not None or args.idea_reply or args.use_question
@@ -1502,6 +1509,13 @@ def _handoff(args: argparse.Namespace) -> int:
                         raise ValueError(f"Use --choose to select up to {MAX_CHECKS} per review.")
                     choices = [(key, cid) for key, checks in options.items() for cid in checks]
                 planning_inputs = {key: planning_inputs[key] for key, _ in choices}
+            if args.resume_unfinished:
+                resume = resume_assignment(
+                    sources, args.reviewer, issued, sheets, choices=choices,
+                    manifests=planning_inputs,
+                )
+                _output_plan(resume, args)
+                return 0
             if issued is not None:
                 plan = follow_up_plan(
                     sources, args.reviewer, issued, sheets, choices=choices,
@@ -2756,6 +2770,10 @@ def _parser() -> argparse.ArgumentParser:
     handoff.add_argument(
         "--from-assignment", metavar="ISSUED_ZIP",
         help="With --plan-checks, prepare only missing checks still open after saved decisions",
+    )
+    handoff.add_argument(
+        "--resume-unfinished", action="store_true",
+        help="With --from-assignment, include private incomplete drafts in a working return ZIP.",
     )
     handoff.add_argument(
         "--received", action="append", metavar="FILE",

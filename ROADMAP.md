@@ -108,6 +108,9 @@ repeated, changed and unrequested checks across the selected reviews.
 Before decisions, reissue absent checks from the original plan. After
 decisions, compare the issued ZIP with all returns and plan only missing
 checks still open on the same build. Restore original CI inputs in order.
+For private continuation, select missing, blank and incomplete checks across
+the assignment. Keep each partial draft only with its original open check
+and confirm the private fields before downloading a working ZIP.
 
 Check the selected public PRs once on request. For numbered Actions runs,
 look for later attempts even when the supplied reports passed. Inspect the
