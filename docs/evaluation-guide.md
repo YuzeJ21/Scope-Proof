@@ -617,6 +617,12 @@ Check the shared citation table for opposing results, including on a
 build where no rerun was supplied. If two ZIPs contain the same review,
 compare their CI separately to avoid attributing a result twice.
 
+In **Assigned CI to revisit**, select a check and choose **Open original
+assignment CI**. The saved review opens with its original inputs in order.
+The proposal stays separate. Its file number, fingerprint and warnings
+remain visible while drafting a decision. If a related record changes,
+compare the assignments again before relying on those warnings.
+
 ```sh
 scopeproof handoff REVIEW_A REVIEW_B --reviewer QA --issue-assignments \
   --track-worksheets issued.zip --received answer.json

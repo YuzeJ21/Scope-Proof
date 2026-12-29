@@ -3100,3 +3100,75 @@ def test_revisit_cross_zip_failure_and_expire_when_the_proposal_changes(
     with pytest.raises(DeferredExportUnavailable):
         read()
     assert all(store.load(k) == s for k, s in states.items())
+
+
+def _open_rerun_queue(ids, issued, originals, proposed, *, second=None):
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(ids).run()
+    app.toggle(key="track_worksheets").set_value(True).run()
+    app.file_uploader(key="issued_worksheets").set_value(
+        ("issued.zip", issued, "application/zip"),
+    ).run()
+    app.text_input(key="handoff_reviewer").set_value("QA").run()
+    if second:
+        app.toggle(key="issue_assignments").set_value(True).run()
+        picker = next(f for f in app.file_uploader if f.label == "Other issued worksheet ZIPs")
+        picker.set_value([("also.zip", second, "application/zip")]).run()
+    app.toggle(key="track_assignment_ci").set_value(True).run()
+    for label, reports in (
+        ("Original assignment CI files", originals), ("Proposed assignment reruns", [proposed]),
+    ):
+        upload = next(f for f in app.file_uploader if f.label == label)
+        items = [(f"ci-{i}.json", raw, "application/json") for i, raw in enumerate(reports)]
+        upload.set_value(items).run()
+    assert not app.exception
+    return app
+
+
+def test_inspect_assigned_inputs_after_a_proposal_without_attaching_it():
+    from tests.verification.test_issue_assignments import split_ci_assignments
+
+    store = JsonReviewStore(default_local_review_directory())
+    states, files = split_ci_assignments(store)
+    first, second, original_b, original_a, proposed = files
+    app = _open_rerun_queue(list(states), first, [original_b, original_a], proposed, second=second)
+    selector = next(s for s in app.selectbox if s.label == "Assigned CI to revisit")
+    assert len(selector.options) == 2 and selector.value is None
+    selector.set_value(("b", "AC-01")).run()
+    next(b for b in app.button if b.label == "Open original assignment CI").click().run()
+    assert not app.exception and app.session_state["reopened_review_id"] == "b"
+    opened = app.session_state["handoff_inspection"]
+    assert opened.manifests == (original_b,) and opened.reviewer == "QA"
+    assert "Failure" in opened.reminder("AC-01") and not opened.reminder("AC-03")
+    assert any("Opposing results across builds" in w.value and "ZIP 2" in w.value
+               for w in app.warning)
+    app.text_area(key="resolution_note").set_value("Check both original jobs").run()
+    peer = states["a"]
+    peer.review.tool_version = peer.bundle.review.tool_version = "updated-source"
+    store.save(peer)
+    app.run()
+    assert not app.exception and any("Inbox comparison expired" in w.value for w in app.warning)
+    assert "Failure" not in app.session_state["handoff_inspection"].reminder("AC-01")
+    assert app.text_area(key="resolution_note").value == "Check both original jobs"
+    assert store.load("b") == states["b"]
+
+
+def test_review_original_ci_for_a_closed_assignment_after_a_failed_rerun():
+    from tests.verification.test_assignment_progress import closed_assignment, decision_report
+
+    store = JsonReviewStore(default_local_review_directory())
+    state, issued, _ = closed_assignment(store, with_ci=True)
+    key = state.review.review_id
+    original, proposed = (decision_report(state, x) for x in ("passed", "failed"))
+    app = _open_rerun_queue([key], issued, [original], proposed)
+    selector = next(s for s in app.selectbox if s.label == "Assigned CI to revisit")
+    selector.set_value((key, "AC-01")).run()
+    next(b for b in app.button if b.label == "Open original assignment CI").click().run()
+    assert not app.exception and app.session_state["handoff_inspection"].manifests == (original,)
+    app.button(key="add_final_acceptance_note").click().run()
+    app.text_area(key="final_acceptance_note").set_value("Recheck the failed position").run()
+    assert any("Revisit recorded acceptance" in w.value and "Proposed file 1" in w.value
+               for w in app.warning)
+    next(b for b in app.button if b.label == "Use different CI inputs").click().run()
+    assert app.text_area(key="final_acceptance_note").value == "Recheck the failed position"
+    assert store.load(key) == state and state.review.final_acceptance

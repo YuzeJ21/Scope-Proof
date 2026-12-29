@@ -83,7 +83,11 @@ from scopeproof_core.verification.ci_files import (
 from scopeproof_core.verification.decision_brief import decision_brief
 from scopeproof_core.verification.handoff_returns import compare_returns, reconcile_returns
 from scopeproof_core.verification.interaction_guide import QUESTIONS
-from scopeproof_core.verification.issue_assignments import compare_issued, plan_unassigned
+from scopeproof_core.verification.issue_assignments import (
+    IssueAssignments,
+    compare_issued,
+    plan_unassigned,
+)
 from scopeproof_core.verification.plan import verification_plans
 from scopeproof_core.verification.reassessment import compare_for_rechecks, distinct_recheck_target
 from scopeproof_core.verification.replan_returns import ReturnOptions, return_options
@@ -103,7 +107,12 @@ from scopeproof_core.verification.sheet_pack import (
     rule_sheet_plan,
     sheet_plan,
 )
-from scopeproof_core.verification.worksheet_archive import MAX_WORKBOOK_BYTES, returned_files
+from scopeproof_core.verification.worksheet_archive import (
+    MAX_WORKBOOK_BYTES,
+    WorksheetArchive,
+    returned_files,
+)
+from scopeproof_core.verification.worksheet_ci import workbook_inputs
 
 _CI_UPLOAD_MB = (MAX_CI_CONTINUATION_BYTES + 2**20 - 1) // 2**20
 _EXPIRED = "Review handoff expired. Reload saved details and choose the records again."
@@ -144,6 +153,7 @@ class CIInspection:
     comparison_expired: bool = False
     job_check: CitedJobs | None = field(default=None, repr=False)
     job_trace: tuple[tuple[str, ...], str] | None = None
+    assignment_warnings: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def from_queue(
@@ -180,7 +190,9 @@ class CIInspection:
         except (OSError, ValueError):
             pass
         # Do not discard the local draft or bring back an old comparison after a restore.
-        return replace(self, shared_rows=(), peers=(), comparison_expired=True)
+        return replace(
+            self, shared_rows=(), peers=(), assignment_warnings=(), comparison_expired=True,
+        )
 
     def reminder(self, cid: str | None = None) -> str:
         shared = self._shared_reminder(cid)
@@ -188,7 +200,10 @@ class CIInspection:
         trace = ""
         if self.job_trace and (cid is None or cid in self.job_trace[0]):
             trace = self.job_trace[1]
-        return " ".join(filter(None, (shared, notice, trace)))
+        alerts = [message for check, message in self.assignment_warnings if cid in (None, check)]
+        if len(alerts) > 3:
+            alerts = [*alerts[:3], f"Revisit {len(alerts) - 3} more checks in the assignment."]
+        return " ".join(filter(None, (shared, notice, trace, *alerts)))
 
     def _shared_reminder(self, cid: str | None) -> str:
         if self.comparison_expired:
@@ -3007,6 +3022,91 @@ def _trace_decisions(progress: AssignmentProgress) -> InboxTarget | None:
     return None
 
 
+def _revisit_assigned_ci(
+    sources: dict[str, ReviewState], expected: dict[str, str], reviewer: str,
+    progress: AssignmentProgress, issued: bytes, others: list[bytes], originals: list[bytes],
+    *, comparison: IssueAssignments | None = None,
+) -> InboxTarget | None:
+    """Reopen only the selected original files. Never install a proposal as current CI."""
+    if comparison and comparison.ci_inputs:
+        rows = [c for group in comparison.issues for rule in group.rules for c in rule.checks]
+        locations = {
+            item.sheet_number: (item.zip_number, item.review_id, item.proposed_sha256)
+            for item in comparison.ci_inputs if item.planned_ci and not item.missing_originals
+        }
+        body = comparison.model_dump_json()
+    elif progress.reruns:
+        rows = progress.checks
+        reports = progress.reruns
+        proposed = {m.sheet_number: m.report.proposed_sha256 for m in reports.matches}
+        locations = {
+            i: (1, key, proposed.get(i))
+            for i, key in enumerate(progress.saved_fingerprints, 1)
+            if i not in reports.no_ci_planned and i not in reports.missing_originals
+        }
+        body = progress.model_dump_json()
+    else:
+        return None
+    notices = {}
+    for row in rows:
+        link = row.rerun
+        if not link or link.sheet_number not in locations or link.action == "Historical assignment":
+            continue
+        number, key, digest = locations[link.sheet_number]
+        if key != row.review_id:
+            raise ValueError("Check the assigned worksheet order again.")
+        citation = (
+            f"Proposed file {link.file_number} · SHA-256 {digest}" if digest
+            else "No proposed file for this review"
+        )
+        notices[key, row.criterion_id] = (
+            f"ZIP {number} · Sheet {link.sheet_number} · {row.criterion_id} · "
+            f"{link.label()}. {citation}. Only original assignment CI is open."
+        )
+    if not notices:
+        return None
+    binding = sha256(body.encode())
+    binding.update(sha256(reviewer.encode()).digest())
+    for rid in sorted(expected):
+        binding.update(bytes.fromhex(expected[rid]))
+    pin = binding.hexdigest()
+    chosen = st.selectbox(
+        "Assigned CI to revisit", list(notices), index=None, key=f"assigned_review_{pin}",
+        format_func=lambda k: f"{k[0]} · {notices[k].split('. ')[0]}",
+        help="Open the assigned reports with the comparison warning. No new CI is attached.",
+    )
+    if not chosen:
+        return None
+    st.text(notices[chosen])
+    key, cid = chosen
+    if not st.button("Open original assignment CI", key=f"open_assigned_{pin}_{key}_{cid}"):
+        return None
+    book = WorksheetArchive(sheets=tuple(
+        sheet for data in (issued, *others) for sheet in WorksheetArchive.read(
+            data, issued_only=True,
+        ).sheets
+    ))
+    inputs = workbook_inputs(book, originals)
+    index = next(i for i, s in enumerate(book.sheets) if s.context.review_id == key)
+    sheet = book.sheets[index]
+    files = list(inputs.files[index])
+    if (
+        not sheet.for_reviewer(reviewer) or not files
+        or sheet.planned_ci != tuple(sha256(raw).hexdigest() for raw in files)
+    ):
+        raise ValueError("Restore the exact original reports for this worksheet.")
+    queue = ci_queue({key: sources[key]}, {key: files})
+    inspection = CIInspection.from_queue(queue, key, reviewer, cid, files)
+    return InboxTarget(key, cid, inspection=replace(
+        inspection,
+        peers=tuple(
+            (s.context.review_id, expected[s.context.review_id]) for s in book.sheets
+            if s.context.review_id != key
+        ),
+        assignment_warnings=tuple((c, msg) for (rid, c), msg in notices.items() if rid == key),
+    ))
+
+
 def _track_assignments(
     store: JsonReviewStore, expected: dict[str, str],
     sources: dict[str, ReviewState], reviewer: str, issued: bytes, payloads: tuple[bytes, ...],
@@ -3111,11 +3211,20 @@ def _track_assignments(
                     store, sources, expected, reviewer, fresh, batch=f"unassigned_{token}",
                 )
         if others:
+            if request := _revisit_assigned_ci(
+                sources, expected, reviewer, progress, issued, others, reports,
+                comparison=comparison,
+            ):
+                return request
             st.caption(
                 "The counts above the issue comparison refer to ZIP 1. Remove additional ZIPs "
                 "to resume, reissue or compare progress for that assignment alone."
             )
             return None
+    if request := _revisit_assigned_ci(
+        sources, expected, reviewer, progress, issued, others, reports,
+    ):
+        return request
     if request := _progress_history(store, expected, progress):
         return request
     if request := _inspect_decided_returns(progress, payloads):

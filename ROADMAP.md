@@ -136,6 +136,8 @@ changed decisions and omitted inputs even when the return order changes.
 Inspect proposed CI beside a returned observation without attaching the
 proposal. Rebuild the retest list from the proposed mapping, including
 tests that passed in the assignment and now fail.
+Open the original assigned CI from a rerun comparison. Keep the proposal
+separate and retire the comparison if a related build changes.
 
 Check the selected public PRs once on request. For numbered Actions runs,
 look for later attempts even when the supplied reports passed. Inspect the
