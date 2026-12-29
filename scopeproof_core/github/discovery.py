@@ -814,7 +814,7 @@ def inspect_recovery_attempt(
 
 def _read_attempt(
     review: Review, run_id: int, attempt: int, run: WorkflowRun | None,
-    transport: httpx.BaseTransport | None,
+    transport: httpx.BaseTransport | None, *, jobs_only: bool = False,
 ) -> AttemptPreview:
     client = _PublicReader(review, transport)
     with client._client:
@@ -838,6 +838,18 @@ def _read_attempt(
         ):
             raise GitHubIngestionError("The requested GitHub attempt could not be matched.")
         client.check_run_repositories(observed)
+        if jobs_only:
+            # Spend the existing four-request budget on this attempt instead of run artifacts.
+            batch = _JobResponse.model_validate(client.metadata(
+                f"{root}/attempts/{attempt}/jobs", per_page=str(_PAGE),
+            ))
+            after_merge = client.check_source()
+            now = datetime.now(UTC)
+            return AttemptPreview(
+                retrieved_at=now, attempt=client.bind_run(observed), files=None,
+                test_merge_sha=after_merge if before_merge == after_merge else None,
+                jobs=JobPage(total_count=batch.total_count, jobs=batch.jobs), jobs_checked_at=now,
+            )
         # Artifact metadata describes the run as a whole. It cannot attest to one attempt.
         try:
             files = _ArtifactResponse.model_validate(client.metadata(

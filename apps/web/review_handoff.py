@@ -22,6 +22,7 @@ from scopeproof_core.github.discovery import (
     can_discover,
     saved_issue_number,
 )
+from scopeproof_core.github.job_citations import CitedJobs, cited_job_attempts, inspect_cited_jobs
 from scopeproof_core.github.public_sources import check_issue_source, inspect_public_sources
 from scopeproof_core.github.run_artifacts import CitedArtifacts, inspect_run_artifacts
 from scopeproof_core.importers.ci_artifact import MAX_CI_ARTIFACT_BYTES
@@ -135,6 +136,7 @@ class CIInspection:
     shared_rows: tuple[SourceUse, ...] = ()
     peers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     comparison_expired: bool = False
+    job_check: CitedJobs | None = field(default=None, repr=False)
 
     @classmethod
     def from_queue(
@@ -174,6 +176,11 @@ class CIInspection:
         return replace(self, shared_rows=(), peers=(), comparison_expired=True)
 
     def reminder(self, cid: str | None = None) -> str:
+        shared = self._shared_reminder(cid)
+        notice = _job_notice(self.job_check, cid) if self.job_check else ""
+        return " ".join(filter(None, (shared, notice)))
+
+    def _shared_reminder(self, cid: str | None) -> str:
         if self.comparison_expired:
             return (
                 "Inbox comparison expired. A related review changed or became unavailable. "
@@ -197,8 +204,13 @@ class CIInspection:
         )
 
 
-def detach_ci_inspection() -> None:
+def _clear_run_checks() -> None:
     st.session_state.pop("inbox_run_artifacts", None)
+    st.session_state.pop("inbox_job_citations", None)
+
+
+def detach_ci_inspection() -> None:
+    _clear_run_checks()
     st.session_state.pop("inbox_actions_check", None)
     st.session_state.pop("handoff_inspection", None)
 
@@ -480,6 +492,89 @@ def _inspect_run_archive(
     return focus
 
 
+def _job_notice(report: CitedJobs, cid: str | None = None) -> str:
+    disputes = [
+        c for c in report.citations if c.status == "Skipped job reports execution"
+        and (cid is None or cid in c.execution)
+    ]
+    if not disputes:
+        return ""
+    first = disputes[0]
+    checks = ", ".join(first.execution[:5]) if cid is None else cid
+    if cid is None and len(first.execution) > 5:
+        checks += f" and {len(first.execution) - 5} more"
+    other = f" {len(disputes) - 1} other disputed rows." if len(disputes) > 1 else ""
+    return (
+        f"Skipped job {first.job} · Run {report.run_id} attempt {report.attempt} · "
+        f"{first.role} inbox row {first.row} reports execution for {checks}.{other} "
+        f"Checked {report.checked_at.isoformat()}. Recheck the original reports and job links."
+    )
+
+
+def _check_cited_jobs(
+    queue: CIQueue, sources: dict[str, ReviewState], files: dict[str, list[bytes]],
+    reviewer: str, token: str, expected: dict[str, str], key: str, run_id: str,
+    prior: RunPreview | None,
+) -> InboxTarget | None:
+    state = sources[key]
+    attempts = cited_job_attempts(
+        load_ci_status_manifest(files[key][-1]), state.review.head_sha, run_id,
+    )
+    if not attempts:
+        return None
+    widget = f"{token}_{key}_{run_id}"
+    slot = "inbox_job_citations"
+    st.caption(
+        "Compare numbered job links with up to 20 public jobs. GitHub receives the PR, "
+        "run and attempt numbers. Job IDs and test results from your reports stay local."
+    )
+    attempt = st.selectbox(
+        "Cited job attempt", attempts, key=f"job_attempt_{widget}",
+        on_change=lambda: st.session_state.pop(slot, None),
+    )
+    binding = (token, expected, key, run_id, attempt)
+    if st.button("Check job citations", key=f"job_check_{widget}"):
+        st.session_state.pop(slot, None)
+        try:
+            report = inspect_cited_jobs(sources, files, key, run_id, attempt, prior=prior)
+        except (ChangedPullRequest, PrivateOrInaccessibleRepository) as error:
+            if isinstance(error, ChangedPullRequest) or error.observed_non_public:
+                detach_ci_inspection()
+                _flag_source(state, "The PR source changed or became non-public.")
+                st.rerun()
+            st.warning("The public PR or attempt could not be read. Check its availability.")
+            return None
+        except (GitHubIngestionError, ValueError):
+            st.warning("Could not match the attempt and jobs. Check the cited run first.")
+            return None
+        st.session_state[slot] = (binding, report)
+        st.rerun()
+    current, report = st.session_state.get(slot, (None, None))
+    if current != binding or report is None:
+        return None
+    st.caption(report.guidance)
+    if report.partial:
+        st.info(f"Partial list of {report.total_jobs} jobs. Check later pages on GitHub.")
+    if report.uncited_jobs:
+        st.text("Uncited job IDs on this page · " + ", ".join(map(str, report.uncited_jobs)))
+    st.dataframe([{
+        "Job citation": c.status, "Job": str(c.job), "Report": c.role, "Row": c.row,
+        "Reported pass or failure": ", ".join(c.execution),
+        "Only skips": ", ".join(c.skip_only),
+    } for c in report.citations], hide_index=True)
+    if notice := _job_notice(report):
+        st.warning(notice)
+        affected = sorted({
+            cid for c in report.citations if c.status == "Skipped job reports execution"
+            for cid in c.execution
+        })
+        cid = st.selectbox("Disputed requirement", affected, key=f"disputed_{widget}_{attempt}")
+        if st.button("Inspect disputed execution", key=f"open_job_{widget}_{attempt}"):
+            inspection = CIInspection.from_queue(queue, key, reviewer, cid, files[key])
+            return InboxTarget(key, cid, inspection=replace(inspection, job_check=report))
+    return None
+
+
 def _cited_run(
     queue: CIQueue, sources: dict[str, ReviewState], files: dict[str, list[bytes]],
     numbers: dict[str, int], reviewer: str, token: str, expected: dict[str, str],
@@ -492,7 +587,7 @@ def _cited_run(
     )
     selected = st.selectbox(
         "Cited Actions run", list(choices), format_func=choices.get, key=f"cite_{token}",
-        on_change=lambda: st.session_state.pop("inbox_run_artifacts", None),
+        on_change=_clear_run_checks,
     )
     key, run_id = selected
     state = sources[key]
@@ -502,7 +597,7 @@ def _cited_run(
         report = None
     if st.button("Check cited run and artifacts", key=f"lookup_{token}_{numbers[key]}_{run_id}"):
         prior = report.listing if report else previews.get(key)
-        st.session_state.pop("inbox_run_artifacts", None)
+        _clear_run_checks()
         try:
             result = inspect_run_artifacts(sources, files, key, run_id, prior=prior)
         except (ChangedPullRequest, PrivateOrInaccessibleRepository) as error:
@@ -518,6 +613,11 @@ def _cited_run(
         st.session_state["inbox_run_artifacts"] = (binding, result)
         # Reopen the saved selection after the network read before showing any metadata.
         st.rerun()
+    if target := _check_cited_jobs(
+        queue, sources, files, reviewer, token, expected, key, run_id,
+        report.listing if report else previews.get(key),
+    ):
+        return target
     if report is None:
         return None
     stamp = f"{run_id}_{report.checked_at.isoformat()}"

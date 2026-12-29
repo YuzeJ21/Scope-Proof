@@ -139,6 +139,8 @@ listed attempts on the affected review and confirm the actual reports.
 Look up a cited run outside the first page. Compare a local report ZIP
 against live artifact digests and sizes, inspect contradictory results
 and open the missing attempt before the later rerun.
+Compare numbered job links with the public attempt and open any
+requirement reporting execution on a skipped job.
 Revisit recorded decisions
 after head, base or tracked PR description changes. Keep unavailable
 metadata, untracked issue text and CI separate from this comparison.

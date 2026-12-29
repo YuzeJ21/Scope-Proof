@@ -2902,3 +2902,41 @@ def test_inspect_titles_for_blank_checks_without_changing_plan(monkeypatch, caps
     with pytest.raises(DeferredExportUnavailable):
         read()
     assert all(store.load(k) == state for k, state in records.items())
+
+
+def test_revisit_a_report_claiming_execution_for_a_skipped_job():
+    from unittest.mock import patch
+
+    from scopeproof_core.github.job_citations import inspect_cited_jobs
+    from tests.github.test_selected_attempts import job_reader, saved_job_reports
+
+    state, raw = saved_job_reports()
+    record = JsonReviewStore(default_local_review_directory()).save(state)
+    before = record.read_bytes()
+    calls = []
+    transport = job_reader(state, calls)
+    app = load_details(new_app())
+    with patch("apps.web.review_handoff.inspect_cited_jobs", side_effect=lambda *a, **kw:
+               inspect_cited_jobs(*a, **kw, transport=transport)):
+        _check_attempts(app, {"public-a": raw})
+        assert not calls
+        next(b for b in app.button if b.label == "Check job citations").click().run()
+        assert not app.exception and len(calls) == 4
+        assert any("Skipped job 42" in w.value and "AC-01" in w.value for w in app.warning)
+        table, = [d.value for d in app.dataframe if "Job citation" in d.value]
+        assert table["Job citation"].tolist() == [
+            "Skipped job reports execution", "Skipped job", "Not listed",
+        ]
+        assert "PRIVATE" not in str(table) and "category_filter" not in str(table)
+        app.text_input(key="triage_reviewer").set_value("New reviewer").run()
+        assert not any("Job citation" in d.value for d in app.dataframe)
+        next(b for b in app.button if b.label == "Check job citations").click().run()
+        next(b for b in app.button if b.label == "Inspect disputed execution").click().run()
+        assert not app.exception and len(calls) == 8
+        assert any("Skipped job 42" in w.value for w in app.warning)
+        assert "Skipped job 42" in app.session_state["handoff_inspection"].reminder("AC-01")
+        assert not app.session_state["handoff_inspection"].reminder("AC-02")
+        assert app.session_state["selected_criterion"] == "AC-01"
+        assert app.session_state["handoff_inspection"].manifests == (raw,)
+        assert app.session_state["review_state"] == state
+        assert record.read_bytes() == before

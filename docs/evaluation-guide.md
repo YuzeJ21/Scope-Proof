@@ -343,6 +343,14 @@ disagreements locally. Names can suggest an attempt or commit but cannot
 establish what ran. **Open cited run in review** starts with a missing
 attempt when one exists. Only the selected CI inputs carry forward.
 
+If the current input cites a numbered job attempt on the reviewed head,
+choose **Check job citations** or replace `--triage-ci` with
+`--check-jobs REVIEW_A RUN_ID ATTEMPT`. This compares the original rows
+in both inputs with up to 20 public jobs for that attempt. **Inspect
+disputed execution** opens a requirement where the report claims a pass
+or failure for a skipped job. A job missing from a partial page may be
+listed later. Neither a listing nor a missing citation establishes execution.
+
 In the CLI, replace `--triage-ci` below with `--check-run REVIEW_A RUN_ID`.
 Optionally add `--candidate-zip reports.zip`. GitHub receives only a public
 PR lookup and requests for that numbered run and its artifact metadata.

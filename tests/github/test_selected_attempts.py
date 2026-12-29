@@ -276,3 +276,97 @@ def test_cited_zip_checks_unreported_mappings_across_runs():
     assert added.current.failures == added.current.opposes_original == (1,)
     assert "category_filter" not in report.model_dump_json()
     assert state.model_dump_json() == before
+
+
+def saved_job_reports():
+    state, raw = accepted_input()
+    data = json.loads(raw)
+    row = data["runs"][0]
+    root = row["source_url"]
+    row["source_url"] = root + "/job/42"
+    data["runs"].extend([
+        dict(row, run_id="other", source_url=root + "/job/43",
+             outcomes={"category_filter": "skipped"}),
+        dict(row, run_id="unseen", source_url=root + "/job/44"),
+    ])
+    return state, json.dumps(data).encode()
+
+
+def job_reader(state, calls, *, total=3, changed=False, other_attempt=False):
+    def handle(request):
+        assert request.method == "GET" and not request.content
+        assert "authorization" not in request.headers
+        assert request.url.host == "api.github.com"
+        path = request.url.path
+        calls.append(path)
+        if path.endswith("/pulls/1"):
+            head = "d" * 40 if changed and len(calls) == 4 else None
+            return httpx.Response(200, json=metadata(state, head=head))
+        base = "/actions/runs/77/attempts/1"
+        if path.endswith(base):
+            return httpx.Response(200, json=dict(
+                RUN, name="PRIVATE", head_sha=state.review.head_sha, run_attempt=1,
+                repository=metadata(state)["base"]["repo"], pull_requests=[{"number": 1}],
+            ))
+        assert path.endswith(base + "/jobs") and request.url.params["per_page"] == "20"
+        job = dict(
+            run_id=77, head_sha=state.review.head_sha, name="PRIVATE job", status="completed",
+            run_attempt=2 if other_attempt else 1, conclusion="skipped",
+        )
+        return httpx.Response(200, json={"total_count": total, "jobs": [
+            dict(job, id=42), dict(job, id=43), dict(job, id=45, conclusion="success"),
+        ]})
+
+    return httpx.MockTransport(handle)
+
+
+def test_compare_job_citations_including_skipped_jobs_and_partial_pages(tmp_path, capsys):
+    from scopeproof_core.github.job_citations import inspect_cited_jobs
+
+    state, raw = saved_job_reports()
+    files = []
+    for n, data in enumerate((raw.replace(b'"passed"', b'"failed"'), raw)):
+        file = tmp_path / f"job-{n}.json"
+        file.write_bytes(data)
+        files.extend(["--plan-ci", "public-a", str(file)])
+    record = JsonReviewStore(tmp_path).save(state)
+    before = record.read_bytes()
+    args = ["handoff", "public-a", "--storage-dir", str(tmp_path), *files,
+            "--check-jobs", "public-a", "77", "1"]
+    for total in (3, 27):
+        calls = []
+        transport = job_reader(state, calls, total=total)
+        with patch("scopeproof_core.cli.inspect_cited_jobs",
+                   side_effect=lambda *a, reader=transport, **kw:
+                   inspect_cited_jobs(*a, **kw, transport=reader)):
+            assert main(args) == 0
+        assert len(calls) == 4 and calls[0] == calls[-1]
+        text = capsys.readouterr().out
+        assert all(s not in text for s in ("PRIVATE", "category_filter", "https:", "success"))
+        data = json.loads(text)
+        assert data["final_acceptance"] and data["uncited_jobs"] == [45]
+        assert data["partial"] == (total == 27)
+        previous, skipped, missing, current, *_ = data["citations"]
+        assert previous["role"] == "Previous" and current["role"] == "Current"
+        assert previous["execution"] == current["execution"] == ["AC-01"]
+        assert current["status"] == "Skipped job reports execution" and current["job"] == 42
+        assert skipped["status"] == "Skipped job" and skipped["execution"] == []
+        assert missing["status"] == ("Not on page" if total == 27 else "Not listed")
+        assert before == record.read_bytes()
+
+
+def test_mismatched_or_uncited_job_attempt_is_never_attached():
+    from scopeproof_core.github.discovery import ChangedPullRequest
+    from scopeproof_core.github.job_citations import inspect_cited_jobs
+
+    state, raw = saved_job_reports()
+    args = {"public-a": state}, {"public-a": [raw]}, "public-a"
+    calls = []
+    for run, n in (("78", 1), ("77", 2), ("../77", 1), ("77", True)):
+        with pytest.raises(ValueError):
+            inspect_cited_jobs(*args, run, n, transport=job_reader(state, calls))
+    assert not calls
+    with pytest.raises(ChangedPullRequest):
+        inspect_cited_jobs(*args, "77", 1, transport=job_reader(state, [], changed=True))
+    with pytest.raises(ValueError):
+        inspect_cited_jobs(*args, "77", 1, transport=job_reader(state, [], other_attempt=True))
