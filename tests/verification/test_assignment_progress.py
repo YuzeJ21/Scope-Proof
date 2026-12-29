@@ -691,3 +691,30 @@ def test_trace_distinguishes_unassigned_decisions_and_moved_or_reused_ids(tmp_pa
     )
     lead, = result.reassessment.decisions
     assert lead.targets == {"AC-02": "Same wording"}
+
+
+def test_trace_retains_moved_wording_when_both_ids_were_decided(tmp_path):
+    from scopeproof_core.verification.assignment_progress import assignment_progress
+    from tests.storage.test_requirement_trace import trace_selection
+
+    store = JsonReviewStore(tmp_path)
+    _, baseline, target, _ = trace_selection(store, current_decision=None, swap=True)
+    baseline = append_resolution(baseline, ResolutionEvent(
+        criterion_id="AC-02", decision=HumanDecision.ACCEPTED,
+        comment="Separate decision", reviewer="Private reviewer",
+    ))
+    store.save(baseline)
+    states = {"baseline": baseline, "changed": target}
+    plan = sheet_plan(
+        states, "QA", [("changed", "AC-02")], reassessments=[("baseline", "changed")],
+    )
+    result = assignment_progress(
+        states, "QA", plan.archive(plan.preview_sha256), [],
+        reassessment_plan=plan.model_dump_json().encode(),
+    )
+    links = {r.criterion_id: r.targets for r in result.reassessment.decisions}
+    assert links == {"AC-01": {"AC-02": "Same wording"}, "AC-02": {"AC-02": "Reused ID"}}
+    check, = result.checks
+    assert check.criterion_id == "AC-02" and check.decision is None
+    assert "Invoice totals" not in result.model_dump_json()
+    assert store.load("changed") == target

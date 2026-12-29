@@ -67,7 +67,8 @@ class CitedArtifacts(CIReview):
     candidate: ArchiveComparison | None = Field(default=None, exclude_if=lambda v: v is None)
     listing: RunPreview | None = Field(default=None, exclude=True, repr=False)
     guidance: str = (
-        "Artifacts belong to the whole run. Attempt and commit hints come from names only. "
+        "The ZIP search covers all current mappings, including checks absent from the saved "
+        "run. Artifacts belong to the whole run. Attempt and commit hints come from names only. "
         "Matching bytes do not identify the job, attempt or checkout. Check the original test "
         "output and mappings. The listed head and possible test merge are distinct. No result "
         "was imported and no decision changed."
@@ -86,11 +87,12 @@ class CitedArtifacts(CIReview):
             a.artifact_id for a in same if not a.expired and a.size_bytes == size
         )
         scan = None
-        if matches and self.run.reported_criteria:
+        if matches:
+            # A rerun or parallel job may cover checks absent from the saved attempt.
             current = load_ci_status_manifest(files[-1])
             previous = load_ci_status_manifest(files[0]) if len(files) == 2 else None
             scan = scan_parsed(
-                archive, self.run.reported_criteria, self.head_sha, current, previous,
+                archive, tuple(sorted(current.expected_tests)), self.head_sha, current, previous,
             )
         candidate = ArchiveComparison(
             archive_sha256=archive.digest, matching_ids=matches, scan=scan,

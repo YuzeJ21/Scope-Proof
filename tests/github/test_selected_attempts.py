@@ -239,3 +239,40 @@ def test_check_run_refuses_unbound_or_conflicting_sources_and_bytes():
         assert not result.matching_ids and result.scan is None
         with pytest.raises(ValueError):
             report.compare([raw + b" "], data)
+
+
+def test_cited_zip_checks_unreported_mappings_across_runs():
+    from scopeproof_core.github.run_artifacts import inspect_run_artifacts
+    from tests.github.test_selected_public_sources import public_state
+    from tests.verification.test_candidate_reports import candidates
+
+    state = public_state()
+    before = state.model_dump_json()
+    review = state.review
+    manifest = json.loads(accepted_input()[1])
+    manifest.update(
+        repository=review.repository, pr_number=review.pr_number,
+        criteria_sha256=review.criteria_source_provenance.normalized_criteria_sha256,
+        expected_tests={"AC-01": ["csv_header"], "AC-02": ["category_filter"]},
+    )
+    root = f"https://github.com/{review.repository}/actions/runs/"
+    first = manifest["runs"][0]
+    first.update(head_sha=review.head_sha, outcomes={"csv_header": "passed"},
+                 source_url=root + "77/attempts/1")
+    manifest["runs"].append(dict(
+        first, run_id="second", outcomes={"category_filter": "passed"},
+        source_url=root + "78/attempts/1",
+    ))
+    raw = json.dumps(manifest).encode()
+    data = candidates(raw)
+    report = inspect_run_artifacts(
+        {"public-a": state}, {"public-a": [raw]}, "public-a", "77",
+        transport=run_reader(state, data, []), candidate_zip=data,
+    )
+    assert report.run.reported_criteria == ("AC-01",)
+    original, added = report.candidate.scan.checks
+    assert original.current.missing == (1,)
+    assert added.criterion_id == "AC-02"
+    assert added.current.failures == added.current.opposes_original == (1,)
+    assert "category_filter" not in report.model_dump_json()
+    assert state.model_dump_json() == before

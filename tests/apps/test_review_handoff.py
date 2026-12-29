@@ -2529,7 +2529,8 @@ def test_assignment_progress_snapshot_matches_cli_expires_and_opens_only_local_c
     assert {p: p.read_bytes() for p in original} == original
 
 
-def test_open_exact_run_after_checking_a_local_zip_without_uploading_it():
+@pytest.mark.parametrize("empty", [False, True])
+def test_open_exact_run_after_checking_a_local_zip_without_uploading_it(empty):
     from unittest.mock import patch
 
     from scopeproof_core.github.run_artifacts import inspect_run_artifacts
@@ -2540,6 +2541,10 @@ def test_open_exact_run_after_checking_a_local_zip_without_uploading_it():
     path = JsonReviewStore(default_local_review_directory()).save(state)
     before = path.read_bytes()
     data = candidates(raw)
+    if empty:
+        manifest = json.loads(raw)
+        manifest["runs"][0]["outcomes"] = {}
+        raw = json.dumps(manifest).encode()
     calls = []
     transport = run_reader(state, data, calls)
 
@@ -2555,12 +2560,15 @@ def test_open_exact_run_after_checking_a_local_zip_without_uploading_it():
         assert not calls
         next(b for b in app.button if b.label == "Check cited run and artifacts").click().run()
         assert not app.exception and len(calls) == 4
-        assert any("Run 77" in t.value and "AC-01" in t.value for t in app.text)
+        label = "No mapped result" if empty else "AC-01"
+        assert any("Run 77" in t.value and label in t.value for t in app.text)
         picker = next(f for f in app.file_uploader if f.label == "Compare a local artifact ZIP")
         picker.set_value(("local.zip", data, "application/zip")).run()
         assert not app.exception and len(calls) == 4
         assert any("Matching live artifact IDs · 321" in t.value for t in app.text)
-        assert any("ZIP and original file disagree" in w.value for w in app.warning)
+        assert any("AC-01 · ZIP SHA-256" in t.value for t in app.text)
+        assert any("Candidate reports disagree" in w.value for w in app.warning)
+        assert any("ZIP and original file disagree" in w.value for w in app.warning) != empty
         assert not any("PRIVATE logs" in str(d.value) for d in app.dataframe)
         app.text_input(key="triage_reviewer").set_value("Another reviewer").run()
         assert not any("Matching live artifact" in t.value for t in app.text)
@@ -2571,7 +2579,11 @@ def test_open_exact_run_after_checking_a_local_zip_without_uploading_it():
         assert app.session_state["handoff_inspection"].manifests == (raw,)
         assert app.session_state["review_state"] == state
         assert app.selectbox(key="selected_criterion").value == "AC-01"
-        assert any(b.label == "Inspect later attempt 2 · Run 77" for b in app.button)
+        if empty:
+            assert any("reported result for every run" in e.value for e in app.caption)
+            assert not any(b.label.startswith("Inspect later attempt") for b in app.button)
+        else:
+            assert any(b.label == "Inspect later attempt 2 · Run 77" for b in app.button)
         assert not any(w.label.startswith("I confirm the tested") for w in app.checkbox)
         automatic.assert_not_called()
         assert path.read_bytes() == before

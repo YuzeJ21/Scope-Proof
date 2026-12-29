@@ -468,8 +468,13 @@ def _inspect_run_archive(
     st.text("Matching live artifact IDs · " + ", ".join(map(str, match.matching_ids)))
     if len(match.matching_ids) > 1:
         st.warning("Multiple artifacts have identical bytes. Check the source of each copy.")
-    if match.scan and focus:
-        return render_scan(match.scan, focus=focus, key=f"run_scan_{widget}")
+    if match.scan:
+        checks = match.scan.checks
+        first = min(checks, key=lambda check: (
+            not check.current.opposes_original, not check.current.conflicts,
+            not check.current.failures, not check.current.members, check.criterion_id != focus,
+        ))
+        return render_scan(match.scan, focus=first.criterion_id, key=f"run_scan_{widget}")
     return focus
 
 

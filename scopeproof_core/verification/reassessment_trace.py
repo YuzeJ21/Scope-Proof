@@ -99,16 +99,15 @@ def _decisions(
             or check.required_level != current[cid].required_evidence_level
         ):
             raise ValueError
-        if cid in explicit:
-            continue
-        if cid in prior:
+        # An ID can be reused while the wording comes from a different decision.
+        # Keep both leads. An explicit comparison still takes precedence over ID inference.
+        matches = [lead for lead in brief.wording_leads if cid in lead.target_ids]
+        if cid not in explicit and cid not in prior and not matches:
+            raise ValueError
+        if cid not in explicit and cid in prior:
             linked[cid][cid] = "Same ID" if original[cid] == check.requirement else "Reused ID"
-        else:
-            matches = [lead for lead in brief.wording_leads if cid in lead.target_ids]
-            if not matches:
-                raise ValueError
-            for lead in matches:
-                linked[lead.baseline_id][cid] = "Same wording"
+        for lead in matches:
+            linked[lead.baseline_id][cid] = "Same wording"
     return [
         EarlierDecision(
             baseline=ref.baseline, criterion_id=cid, decision=decision,
