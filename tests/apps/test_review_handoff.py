@@ -3452,3 +3452,49 @@ def test_follow_changed_response_to_the_linked_observation_and_retire_private_va
     app.text_input(key="decision_reviewer").set_value("Other").run()
     assert "response_notice" not in app.session_state
     assert {p: p.read_bytes() for p in original} == original
+
+
+def test_inbox_locates_historical_reports_once_and_expires_when_another_review_changes(
+    tmp_path, monkeypatch, capsys,
+):
+    from scopeproof_core.cli import main
+    from tests.reviews.test_decision_inputs import batch_command, mixed_history
+
+    store = JsonReviewStore(default_local_review_directory())
+    ids, raw, _ = mixed_history(tmp_path, store)
+    before = {k: store.load(k) for k in ids}
+    downloads = _capture_downloads(monkeypatch, "Download decision search across reviews")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(ids)).run()
+    app.toggle(key="inbox_decision_search").set_value(True).run()
+    app.file_uploader(key="inbox_decision_files").set_value([
+        (f"private{i}.json", data, "application/json") for i, data in enumerate(raw)
+    ]).run()
+    assert not app.exception
+    first = downloads[-1]
+    assert any("File 3 · Cited" in t.value for t in app.text)
+    assert any("File 5 · Unreadable or outside selection" in t.value for t in app.text)
+    assert any("revocation" in t.value.lower() for t in app.text)
+    for rid in reversed(ids):
+        focus = next(s for s in app.selectbox if s.label == "Decision history to inspect")
+        focus.set_value(rid).run()
+        assert not app.exception and any(f"Decision history · {rid}" in t.value for t in app.text)
+        assert json.loads(downloads[-1]())["records"][0]["review_id"] == rid
+    next(s for s in app.selectbox if s.label == "Requirement in selected history").set_value(
+        "AC-03",
+    ).run()
+    earlier = next(s for s in app.multiselect if s.label == "Compare earlier requirement IDs")
+    earlier.select(earlier.options[0]).run()
+    assert not app.exception and any("Current #1 · Conflict" in t.value for t in app.text)
+    assert not any("private_test" in t.value for t in app.text)
+    assert not app.session_state["review_state"]
+    assert "handoff_inspection" not in app.session_state
+    with pytest.raises(DeferredExportUnavailable):
+        first()
+    assert main(batch_command(tmp_path, store, ids, raw)) == 0
+    read = downloads[-1]
+    assert read() == capsys.readouterr().out
+    assert {k: store.load(k) for k in ids} == before
+    store.delete(ids[1])
+    with pytest.raises(DeferredExportUnavailable):
+        read()

@@ -277,3 +277,71 @@ def test_locate_changed_wording_before_recovering_the_missing_reports(tmp_path, 
     with pytest.raises(SystemExit):
         main([*request, *respond])
     assert not capsys.readouterr().out and record.read_bytes() == before
+
+
+def mixed_history(tmp_path, store):
+    from tests.github.test_selected_public_sources import ticket_review
+    from tests.verification.test_assignment_progress import decision_report
+
+    _, state, a, b, saved = moved_decision(tmp_path)
+    other = ticket_review("other-pr", 72)
+    report = decision_report(other, "failed")
+    note = NoteReference.for_inputs(other.bundle, (sha256(report).hexdigest(),))
+    other = append_resolution(other, ResolutionEvent(final_acceptance=False, comment=note.text()))
+    for item in (state, other):
+        store.save(item)
+    raw = (report, b.read_bytes(), saved, report + b" ", b"PRIVATE invalid", report)
+    return (state.review.review_id, other.review.review_id), raw, a.read_bytes()
+
+
+def batch_command(tmp_path, store, ids, raw):
+    paths = [tmp_path / f"private-{i}.json" for i in range(len(raw))]
+    for path, payload in zip(paths, raw, strict=True):
+        path.write_bytes(payload)
+    return [
+        "locate-decision-ci", ids[0], *map(str, paths), "--storage-dir", str(store.directory),
+        "--also-review", ids[1], "--criterion", "AC-03", "--revision-check", "1", "AC-01",
+    ]
+
+
+def test_search_cited_files_across_reviews_without_mixing_their_events(tmp_path, capsys):
+    store = JsonReviewStore(tmp_path / "selected")
+    ids, raw, previous = mixed_history(tmp_path, store)
+    before = {p: p.read_bytes() for p in store.directory.glob("*.json")}
+    command = batch_command(tmp_path, store, ids, raw)
+    assert main(command) == 0
+    text = capsys.readouterr().out
+    from scopeproof_core.storage.decision_lookup import DecisionLookup
+
+    lookup = DecisionLookup.model_validate_json(text)
+    assert all(p not in text.lower() for p in ("private", "https:", "export csv", "export pdf"))
+    assert [f.reviews for f in lookup.files] == [
+        (ids[1],), (ids[0],), (ids[0],), (), (), (ids[1],),
+    ]
+    assert lookup.files[3].status == "No citation"
+    assert lookup.files[4].status == "Unreadable or outside selection"
+    old, peer = lookup.records
+    assert old.events[0].lookup == "located" and old.events[1].action == "revocation"
+    assert old.events[0].comparisons == (3,)
+    assert old.events[0].compared.reports[0].disputed == (1,)
+    assert peer.events[-1].inputs[0].files == (1, 6)
+    assert peer.events[-1].trace is None and not peer.events[-1].comparisons
+    assert 3 in peer.unreadable and lookup.files[2].status == "Cited"
+    forged = json.loads(text)
+    forged["files"][2]["reviews"] = [ids[1]]
+    with pytest.raises(ValueError):
+        DecisionLookup.model_validate_json(json.dumps(forged))
+    partial = batch_command(tmp_path, store, ids, (raw[1], raw[0]))
+    assert main(partial) == 0
+    missing = DecisionLookup.model_validate_json(capsys.readouterr().out)
+    entry = missing.records[0].events[0]
+    assert entry.lookup == "missing_inputs" and not entry.compared.reports
+    assert main(batch_command(tmp_path, store, ids, (raw[1], previous))) == 0
+    located = DecisionLookup.model_validate_json(capsys.readouterr().out)
+    assert located.records[0].events[0].compared == old.events[0].compared
+    for bad in ([*command, "--also-review", ids[0]], [*command, "--also-review", "missing"],
+                [*command, "--expected-state-fingerprint", "0" * 64]):
+        with pytest.raises(SystemExit):
+            main(bad)
+        assert not capsys.readouterr().out
+    assert {p: p.read_bytes() for p in before} == before

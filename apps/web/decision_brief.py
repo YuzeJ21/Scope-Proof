@@ -15,6 +15,7 @@ from scopeproof_core.reporting.requirement_timeline import export_requirement_ti
 from scopeproof_core.reviews.ci_continuation import MAX_CI_CONTINUATION_BYTES
 from scopeproof_core.reviews.decision_inputs import (
     MAX_DECISION_FILES,
+    DecisionInputs,
     PreviousCheck,
     RequirementAtDecision,
     earlier_checks,
@@ -265,7 +266,7 @@ def _search_earlier_wording(
             st.session_state[key] = [*keep, label]
 
 
-def _compare_earlier_ids(
+def choose_earlier_ids(
     state: ReviewState, key: str, cid: str, reviewer: str,
 ) -> tuple[tuple[int, str], ...]:
     choices = {item.label(): item for item in earlier_checks(state, cid)}
@@ -312,6 +313,51 @@ def _compare_earlier_ids(
     return tuple((item.revision, item.criterion_id) for item in rows)
 
 
+def render_decision_events(result: DecisionInputs, key: str) -> None:
+    """Keep the same role, revocation and conflict details in either history view."""
+    descriptions = {
+        "located": "Cited inputs located",
+        "missing_inputs": "Missing original inputs",
+        "mapping_sources_required": "Find the original reports or template for changed links",
+        "context_mismatch": "Note differs from the saved revision or commit",
+        "invalid_reports": "Cited files failed the review or exact commit checks",
+        "no_analysis": "No confirmed analysis retained for this decision",
+        "no_reference": "No CI fingerprints recorded",
+        "edited_reference": "Check the incomplete or repeated fingerprints in the original note",
+    }
+    events = result.events[::-1]
+    if len(events) > 10:
+        page = st.selectbox(
+            "Final decisions page", range(1, (len(events) + 9) // 10 + 1),
+            key=f"decision_files_page_{key}",
+        )
+        events = events[(page - 1) * 10:page * 10]
+    for row in events:
+        st.text(
+            f"Event {row.event_number} · {row.action} · revision {row.revision} · "
+            f"{row.status.value.replace('_', ' ')} · {descriptions[row.lookup]}"
+        )
+        if row.order_notice:
+            st.warning(row.order_notice)
+        if row.comparisons:
+            st.text("Saved pair · " + ", ".join(f"File {n}" for n in row.comparisons))
+        if row.inputs:
+            missing = "Use saved pair" if row.comparisons else "Missing"
+            st.text("\n".join(
+                f"{item.role.title()} · " + (", ".join(f"File {n}" for n in item.files) or missing)
+                for item in row.inputs
+            ))
+        if row.trace:
+            _show_decision_trace(row.trace)
+        if row.compared:
+            st.caption(
+                f"Selected historical comparison with current {row.trace.criterion_id}"
+            )
+            _show_decision_trace(row.compared)
+        for warning in row.warnings:
+            st.warning(warning)
+
+
 def _locate_files(
     state: ReviewState, key: str, prepare: Callable[..., Callable[[], str]], review_expired: Event,
     reviewer: str,
@@ -352,7 +398,7 @@ def _locate_files(
             st.caption("Choose a confirmed current requirement or supply the original files.")
             return
     try:
-        checks = _compare_earlier_ids(state, key, cid, reviewer) if cid else ()
+        checks = choose_earlier_ids(state, key, cid, reviewer) if cid else ()
     except ValueError:
         st.warning("Choose at most one earlier ID per revision.")
         return
@@ -372,45 +418,7 @@ def _locate_files(
         st.warning("Invalid or incompatible files · " + ", ".join(map(str, result.unreadable)))
     if result.unreferenced:
         st.text("No matching citation · " + ", ".join(map(str, result.unreferenced)))
-    descriptions = {
-        "located": "Cited inputs located",
-        "missing_inputs": "Missing original inputs",
-        "mapping_sources_required": "Find the original reports or template for changed links",
-        "context_mismatch": "Note differs from the saved revision or commit",
-        "invalid_reports": "Cited files failed the review or exact commit checks",
-        "no_analysis": "No confirmed analysis retained for this decision",
-        "no_reference": "No CI fingerprints recorded",
-        "edited_reference": "Check the incomplete or repeated fingerprints in the original note",
-    }
-    events = result.events[::-1]
-    if len(events) > 10:
-        page = st.selectbox(
-            "Final decisions page", range(1, (len(events) + 9) // 10 + 1),
-            key=f"decision_files_page_{key}",
-        )
-        events = events[(page - 1) * 10:page * 10]
-    for row in events:
-        st.text(
-            f"Event {row.event_number} · {row.action} · revision {row.revision} · "
-            f"{row.status.value.replace('_', ' ')} · {descriptions[row.lookup]}"
-        )
-        if row.order_notice:
-            st.warning(row.order_notice)
-        if row.comparisons:
-            st.text("Saved pair · " + ", ".join(f"File {n}" for n in row.comparisons))
-        if row.inputs:
-            missing = "Use saved pair" if row.comparisons else "Missing"
-            st.text("\n".join(
-                f"{item.role.title()} · " + (", ".join(f"File {n}" for n in item.files) or missing)
-                for item in row.inputs
-            ))
-        if row.trace:
-            _show_decision_trace(row.trace)
-        if row.compared:
-            st.caption(f"Selected historical comparison with current {cid}")
-            _show_decision_trace(row.compared)
-        for warning in row.warnings:
-            st.warning(warning)
+    render_decision_events(result, key)
     lease = st.session_state["decision_inputs_lease"] = Event()
     download = prepare(lambda _: raw, expired_by_review_change=review_expired.is_set)
     st.download_button(

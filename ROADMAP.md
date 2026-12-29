@@ -13,6 +13,73 @@ Pages workflow.
 These engineering outcomes do not create customer validation. Stage 3 is dormant and gated.
 The owner is not pursuing personal testing or qualifying participant reviews.
 
+## Next stages and longer-term direction
+
+Proposed sequence as of December 29, 2026. These are engineering targets
+within Stage 2. Timing depends on the evidence at each step.
+
+**Product goal.** A returning reviewer can explain why a requirement was
+accepted, what changed and exactly which check would resolve the remaining
+uncertainty. The reviewer makes every decision. The handoff should let
+another person reconstruct the reasoning offline.
+
+### Next build — guide one review from start to reassessment
+
+Give the workbench three entry points for a new PR, a saved review and a
+returned handoff. Use the existing inbox and decision history to show the
+highest-priority unresolved check, why it matters and one action to take.
+Keep the PR, build and confirmed revision visible. Open advanced tools
+when they help answer the selected question.
+
+Use a constructed two-build walkthrough. Change a requirement ID, omit a
+failed test from a rerun and return a corrected observation. A reviewer
+should reach the disputed check within two choices after selecting the
+records, inspect both versions, preserve the draft and export a decision
+without selecting the same file twice in the session. Require confirmation
+again when the scope changes. Measure time to the first inspectable report
+against the existing five-minute target and keep simulated timings separate
+from any future independent observation.
+
+### Next evaluation candidate — improve evidence discovery and recovery
+
+- **Retrieval.** The frozen R-002 baseline found candidates for 5 of 20
+  criteria. Build independent cases for omitted implementation and test
+  evidence, including realistic but irrelevant matches. Compare candidate
+  coverage and precision with the existing engine. Require an explanation
+  for every miss, unchanged deterministic gates and zero unexpected Ready
+  results on the constructed cases. Keep frozen inputs and thresholds fixed.
+  Scoring R-003 still requires separate owner approval of the proposed labels.
+- **GitHub Actions.** Demonstrate one authorized public report-only artifact
+  within the existing limits. Follow a job and attempt to the tested commit,
+  distinguish PR head from merge checkout and confirm the test mapping.
+  Show exactly what to recover when a report is missing or too large.
+  Preserve contradictory results until a reviewer resolves the discrepancy.
+- **Installed workflow.** Verify the same candidate through the CLI, installed
+  workbench and a supported browser. Compare exports, reopen after restart,
+  exercise failed saves and confirm stale downloads stay expired. Record
+  real artifact, simulated network and browser evidence separately.
+
+### Longer term — make reassessment useful across reviews
+
+1. **Explain changes in one place.** Bring the old decision, confirmed
+   wording, changed evidence and remaining verification into one comparison.
+   Link every reason to its source and support direct navigation to a fresh
+   check. Measure repeated uploads and steps to the first affected decision.
+2. **Offer optional local assistance.** Combine existing sentence searches,
+   test suggestions and verification questions. Let reviewers inspect the
+   exact source, reject a suggestion or work entirely without a model.
+   Compare assisted and unassisted recovery on the same constructed tasks.
+   Reject unsupported citations and stale replies without affecting gates.
+3. **Carry decisions across PRs.** Let a reviewer follow one issue through
+   several selected builds and a portable handoff. Show which decisions
+   need attention and which checks are still unassigned. Test independent
+   changes, overlapping returns and revocations without copying acceptance
+   or retaining raw CI uploads.
+
+Keep deployment, external evaluation, private repositories and multi-user
+hosting behind separate owner decisions. Revisit them only when the local
+workflow demonstrates a concrete need.
+
 ## Current priorities — 2026-12-27
 
 | Area | Verified scope | Next decision or check |
@@ -538,6 +605,9 @@ revision. Keep the same-ID history visible and any old exception separate.
 Start with the confirmed wording before recovering files. Use optional
 local sentence suggestions to inspect rewrites. Keep results missing
 until the exact cited reports have been located and checked.
+[Search a mixed batch across selected reviews](docs/evaluation-guide.md#search-decision-files-across-saved-reviews)
+and inspect a specific historical decision without attaching its reports
+to a current review. Keep partial matches and later revocations visible.
 For a known retained revision, `check-ci-note` can compare the original
 CI inputs with a specific historical decision using the same fingerprint.
 In offline HTML, current decisions link directly to their recorded events. HTML and Markdown compare each decision

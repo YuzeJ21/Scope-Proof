@@ -7,6 +7,7 @@ from threading import Event
 
 import streamlit as st
 
+from apps.web.decision_search import render_decision_search
 from apps.web.deferred_exports import DeferredExportUnavailable, _leased_download
 from apps.web.issue_assignments import render_issue_assignments
 from apps.web.replan_wording import offer_wording_leads
@@ -340,7 +341,7 @@ def retire_handoff_download() -> None:
         "replan_pack_lease", "follow_up_pack_lease", "selected_evidence_lease", "resume_pack_lease",
         "review_handoff_lease", "overlap_repeat_lease", "sheet_pack_lease", "missing_pack_lease",
         "assignment_progress_lease", "issue_assignment_lease", "unassigned_pack_lease",
-        "response_changes_lease",
+        "response_changes_lease", "inbox_decision_search_lease",
     ):
         lease = st.session_state.pop(name, None)
         if lease is not None:
@@ -4034,6 +4035,7 @@ def render_handoff(
         except ValueError as error:
             st.warning(str(error))
 
+    render_decision_search(store, sources, labels, expected)
     request = _public_changes(sources, expected)
     request = _issue_changes(sources, expected) or request
     request = _reuse(store, packet, sources, expected) or request

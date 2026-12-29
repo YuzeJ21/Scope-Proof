@@ -3331,6 +3331,31 @@ in the original selection. Choose an ID yourself to inspect the saved
 decision and missing roles. Supply the original files with the same ID
 selection when available. A file-free index has no CI results.
 
+#### Search decision files across saved reviews
+
+In the review inbox, select two to ten saved reviews. Choose **Find files
+cited by decisions across reviews** and supply up to ten original manifests
+or saved comparisons in any order. Switch **Decision history to inspect**
+without uploading again. Pick an optional requirement and earlier ID to
+trace conflicts and revocations. The equivalent CLI command is
+
+```sh
+scopeproof locate-decision-ci REVIEW_A pair.json report.json --also-review REVIEW_B \
+  --criterion AC-03 --revision-check 1 AC-01
+```
+
+Repeat `--also-review` for more records. The first ID is the focus for
+the trace and optional `--expected-state-fingerprint`. The search lists
+all records with their fingerprints. File numbers follow the supplied order.
+A citation can match just one side of a comparison. Inspect missing roles
+at the event before drawing conclusions. A saved pair can be incompatible
+with one review and valid in another. Files that no selected review can
+read may belong to a different review.
+
+The JSON download omits filenames, report contents and reviewer notes.
+Changing the selection or a saved review expires the old download. This
+inspection does not attach a report to the active build or change a decision.
+
 To compare snapshots, select **All events** in **Resolution history** and
 choose **Download decision history JSON** at each point. Alternatively save
 the unfiltered output of `scopeproof decision-history REVIEW_ID`. These files

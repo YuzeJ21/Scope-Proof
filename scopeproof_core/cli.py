@@ -174,6 +174,7 @@ from scopeproof_core.storage.atomic_files import (
 )
 from scopeproof_core.storage.ci_queue import ci_queue
 from scopeproof_core.storage.decision_history_files import compare_decision_histories
+from scopeproof_core.storage.decision_lookup import decision_lookup
 from scopeproof_core.storage.discovery import (
     DISCOVERY_PAGE_SIZE,
     discover_saved_review_page,
@@ -1538,6 +1539,7 @@ def _locate_decision_ci(args: argparse.Namespace) -> int:
     search = args.find_earlier is not None
     if search and (
         not args.criterion or args.inputs or args.previous_options or args.revision_check
+        or args.also_review
     ):
         raise ValueError("Find earlier wording separately with --criterion and --find-earlier.")
     if not search and (args.rule_request or args.rule_reply is not None or args.reviewer):
@@ -1552,7 +1554,23 @@ def _locate_decision_ci(args: argparse.Namespace) -> int:
             Path(name), max_bytes=MAX_CI_CONTINUATION_BYTES, label="Decision CI input",
         ) for name in args.inputs
     )
-    with JsonReviewStore(Path(args.storage_dir)).locked_load(args.review_id) as state:
+    checks = []
+    for revision, cid in args.revision_check or ():
+        if not re.fullmatch(r"0|[1-9][0-9]{0,9}", revision):
+            raise ValueError("Choose a recorded revision number.")
+        checks.append((int(revision), cid))
+    store = JsonReviewStore(Path(args.storage_dir))
+    if args.also_review:
+        ids = (args.review_id, *args.also_review)
+        with locked_handoff_sources(store, ids) as (_, sources):
+            _require_saved_fingerprint(sources[args.review_id], args.expected_state_fingerprint)
+            lookup = decision_lookup(
+                sources, files, args.review_id, criterion_id=args.criterion,
+                previous_options=args.previous_options, revision_checks=tuple(checks),
+            )
+            _print_check(lookup.export().rstrip("\n"))
+        return 0
+    with store.locked_load(args.review_id) as state:
         if state.review.review_id != args.review_id:
             raise ValueError("Choose the original saved review.")
         _require_saved_fingerprint(state, args.expected_state_fingerprint)
@@ -1574,11 +1592,6 @@ def _locate_decision_ci(args: argparse.Namespace) -> int:
                 lines.append("No leads. Inspect earlier IDs manually with --previous-options.")
             _print_check("\n\n".join(lines))
             return 0
-        checks = []
-        for revision, cid in args.revision_check or ():
-            if not re.fullmatch(r"0|[1-9][0-9]{0,9}", revision):
-                raise ValueError("Choose a recorded revision number.")
-            checks.append((int(revision), cid))
         result = locate_decision_inputs(
             state, files, criterion_id=args.criterion, previous_options=args.previous_options,
             revision_checks=tuple(checks),
@@ -3345,7 +3358,12 @@ def _parser() -> argparse.ArgumentParser:
     rewrite.add_argument("--rule-request", action="store_true", help="Print wording for local use")
     rewrite.add_argument("--rule-reply", metavar="FILE", help="Inspect local sentence pointers")
     locate.add_argument("--storage-dir", default=".scopeproof/reviews")
-    locate.add_argument("--criterion", help="Trace one criterion at each final event")
+    locate.add_argument("--criterion", help="Trace one criterion in the first saved review")
+    locate.add_argument(
+        "--also-review", action="append", metavar="REVIEW_ID",
+        help="Find citations to the same files across up to nine additional saved reviews. "
+        "Trace options and any expected fingerprint apply to the first review only.",
+    )
     locate.add_argument(
         "--previous-options", action="store_true",
         help="List other IDs at earlier final decisions relative to the current --criterion.",
