@@ -122,6 +122,7 @@ from scopeproof_core.reviews.ci_status import (
     saved_test_positions,
 )
 from scopeproof_core.reviews.comparison import compare_reviews
+from scopeproof_core.reviews.decision_inputs import MAX_DECISION_FILES, locate_decision_inputs
 from scopeproof_core.reviews.junit_lookup import find_titles, junit_name_request
 from scopeproof_core.reviews.junit_suggestions import assigned_name_cautions
 from scopeproof_core.reviews.lifecycle import (
@@ -1410,6 +1411,22 @@ def _output_plan(plan: SheetPlan | PrivateReturn, args: argparse.Namespace) -> N
     if destination.suffix.lower() != ".zip":
         raise ValueError("Choose a new .zip file for the selected worksheets.")
     atomic_create_bytes(destination, plan.archive(args.sheet_zip))
+
+
+def _locate_decision_ci(args: argparse.Namespace) -> int:
+    if len(args.inputs) > MAX_DECISION_FILES:
+        raise ValueError("Choose up to ten manifests or saved comparisons.")
+    files = tuple(
+        _read_bounded_regular_file(
+            Path(name), max_bytes=MAX_CI_CONTINUATION_BYTES, label="Decision CI input",
+        ) for name in args.inputs
+    )
+    with JsonReviewStore(Path(args.storage_dir)).locked_load(args.review_id) as state:
+        if state.review.review_id != args.review_id:
+            raise ValueError("Choose the original saved review.")
+        _require_saved_fingerprint(state, args.expected_state_fingerprint)
+        _print_check(locate_decision_inputs(state, files).export().rstrip("\n"))
+    return 0
 
 
 def _compare_decision_histories(args: argparse.Namespace) -> int:
@@ -2909,6 +2926,15 @@ def _parser() -> argparse.ArgumentParser:
     histories.add_argument("file_a", metavar="A.json")
     histories.add_argument("file_b", metavar="B.json")
     histories.set_defaults(handler=_compare_decision_histories)
+
+    locate = commands.add_parser(
+        "locate-decision-ci", help="Match supplied CI files against saved final decisions",
+    )
+    locate.add_argument("review_id")
+    locate.add_argument("inputs", nargs="+", metavar="FILE", help="Up to ten files in any order")
+    locate.add_argument("--storage-dir", default=".scopeproof/reviews")
+    _add_fingerprint_argument(locate)
+    locate.set_defaults(handler=_locate_decision_ci)
 
     handoff = commands.add_parser(
         "handoff", help="Hand off follow-ups across selected local reviews or compare a prior file",

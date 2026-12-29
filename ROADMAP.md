@@ -452,6 +452,10 @@ references. Notes are omitted unless one is selected (`--include-note EVENT`).
 Inspect its contents before sharing. Historical events do not identify a tested commit.
 A complete CI reference identifies which original files and mapping
 sources to locate without copying their identifiers into this listing.
+Locate the original manifests or saved pairs for multiple decisions in one
+batch with `locate-decision-ci` or **Locate files cited by final decisions**.
+Inspect missing roles, changed links and conflicting results independently
+for each recorded event, including superseded and revoked decisions.
 For a known retained revision, `check-ci-note` can compare the original
 CI inputs with a specific historical decision using the same fingerprint.
 In offline HTML, current decisions link directly to their recorded events. HTML and Markdown compare each decision

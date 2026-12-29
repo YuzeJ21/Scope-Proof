@@ -12,6 +12,8 @@ from apps.web.deferred_exports import ExportRenderer, _leased_download
 from apps.web.verification_session import offer_question_worksheet
 from scopeproof_core.reporting.final_decision import export_final_decision, final_decision_brief
 from scopeproof_core.reporting.requirement_timeline import export_requirement_timeline
+from scopeproof_core.reviews.ci_continuation import MAX_CI_CONTINUATION_BYTES
+from scopeproof_core.reviews.decision_inputs import MAX_DECISION_FILES, locate_decision_inputs
 from scopeproof_core.reviews.history_catalog import build_decision_history
 from scopeproof_core.schemas.models import ReviewBundle, ReviewState, source_text_sha256
 from scopeproof_core.storage.review_handoff import MAX_HANDOFF_BYTES
@@ -164,12 +166,93 @@ def _show_final_decision(
     )
 
 
+def _locate_files(
+    state: ReviewState, key: str, prepare: Callable[..., Callable[[], str]], review_expired: Event,
+) -> None:
+    if not any(e.criterion_id is None for e in state.resolution_events) or not st.toggle(
+        "Locate files cited by final decisions", key=f"find_decision_files_{key}",
+        help="Look across active and retained revisions without attaching files to this review.",
+    ):
+        return
+    uploads = st.file_uploader(
+        "Decision CI files", type=["json"], accept_multiple_files=True,
+        key=f"decision_inputs_{key}",
+        max_upload_size=(MAX_CI_CONTINUATION_BYTES + 2**20 - 1) // 2**20,
+        help="Choose up to ten original manifests or saved comparisons in any order.",
+    )
+    if not uploads:
+        return
+    if len(uploads) > MAX_DECISION_FILES or any(
+        f.size > MAX_CI_CONTINUATION_BYTES for f in uploads
+    ):
+        st.warning("Choose up to ten original manifests or saved comparisons within their limits.")
+        return
+    try:
+        result = locate_decision_inputs(state, tuple(f.getvalue() for f in uploads))
+        raw = result.export()
+    except ValueError:
+        st.warning("Check the original files and saved record or inspect individual decisions.")
+        return
+    st.caption(result.guidance)
+    for n, upload in enumerate(uploads, 1):
+        st.text(f"File {n} · {upload.name}")
+    if result.unreadable:
+        st.warning("Invalid or incompatible files · " + ", ".join(map(str, result.unreadable)))
+    if result.unreferenced:
+        st.text("No matching citation · " + ", ".join(map(str, result.unreferenced)))
+    descriptions = {
+        "located": "Cited inputs located",
+        "missing_inputs": "Missing original inputs",
+        "mapping_sources_required": "Find the original reports or template for changed links",
+        "context_mismatch": "Note differs from the saved revision or commit",
+        "invalid_reports": "Cited files failed the review or exact commit checks",
+        "no_analysis": "No confirmed analysis retained for this decision",
+        "no_reference": "No CI fingerprints recorded",
+        "edited_reference": "Check the incomplete or repeated fingerprints in the original note",
+    }
+    events = result.events[::-1]
+    if len(events) > 10:
+        page = st.selectbox(
+            "Final decisions page", range(1, (len(events) + 9) // 10 + 1),
+            key=f"decision_files_page_{key}",
+        )
+        events = events[(page - 1) * 10:page * 10]
+    for row in events:
+        st.text(
+            f"Event {row.event_number} · {row.action} · revision {row.revision} · "
+            f"{row.status.value.replace('_', ' ')} · {descriptions[row.lookup]}"
+        )
+        if row.order_notice:
+            st.warning(row.order_notice)
+        if row.comparisons:
+            st.text("Saved pair · " + ", ".join(f"File {n}" for n in row.comparisons))
+        if row.inputs:
+            missing = "Use saved pair" if row.comparisons else "Missing"
+            st.text("\n".join(
+                f"{item.role.title()} · " + (", ".join(f"File {n}" for n in item.files) or missing)
+                for item in row.inputs
+            ))
+        for warning in row.warnings:
+            st.warning(warning)
+    lease = st.session_state["decision_inputs_lease"] = Event()
+    download = prepare(lambda _: raw, expired_by_review_change=review_expired.is_set)
+    st.download_button(
+        "Download decision file index",
+        _leased_download(download, lease, "Decision files changed. Inspect the selection again."),
+        file_name="scopeproof-decision-inputs.json", mime="application/json", on_click="ignore",
+        help="File positions only. Omits filenames, test IDs, input hashes and note text.",
+    )
+
+
 def render_requirement_timeline(
     state: ReviewState, visible: set[int] | None, reviewer: str, fingerprint: str,
     prepare: Callable[..., Callable[[], str]], review_expired: Event,
 ) -> None:
     """Offer complete JSON or a focused HTML brief, bound to the current saved view."""
     if visible is None:
+        context = f"{fingerprint}_{source_text_sha256(reviewer)}"
+        _locate_files(state, context, prepare, review_expired)
+
         def complete(current: ReviewState) -> str:
             catalog = build_decision_history(current, expected_state_fingerprint=fingerprint)
             raw = catalog.model_dump_json() + "\n"

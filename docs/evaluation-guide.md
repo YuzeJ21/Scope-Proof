@@ -2868,6 +2868,20 @@ To inspect one event, add
 using its original number and the listing's `state_fingerprint`. List again if
 the saved review changes.
 
+When files from several decisions are mixed together, open **All events**
+and choose **Locate files cited by final decisions**. Or run
+`scopeproof locate-decision-ci REVIEW_ID current.json earlier.json pair.json`.
+Supply up to ten original manifests or saved comparisons in any order.
+Numbers in the index refer to that file order. Save the order separately
+if you need it later. The index omits the names and input hashes.
+
+Read each event independently. A saved pair must match its own revision
+and both cited inputs in order. Loose files can identify one missing role
+without validating a pair. Review warnings even when all files are present.
+A decision that cites changed links still needs its source reports or
+mapping template in `check-ci-note`. A match on an earlier acceptance
+cannot override a later revocation.
+
 To compare snapshots, select **All events** in **Resolution history** and
 choose **Download decision history JSON** at each point. Alternatively save
 the unfiltered output of `scopeproof decision-history REVIEW_ID`. These files

@@ -144,3 +144,46 @@ def test_complete_history_download_matches_cli_and_expires_with_filter_and_disk_
     path.unlink()
     with pytest.raises(DeferredExportUnavailable):
         current()
+
+
+def test_one_batch_locates_retained_ci_without_reusing_a_revoked_decision(
+    tmp_path, monkeypatch, capsys,
+):
+    from scopeproof_core.cli import main
+    from tests.reviews.test_decision_inputs import retained_files
+
+    record, state, a, b, _ = retained_files(tmp_path)
+    monkeypatch.setenv(WORKBENCH_STORAGE_ENV, str(record.parent))
+    before = record.read_bytes()
+    downloads = _capture_downloads(monkeypatch, "Download decision file index")
+    app = _reopen(new_app(), state.review.review_id)
+    find = next(t for t in app.toggle if t.label == "Locate files cited by final decisions")
+    find.set_value(True).run()
+
+    def attach(*files):
+        uploader = next(w for w in app.file_uploader if w.label == "Decision CI files")
+        uploader.set_value([
+            (f"private-{n}.json", body, "application/json") for n, body in enumerate(files)
+        ]).run()
+        assert not app.exception
+
+    attach(b, a)
+    assert any("Event 3 · revocation" in t.value for t in app.text)
+    assert any("Previous · File 2" in t.value and "Current · File 1" in t.value for t in app.text)
+    assert any("Conflicting pass" in w.value for w in app.warning)
+    assert main([
+        "locate-decision-ci", record.stem, str(tmp_path / "current.json"),
+        str(tmp_path / "previous.json"), "--storage-dir", str(record.parent),
+    ]) == 0
+    original = downloads[-1]
+    assert original() == capsys.readouterr().out
+    attach(a)
+    assert any("Current · Missing" in t.value for t in app.text)
+    with pytest.raises(DeferredExportUnavailable):
+        original()
+    assert record.read_bytes() == before
+    partial = downloads[-1]
+    assert partial() and "private" not in partial().lower()
+    record.unlink()
+    with pytest.raises(DeferredExportUnavailable):
+        partial()
