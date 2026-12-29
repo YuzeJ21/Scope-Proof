@@ -288,3 +288,107 @@ def test_same_job_disagreement_within_one_build_reopens_only_affected_checks():
         "a", "c",
     }
     assert {i.review_id for i in both.items if warnings in i.reasons} == {"a", "b"}
+
+
+def inbox_candidate():
+    from scopeproof_core.importers.ci_attempt import parse_ci_attempt
+    from tests.github.test_selected_attempts import accepted_input
+    from tests.verification.test_candidate_reports import archive
+
+    xml = b'<testsuite name="private"><testcase name="shared"/></testsuite>'
+    test, = parse_ci_attempt(xml).outcomes
+    states, files = {}, {}
+    for key, number in (("first", 1), ("second", 2), ("third", 3)):
+        state, raw = accepted_input(key, number)
+        states[key] = state
+        if key != "third":
+            files[key] = raw.replace(b"category_filter", test.encode())
+    files["second"] = files["second"].replace(b"runs/77/", b"runs/78/")
+    first = json.loads(files["first"])
+    job = first["runs"][0]
+    failed = dict(
+        job, run_id="private-rerun", outcomes={test: "failed"},
+        source_url=job["source_url"].replace("attempts/1", "attempts/2/job/912"),
+    )
+    rejection = json.dumps(dict(first, runs=[failed])).encode()
+    stale = json.dumps(dict(first, runs=[dict(failed, head_sha="f" * 40)])).encode()
+    return states, files, archive(
+        ("private.json", rejection), ("private.xml", xml), ("copy.json", rejection),
+        ("other.json", stale), ("invalid.xml", b"<bad>"),
+    )
+
+
+def test_search_before_planning_finds_hidden_failures_without_changing_triage(
+    monkeypatch, tmp_path, capsys,
+):
+    from scopeproof_core.importers import ci_artifact
+    from scopeproof_core.storage.ci_queue import CIQueue
+    from scopeproof_core.storage.json_store import JsonReviewStore
+
+    states, files, payload = inbox_candidate()
+    store = JsonReviewStore(tmp_path / "reviews")
+    args = ["handoff", *states, "--storage-dir", str(store.directory), "--triage-ci"]
+    for s in states.values():
+        store.save(s)
+    for rid, raw in files.items():
+        path = tmp_path / rid
+        path.write_bytes(raw)
+        args.extend(["--plan-ci", rid, str(path)])
+    assert main(args) == 0
+    before = json.loads(capsys.readouterr().out)
+    assert not before["items"] and "candidate" not in before
+    attempted = []
+    parse = ci_artifact.parse_ci_attempt
+
+    def read(data):
+        attempted.append(len(data))
+        return parse(data)
+
+    monkeypatch.setattr(ci_artifact, "parse_ci_attempt", read)
+    path = tmp_path / "reports.zip"
+    path.write_bytes(payload)
+    args.extend(["--candidate-zip", str(path)])
+    assert main(args) == 0
+    output = capsys.readouterr().out
+    assert len(attempted) == 5
+    assert not any(w in output for w in ("private", "shared.xml", "https:", "PRIVATE"))
+    queue = json.loads(output)
+    assert json.loads(CIQueue.model_validate_json(output).model_dump_json()) == queue
+    candidate = queue.pop("candidate")
+    assert queue == before and queue["without_reports"] == ["third"]
+    assert candidate["multiple_reviews"] == [2]
+    a, b = candidate["reviews"]
+    assert a["review_id"] == "first" and b["review_id"] == "second"
+    assert a["scan"]["members"][2]["same_bytes_as"] == 1
+    assert a["scan"]["members"][3]["context"] == "Other commit"
+    assert a["scan"]["members"][4]["context"] == "Unsupported report"
+    assert a["scan"]["checks"][0]["current"]["opposes_original"] == [1]
+    assert a["scan"]["checks"][0]["current"]["conflicts"] == [1]
+    assert a["recovery"] == [{"member": 1, "kind": "Later rerun",
+                             "run": "77", "attempt": 2, "job": "912"}]
+    assert b["scan"]["checks"][0]["current"]["members"] == [2]
+    assert not b["recovery"]
+    path.write_bytes(payload[:-5])
+    with pytest.raises(SystemExit):
+        main(args)
+    assert not capsys.readouterr().out
+    assert all(store.load(k) == s for k, s in states.items())
+
+
+def test_inbox_zip_can_challenge_a_removed_link_only_in_the_previous_mapping():
+    from scopeproof_core.storage.ci_queue import ci_queue
+    from scopeproof_core.verification.report_candidates import ReportArchive
+    from tests.verification.test_candidate_reports import archive
+
+    states, inputs = queue_inputs()
+    accepted = states[1]
+    rid = accepted.review.review_id
+    saved = json.loads(inputs[2])
+    saved["runs"][0]["outcomes"] = {"lost_private": "passed"}
+    reports = ReportArchive.read(archive(("private.json", json.dumps(saved).encode())))
+    queue = ci_queue({rid: accepted}, {rid: [inputs[2], inputs[0]]}, archive=reports)
+    row, = queue.candidate.reviews
+    first = row.scan.checks[0]
+    assert first.previous.opposes_original == (2,) and not first.current.members
+    assert "previous mapping" in row.notice(first) and not row.recovery
+    assert "lost_private" not in queue.model_dump_json()

@@ -30,6 +30,14 @@ from scopeproof_core.schemas.models import HumanDecision, LocalReviewId, ReviewS
 from scopeproof_core.storage.discovery import DISCOVERY_PAGE_SIZE
 from scopeproof_core.storage.json_store import JsonReviewStore
 from scopeproof_core.verification.plan import verification_plans
+from scopeproof_core.verification.report_candidates import (
+    CheckHits,
+    RecoveryLead,
+    ReportArchive,
+    ReportScan,
+    recovery_leads,
+    scan_parsed,
+)
 
 _Action = Literal[
     "Revisit acceptance", "Recheck decision", "Investigate CI", "Review requirement",
@@ -63,7 +71,55 @@ class CIFollowUp(_Entry):
     worksheet_eligible: bool
 
 
+class MemberRecovery(RecoveryLead):
+    member: int = Field(ge=1, le=32)
+
+
+class ReviewSearch(_Entry):
+    review_id: LocalReviewId
+    scan: ReportScan
+    recovery: tuple[MemberRecovery, ...] = Field(max_length=32)
+
+    def notice(self, check: CheckHits) -> str:
+        """A positional reminder only. Never carry the ZIP or candidate identities forward."""
+        parts = []
+        for role, hits in (("current", check.current), ("previous", check.previous)):
+            if not hits or not hits.members:
+                continue
+            detail = f"{role} mapping · members " + ", ".join(map(str, hits.members))
+            for label, positions in (
+                ("reports disagree", hits.opposes_original), ("ZIP conflicts", hits.conflicts),
+                ("reported failures", hits.failures), ("skip only", hits.skipped_only),
+            ):
+                if positions:
+                    detail += f" · {label} at test positions " + ", ".join(map(str, positions[:8]))
+                    if len(positions) > 8:
+                        detail += f" and {len(positions) - 8} more"
+            parts.append(detail)
+        if not parts:
+            return ""
+        return (
+            f"Candidate ZIP {self.scan.archive_sha256[:12]} · {check.criterion_id} · "
+            + ". ".join(parts)
+            + ". Unverified leads from the original inbox search. Check the job, checkout and "
+            "mapping separately. No candidate was imported."
+        )
+
+
+class QueueArchive(_Entry):
+    archive_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    reviews: tuple[ReviewSearch, ...] = Field(min_length=1, max_length=DISCOVERY_PAGE_SIZE)
+    multiple_reviews: tuple[int, ...]
+    guidance: str = (
+        "These are local leads for reviews with supplied CI, including decided checks. "
+        "A member can match several reviews. JUnit cannot establish a commit. Each Actions "
+        "lead is checked separately against the current input. Confirm the original job, "
+        "attempt, checkout and mapping. No report was imported or decision changed."
+    )
+
+
 class CIQueue(_Entry):
+    candidate: QueueArchive | None = Field(default=None, exclude_if=lambda v: v is None)
     format: Literal["scopeproof-ci-queue-v1"] = "scopeproof-ci-queue-v1"
     guidance: str = (
         "Follow up supplied reports against the saved decisions. For pairs, fingerprints are "
@@ -211,7 +267,43 @@ def _items(
     return items
 
 
-def ci_queue(sources: Mapping[str, ReviewState], reports: Mapping[str, Sequence[bytes]]) -> CIQueue:
+def _search_archive(inspections: Sequence[_Inspection], archive: ReportArchive) -> QueueArchive:
+    reviews = []
+    seen, shared = set(), set()
+    for inspection in inspections:
+        current, previous = inspection.current.manifest, inspection.previous
+        head = inspection.review.head_sha
+        # Include removed links and decided requirements even if ordinary triage is empty.
+        ids = set(current.expected_tests)
+        if previous:
+            ids.update(previous.expected_tests)
+        scan = scan_parsed(archive, tuple(sorted(ids)), head, current, previous)
+        members, incompatible, earlier = set(), set(), set()
+        for check in scan.checks:
+            members.update(check.current.members)
+            incompatible.update(check.current.different_mapping_members)
+            if check.previous:
+                earlier.update(check.previous.members)
+        shared.update(seen & (members | earlier))
+        seen.update(members | earlier)
+        leads = recovery_leads(archive, current, head, members - incompatible)
+        # Keep only the summaries. Inspect the selected mapping on demand in the workbench.
+        reviews.append(ReviewSearch(
+            review_id=inspection.review.review_id, scan=scan.model_copy(update={"details": {}}),
+            recovery=tuple(
+                MemberRecovery(member=n, **lead.model_dump()) for n, lead in leads.items()
+            ),
+        ))
+    return QueueArchive(
+        archive_sha256=archive.digest, reviews=tuple(reviews),
+        multiple_reviews=tuple(sorted(shared)),
+    )
+
+
+def ci_queue(
+    sources: Mapping[str, ReviewState], reports: Mapping[str, Sequence[bytes]], *,
+    archive: ReportArchive | None = None,
+) -> CIQueue:
     """Use the same criterion-level comparison as the individual report. Never export test names."""
     if not 1 <= len(sources) <= DISCOVERY_PAGE_SIZE or not reports or reports.keys() - sources:
         raise ValueError("Supply CI manifests for one or more selected reviews.")
@@ -261,4 +353,5 @@ def ci_queue(sources: Mapping[str, ReviewState], reports: Mapping[str, Sequence[
     return CIQueue(
         reviews=tuple(s.review for s in inspections), items=tuple(items),
         without_reports=tuple(missing), shared_sources=shared,
+        candidate=_search_archive(inspections, archive) if archive else None,
     )

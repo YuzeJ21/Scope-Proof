@@ -119,7 +119,9 @@ Prepare blank worksheets across selected PRs in one private ZIP. Keep each
 review's chosen checks and scenarios separate and revalidate every record
 at download. Reissue missing checks with the selected cases intact.
 Inspect the supplied CI across reviews and plan eligible follow-ups with
-the original file fingerprints. Flag opposite results for the same test
+the original file fingerprints. Search one ZIP against both current and
+earlier links before issuing worksheets. Inspect conflicting leads even
+for accepted checks with no pending CI follow-up. Flag opposite results for the same test
 and job in separate reviews of one build, even across confirmed revisions.
 Keep those disagreements separate from conflicts across PRs or commits.
 Open the assignment ZIP offline, inspect

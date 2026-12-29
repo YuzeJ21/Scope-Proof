@@ -379,6 +379,20 @@ earlier observations on this commit, changed mappings or conflicting job
 citations. Check the tested commit and mappings before confirming. Turn off
 recovery to return to the original inputs. Keep the new comparison separately.
 
+To look for missing evidence before assigning any checks, use **Search
+one ZIP across reviews** in the CI inbox. In the CLI, add `--candidate-zip reports.zip`
+to the triage command below. The search covers current and earlier test
+links for every review with supplied reports, including accepted checks
+outside the follow-up list. Inspect disagreements first. A member can match
+more than one PR. Look for the original job, tested commit and assertions
+before using any lead. A possible recovery refers only to the current
+mapping and is checked separately from other candidates.
+
+**Inspect original CI for this ZIP match** opens the chosen requirement
+with its existing reports and a reminder of the matching positions. The
+candidate ZIP stays outside the review. Searching leaves the original queue,
+worksheet plans and recorded decisions unchanged.
+
 When two PRs or commits cite the same Actions job or source link, compare
 their report rows in **Check new CI across reviews** or the shared issue
 view. Each citation uses its own input and mappings. **Inspect shared CI

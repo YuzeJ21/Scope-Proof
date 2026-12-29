@@ -10,7 +10,7 @@ import streamlit as st
 from apps.web.deferred_exports import DeferredExportUnavailable, _leased_download
 from apps.web.issue_assignments import render_issue_assignments
 from apps.web.replan_wording import offer_wording_leads
-from apps.web.report_candidates import render_rule_reports, render_scan
+from apps.web.report_candidates import render_candidates, render_rule_reports, render_scan
 from apps.web.requirement_links import render_test_links
 from apps.web.session_capture import (
     choose_rerun_sheets,
@@ -95,6 +95,7 @@ from scopeproof_core.verification.issue_assignments import (
 from scopeproof_core.verification.plan import verification_plans
 from scopeproof_core.verification.reassessment import compare_for_rechecks, distinct_recheck_target
 from scopeproof_core.verification.replan_returns import ReturnOptions, return_options
+from scopeproof_core.verification.report_candidates import ReportArchive
 from scopeproof_core.verification.rule_pairs import RuleComparison, RuleSearch, SentencePair
 from scopeproof_core.verification.session import (
     MAX_CHECKS,
@@ -158,6 +159,7 @@ class CIInspection:
     job_check: CitedJobs | None = field(default=None, repr=False)
     job_trace: tuple[tuple[str, ...], str] | None = None
     assignment_warnings: tuple[tuple[str, str], ...] = ()
+    candidate_notice: tuple[str, str] | None = None
 
     @classmethod
     def from_queue(
@@ -175,8 +177,15 @@ class CIInspection:
             if uses:
                 active.extend(uses)
                 related.update(use.review_id for use in group.uses if use.review_id != rid)
+        candidate = None
+        if queue.candidate and cid:
+            result = next(r for r in queue.candidate.reviews if r.review_id == rid)
+            check = next((c for c in result.scan.checks if c.criterion_id == cid), None)
+            if check and (notice := result.notice(check)):
+                candidate = (cid, notice)
         return cls(
             entry.fingerprint, reviewer, cid, tuple(files), lookup_id=lookup_id, listing=listing,
+            candidate_notice=candidate,
             shared_rows=tuple(active),
             peers=tuple(
                 (r.review_id, r.fingerprint) for r in queue.reviews if r.review_id in related
@@ -207,7 +216,10 @@ class CIInspection:
         alerts = [message for check, message in self.assignment_warnings if cid in (None, check)]
         if len(alerts) > 3:
             alerts = [*alerts[:3], f"Revisit {len(alerts) - 3} more checks in the assignment."]
-        return " ".join(filter(None, (shared, notice, trace, *alerts)))
+        candidate = ""
+        if self.candidate_notice and cid in (None, self.candidate_notice[0]):
+            candidate = self.candidate_notice[1]
+        return " ".join(filter(None, (shared, notice, trace, candidate, *alerts)))
 
     def _shared_reminder(self, cid: str | None) -> str:
         if self.comparison_expired:
@@ -896,6 +908,81 @@ def _shared_ci_citations(
     return None
 
 
+def _inspect_queue_zip(
+    queue: CIQueue, archive: ReportArchive, files: dict[str, list[bytes]],
+    numbers: dict[str, int], reviewer: str, token: str,
+) -> InboxTarget | None:
+    result = queue.candidate
+    if not result or archive.digest != result.archive_sha256:
+        return None
+    st.caption(result.guidance)
+    if result.multiple_reviews:
+        st.warning(
+            "Members match multiple reviews · " + ", ".join(map(str, result.multiple_reviews))
+            + ". Inspect each build separately."
+        )
+    accepted = {r.review_id for r in queue.reviews if r.final_acceptance}
+    options = []
+    for review in result.reviews:
+        number = numbers[review.review_id]
+        for check in review.scan.checks:
+            mappings = [m for m in (check.current, check.previous) if m and m.members]
+            if not mappings:
+                continue
+            if any(m.opposes_original for m in mappings):
+                status = "Disagrees with original"
+            elif any(m.conflicts for m in mappings):
+                status = "ZIP conflict"
+            elif any(m.failures for m in mappings):
+                status = "Reported failure"
+            elif any(m.skipped_only for m in mappings):
+                status = "Skipped tests"
+            else:
+                status = "Inspect matches"
+            closed = review.review_id in accepted
+            label = f"Review {number} · {check.criterion_id} · {status}"
+            if closed:
+                label += " · Acceptance recorded"
+            if not check.current.members:
+                label += " · Previous mapping only"
+            options.append((status, closed, label, review, check))
+    if not options:
+        st.info("No mapped test IDs found in compatible reports. Check the ZIP and test names.")
+        return None
+    order = (
+        "Disagrees with original", "ZIP conflict", "Reported failure", "Skipped tests",
+        "Inspect matches",
+    )
+    options.sort(key=lambda o: (order.index(o[0]), not o[1]))
+    index = st.selectbox(
+        "Inspect ZIP matches across reviews", range(len(options)),
+        format_func=lambda i: options[i][2], key=f"inbox_candidates_{token}",
+    )
+    _, _, _, review, check = options[index]
+    rid, cid = review.review_id, check.criterion_id
+    for role, hits in (("Current", check.current), ("Previous", check.previous)):
+        if hits and hits.opposes_original:
+            st.warning(
+                f"{cid} · {role} · ZIP and original file disagree at test positions "
+                + ", ".join(map(str, hits.opposes_original)) + ". Inspect both sources."
+            )
+    for lead in review.recovery:
+        if lead.member in check.current.members:
+            st.text(f"Possible recovery · Member {lead.member} · {lead.label()}")
+    head = next(r.head_sha for r in queue.reviews if r.review_id == rid)
+    current = load_ci_status_manifest(files[rid][-1])
+    previous = load_ci_status_manifest(files[rid][0]) if len(files[rid]) == 2 else None
+    render_candidates(archive.detail(cid, head, current, previous))
+    if st.button(
+        "Inspect original CI for this ZIP match", key=f"inspect_inbox_zip_{token}_{index}",
+        help="Open the original files with a positional reminder. The ZIP stays out of the review.",
+    ):
+        return InboxTarget(
+            rid, cid, inspection=CIInspection.from_queue(queue, rid, reviewer, cid, files[rid]),
+        )
+    return None
+
+
 def _triage_ci(
     store: JsonReviewStore, sources: dict[str, ReviewState], labels: dict[str, str],
     expected: dict[str, str],
@@ -918,7 +1005,16 @@ def _triage_ci(
         files = _matched_ci(sources, None, reviewer)
         if not files:
             return None
-        queue = ci_queue(sources, files)
+        context = sha256(repr((reviewer, sorted(expected.items()), [
+            (rid, [sha256(raw).digest() for raw in data]) for rid, data in files.items()
+        ])).encode()).hexdigest()
+        upload = st.file_uploader(
+            "Search one ZIP across reviews", type=["zip"], key=f"queue_search_{context}",
+            max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20, on_change=detach_ci_inspection,
+            help="Optional. Search current and previous mappings, including accepted requirements.",
+        )
+        archive = ReportArchive.read(upload.getvalue()) if upload is not None else None
+        queue = ci_queue(sources, files, archive=archive)
     except ValueError as error:
         st.warning(str(error))
         return None
@@ -942,12 +1038,19 @@ def _triage_ci(
                     key, cid,
                     inspection=CIInspection.from_queue(queue, key, reviewer, cid, files[key]),
                 )
+    if archive and (
+        request := _inspect_queue_zip(queue, archive, files, numbers, reviewer, token)
+    ):
+        return request
     if request := _shared_ci_citations(queue, sources, files, reviewer, f"queue_{token}"):
         return request
     if request := _check_attempts(queue, sources, files, numbers, reviewer, token, expected):
         return request
     if not queue.items:
-        st.info("No criterion follow-ups flagged. Review report provenance and final notes.")
+        if archive:
+            st.caption("No follow-ups in the original CI queue. Inspect ZIP leads separately.")
+        else:
+            st.info("No criterion follow-ups flagged. Review report provenance and final notes.")
         return None
     start = 0
     if len(queue.items) > 10:

@@ -1577,8 +1577,12 @@ def _handoff(args: argparse.Namespace) -> int:
     routes = _rerun_choices(args)
     rule_zip = args.candidate_zip is not None and args.plan_side is not None
     plan_zip = args.candidate_zip is not None and args.plan_checks
-    if args.candidate_zip is not None and not (args.check_run or rule_zip or plan_zip):
-        raise ValueError("Use --candidate-zip with --check-run, --plan-checks or --plan-side.")
+    if args.candidate_zip is not None and not (
+        args.check_run or args.triage_ci or rule_zip or plan_zip
+    ):
+        raise ValueError(
+            "Use --candidate-zip with --check-run, --triage-ci, --plan-checks or --plan-side."
+        )
     if args.title_sentence and not plan_zip:
         raise ValueError("Choose --title-sentence with --plan-checks and --candidate-zip.")
     if plan_zip and (
@@ -1865,7 +1869,11 @@ def _handoff(args: argparse.Namespace) -> int:
             return 0
         manifests = restored_ci_files(sources, sheets, return_uploads)
         if args.triage_ci:
-            _print_check(ci_queue(sources, planning_inputs).model_dump_json(indent=2))
+            archive = ReportArchive.read(_read_bounded_regular_file(
+                Path(args.candidate_zip), max_bytes=MAX_CI_ARTIFACT_BYTES, label="Candidate ZIP",
+            )) if args.candidate_zip is not None else None
+            queue = ci_queue(sources, planning_inputs, archive=archive)
+            _print_check(queue.model_dump_json(indent=2))
         elif args.plan_checks:
             choices = [(key, cid) for key, cid in args.choose]
             origins = {}
@@ -3403,7 +3411,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     handoff.add_argument(
         "--candidate-zip", metavar="FILE",
-        help="Compare bytes with --check-run or inspect titles for --plan-checks or --plan-side",
+        help="Search mapped tests with --triage-ci, compare bytes with --check-run "
+             "or inspect titles for --plan-checks or --plan-side",
     )
     handoff.add_argument(
         "--title-sentence", nargs=3, metavar=("REVIEW_ID", "AC_ID", "NUMBER"),

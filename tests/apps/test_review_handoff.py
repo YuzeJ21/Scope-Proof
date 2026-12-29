@@ -3203,3 +3203,34 @@ def test_same_build_disagreement_follows_only_the_selected_review_and_expires():
     assert any("Inbox comparison expired" in w.value for w in app.warning)
     assert not any("Inbox comparison ·" in w.value for w in app.warning)
     assert store.load("a") == records["a"]
+
+
+def test_search_one_zip_before_issuing_sheets_and_open_only_original_accepted_ci():
+    from tests.storage.test_ci_queue import inbox_candidate
+
+    states, files, payload = inbox_candidate()
+    store = JsonReviewStore(default_local_review_directory())
+    for state in states.values():
+        store.save(state)
+    app = load_details(new_app())
+    _check_attempts(app, files)
+    upload = next(u for u in app.file_uploader if u.label == "Search one ZIP across reviews")
+    upload.set_value(("local.zip", payload, "application/zip")).run()
+    assert not app.exception and any("multiple reviews" in w.value for w in app.warning)
+    assert any("Later rerun · Run 77 · Attempt 2 · Job 912" in t.value for t in app.text)
+    assert any("disagree at test positions 1" in w.value for w in app.warning)
+    assert not any(b.label.startswith("Inspect review 1 ·") for b in app.button)
+    changed = ("invalid.zip", b"invalid", "application/zip")
+    app.file_uploader(key=upload.key).set_value(changed).run()
+    assert not any(b.label == "Inspect original CI for this ZIP match" for b in app.button)
+    app.file_uploader(key=upload.key).set_value(("local.zip", payload, "application/zip")).run()
+    next(b for b in app.button if b.label == "Inspect original CI for this ZIP match").click().run()
+    assert not app.exception
+    inspection = app.session_state["handoff_inspection"]
+    assert inspection.manifests == (files["first"],)
+    assert app.session_state["reopened_review_id"] == "first"
+    app.button(key="add_final_acceptance_note").click().run()
+    assert any("Candidate ZIP" in w.value and "AC-01" in w.value and "disagree" in w.value
+               for w in app.warning)
+    assert not any("private-rerun" in t.value for t in app.text)
+    assert all(store.load(k) == s for k, s in states.items())
