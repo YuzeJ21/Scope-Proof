@@ -145,6 +145,8 @@ against live artifact digests and sizes, inspect contradictory results
 and open the missing attempt before the later rerun.
 Compare numbered job links with the public attempt and open any
 requirement reporting execution on a skipped job.
+Trace an unnumbered job link to its public job. Show later attempts only
+when the job supplies its own number and keep the original input intact.
 Revisit recorded decisions
 after head, base or tracked PR description changes. Keep unavailable
 metadata, untracked issue text and CI separate from this comparison.

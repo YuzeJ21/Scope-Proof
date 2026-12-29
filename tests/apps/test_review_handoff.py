@@ -3019,3 +3019,39 @@ def test_choose_a_local_assistant_pair_for_one_worksheet(monkeypatch, tmp_path, 
     with pytest.raises(DeferredExportUnavailable):
         read()
     assert all(store.load(k) == s for k, s in records.items())
+
+
+def test_trace_an_unnumbered_job_from_an_accepted_review():
+    from unittest.mock import patch
+
+    from scopeproof_core.github.job_citations import trace_job
+    from tests.github.test_selected_attempts import direct_job_reader, plain_job
+
+    state, raw = plain_job()
+    path = JsonReviewStore(default_local_review_directory()).save(state)
+    before = path.read_bytes()
+    calls = []
+    app = load_details(new_app())
+    with patch("apps.web.review_handoff.trace_job", side_effect=lambda *a, **kw:
+               trace_job(*a, **kw, transport=direct_job_reader(state, calls))):
+        app.multiselect(key="handoff_ids").set_value(["public-a"]).run()
+        app.toggle(key="batch_ci_review").set_value(True).run()
+        app.file_uploader(key="triage_ci_inputs").set_value([
+            ("ci.json", raw, "application/json"),
+        ]).run()
+        assert not calls and not app.exception
+        next(b for b in app.button if b.label == "Look up job attempt").click().run()
+        assert not app.exception and len(calls) == 4
+        assert any("Job 42 · Attempt 2" in t.value and "3 later attempts" in t.value
+                   for t in app.text)
+        assert any("Skipped job 42" in w.value and "AC-01" in w.value for w in app.warning)
+        app.text_input(key="triage_reviewer").set_value("QA").run()
+        assert not any("Job 42 · Attempt 2" in t.value for t in app.text)
+        next(b for b in app.button if b.label == "Look up job attempt").click().run()
+        next(b for b in app.button if b.label == "Inspect job report").click().run()
+        assert not app.exception and len(calls) == 8
+        assert app.session_state["selected_criterion"] == "AC-01"
+        assert app.session_state["handoff_inspection"].manifests == (raw,)
+        assert any("Skipped job 42" in w.value for w in app.warning)
+        assert app.session_state["review_state"] == state
+        assert before == path.read_bytes()

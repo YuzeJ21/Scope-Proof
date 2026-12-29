@@ -51,7 +51,7 @@ from scopeproof_core.evals.runner import run_bundled_benchmark
 from scopeproof_core.gates.evaluator import evaluate_gate
 from scopeproof_core.github.attempt_check import inspect_selected_attempts
 from scopeproof_core.github.client import GitHubClient, GitHubIngestionError, parse_pr_url
-from scopeproof_core.github.job_citations import inspect_cited_jobs
+from scopeproof_core.github.job_citations import inspect_cited_jobs, trace_job
 from scopeproof_core.github.public_sources import check_issue_source, inspect_public_sources
 from scopeproof_core.github.run_artifacts import inspect_run_artifacts
 from scopeproof_core.importers.ci_artifact import (
@@ -1720,13 +1720,13 @@ def _handoff(args: argparse.Namespace) -> int:
         if (
             not any((
                 args.plan_checks, args.triage_ci, args.check_attempts, args.check_run,
-                args.check_jobs, args.shared_issues,
+                args.check_jobs, args.trace_job, args.shared_issues,
             ))
             or len(args.plan_ci) > 2 * DISCOVERY_PAGE_SIZE
         ):
             raise ValueError(
                 "Use --plan-ci with --plan-checks, --triage-ci, --shared-issues, "
-                "--check-run, --check-jobs or --check-attempts."
+                "--check-run, --check-jobs, --trace-job or --check-attempts."
             )
         for key, name in args.plan_ci:
             files = planning_uploads.setdefault(key, [])
@@ -1785,7 +1785,7 @@ def _handoff(args: argparse.Namespace) -> int:
     store = JsonReviewStore(Path(args.storage_dir))
     if (
         args.check_public or args.check_issue_source is not None
-        or args.check_attempts or args.check_run or args.check_jobs
+        or args.check_attempts or args.check_run or args.check_jobs or args.trace_job
     ):
         with locked_handoff_sources(store, args.review_ids) as (packet, sources):
             expected = {r.review_id: r.state_fingerprint for r in packet.records}
@@ -1796,6 +1796,13 @@ def _handoff(args: argparse.Namespace) -> int:
             report = inspect_run_artifacts(
                 sources, planned_ci_files(sources, planning_uploads), *args.check_run,
                 candidate_zip=candidate,
+            )
+        elif args.trace_job:
+            rid, number = args.trace_job
+            if not re.fullmatch(r"[1-9][0-9]{0,2}", number):
+                raise ValueError("Choose a job row from the current CI input.")
+            report = trace_job(
+                sources, planned_ci_files(sources, planning_uploads), rid, int(number),
             )
         elif args.check_jobs:
             rid, run, number = args.check_jobs
@@ -3345,6 +3352,10 @@ def _parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--return-sheet", action="append", metavar="FILE",
         help="Inspect separate returned JSON sheets or a single ScopeProof return ZIP.",
+    )
+    mode.add_argument(
+        "--trace-job", nargs=2, metavar=("REVIEW_ID", "ROW"),
+        help="Look up an Actions job with no cited attempt using its current input row",
     )
     mode.add_argument(
         "--check-jobs", nargs=3, metavar=("REVIEW_ID", "RUN_ID", "ATTEMPT"),

@@ -351,6 +351,14 @@ disagreements locally. Names can suggest an attempt or commit but cannot
 establish what ran. **Open cited run in review** starts with a missing
 attempt when one exists. Only the selected CI inputs carry forward.
 
+If a direct job link lacks an attempt number, select its current report
+row and choose **Look up job attempt**. In the CLI use
+`--trace-job REVIEW_A ROW` with the one-based row in the current input.
+This sends only public repository, PR, run and job identifiers to GitHub.
+**Inspect job report** reopens the affected requirement. An unavailable
+job attempt stays unknown, even when the latest run attempt is visible.
+Check the original checkout and results before relying on the report.
+
 If the current input cites a numbered job attempt on the reviewed head,
 choose **Check job citations** or replace `--triage-ci` with
 `--check-jobs REVIEW_A RUN_ID ATTEMPT`. This compares the original rows

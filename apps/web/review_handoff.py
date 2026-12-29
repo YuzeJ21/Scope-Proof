@@ -22,7 +22,13 @@ from scopeproof_core.github.discovery import (
     can_discover,
     saved_issue_number,
 )
-from scopeproof_core.github.job_citations import CitedJobs, cited_job_attempts, inspect_cited_jobs
+from scopeproof_core.github.job_citations import (
+    CitedJobs,
+    cited_job_attempts,
+    inspect_cited_jobs,
+    trace_job,
+    unnumbered_jobs,
+)
 from scopeproof_core.github.public_sources import check_issue_source, inspect_public_sources
 from scopeproof_core.github.run_artifacts import CitedArtifacts, inspect_run_artifacts
 from scopeproof_core.importers.ci_artifact import MAX_CI_ARTIFACT_BYTES
@@ -137,6 +143,7 @@ class CIInspection:
     peers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     comparison_expired: bool = False
     job_check: CitedJobs | None = field(default=None, repr=False)
+    job_trace: tuple[tuple[str, ...], str] | None = None
 
     @classmethod
     def from_queue(
@@ -178,7 +185,10 @@ class CIInspection:
     def reminder(self, cid: str | None = None) -> str:
         shared = self._shared_reminder(cid)
         notice = _job_notice(self.job_check, cid) if self.job_check else ""
-        return " ".join(filter(None, (shared, notice)))
+        trace = ""
+        if self.job_trace and (cid is None or cid in self.job_trace[0]):
+            trace = self.job_trace[1]
+        return " ".join(filter(None, (shared, notice, trace)))
 
     def _shared_reminder(self, cid: str | None) -> str:
         if self.comparison_expired:
@@ -210,6 +220,7 @@ def _clear_run_checks() -> None:
 
 
 def detach_ci_inspection() -> None:
+    st.session_state.pop("inbox_job_trace", None)
     _clear_run_checks()
     st.session_state.pop("inbox_actions_check", None)
     st.session_state.pop("handoff_inspection", None)
@@ -635,19 +646,106 @@ def _cited_run(
     return None
 
 
+def _trace_unresolved_job(
+    queue: CIQueue, sources: dict[str, ReviewState], files: dict[str, list[bytes]],
+    reviewer: str, token: str, expected: dict[str, str], choices: dict[tuple[str, int], str],
+    previews: dict[str, RunPreview],
+) -> InboxTarget | None:
+    slot = "inbox_job_trace"
+    st.caption(
+        "These current job links omit the attempt. Look up one job by sending the public "
+        "repository, PR, run and job numbers to GitHub. Reports stay local."
+    )
+    key, row = st.selectbox(
+        "Job without a cited attempt", list(choices), format_func=choices.get,
+        key=f"plain_job_{token}", on_change=lambda: st.session_state.pop(slot, None),
+    )
+    binding = (token, expected, key, row)
+    state = sources[key]
+    if st.button("Look up job attempt", key=f"trace_{token}_{key}_{row}"):
+        st.session_state.pop(slot, None)
+        try:
+            result = trace_job(sources, files, key, row, prior=previews.get(key))
+        except (ChangedPullRequest, PrivateOrInaccessibleRepository) as error:
+            if isinstance(error, ChangedPullRequest) or error.observed_non_public:
+                detach_ci_inspection()
+                _flag_source(state, "The PR source changed or became non-public.")
+                st.rerun()
+            st.warning("The public PR or job could not be read. Check its availability.")
+            return None
+        except (GitHubIngestionError, ValueError):
+            st.warning("Could not match this job to the public run and reviewed commit.")
+            return None
+        st.session_state[slot] = (binding, result)
+        st.rerun()
+    current, result = st.session_state.get(slot, (None, None))
+    if current != binding or result is None:
+        return None
+    later = result.later_attempts
+    status = (
+        f"Attempt {result.attempt} · {later} later attempt{'s' if later != 1 else ''} listed"
+        if later is not None else "Attempt unavailable · Later attempts unknown"
+    )
+    summary = (
+        f"Job {result.job} · {status} · Run {result.run_id} · Latest listed {result.latest}"
+        f" · Current inbox row {row} · Checked {result.checked_at.isoformat()}"
+    )
+    st.text(summary)
+    st.caption(result.guidance)
+    st.link_button(
+        "Open original job on GitHub",
+        f"https://github.com/{state.review.repository}/actions/runs/{result.run_id}/job/{result.job}",
+    )
+    affected = result.execution + result.skip_only
+    if result.skipped and result.execution:
+        warning = (
+            f"Skipped job {result.job} · The report claims execution for "
+            f"{', '.join(result.execution)}. Check the original job and mapping."
+        )
+        st.warning(warning)
+        summary += ". " + warning
+    elif result.skipped:
+        st.text("GitHub lists this job as skipped.")
+    if result.skip_only:
+        st.text("Only skips reported · " + ", ".join(result.skip_only))
+    if not affected:
+        st.info("This row has no mapped results. Check its original report.")
+        return None
+    cid = st.selectbox("Requirement from job report", affected, key=f"job_ac_{token}_{key}_{row}")
+    if st.button("Inspect job report", key=f"inspect_job_{token}_{key}_{row}"):
+        inspection = CIInspection.from_queue(
+            queue, key, reviewer, cid, files[key],
+            lookup_id=result.checked_at.isoformat(), listing=result.listing,
+        )
+        return InboxTarget(key, cid, inspection=replace(inspection, job_trace=(affected, summary)))
+    return None
+
+
 def _check_attempts(
     queue: CIQueue, sources: dict[str, ReviewState], files: dict[str, list[bytes]],
     numbers: dict[str, int], reviewer: str, token: str, expected: dict[str, str],
 ) -> InboxTarget | None:
-    choices = {}
+    choices, unresolved = {}, {}
     for key, inputs in files.items():
         review = sources[key].review
         if can_discover(review):
-            for saved in saved_actions_runs(load_ci_status_manifest(inputs[-1]), review.head_sha):
+            manifest = load_ci_status_manifest(inputs[-1])
+            for row, (run, job) in unnumbered_jobs(manifest, review.head_sha).items():
+                unresolved[key, row] = (
+                    f"Review {numbers[key]} · Current row {row} · Run {run} · Job {job}"
+                )
+            for saved in saved_actions_runs(manifest, review.head_sha):
                 checks = ", ".join(saved.reported_criteria) or "No mapped result"
                 choices[key, saved.run_id] = (
                     f"Review {numbers[key]} · Run {saved.run_id} · {checks}"
                 )
+    binding, fingerprints, report = st.session_state.get("inbox_actions_check", (None, None, None))
+    valid = binding == token and fingerprints == expected and report is not None
+    previews = {r.review_id: r.preview for r in report.reviews if r.preview} if valid else {}
+    if unresolved and (target := _trace_unresolved_job(
+        queue, sources, files, reviewer, token, expected, unresolved, previews,
+    )):
+        return target
     if not choices:
         return None
     eligible = dict.fromkeys(key for key, _ in choices)
@@ -669,9 +767,6 @@ def _check_attempts(
         st.session_state["inbox_actions_check"] = (token, expected, report)
         # The lookup runs outside the store lock. Revalidate the selection before navigation.
         st.rerun()
-    binding, fingerprints, report = st.session_state.get("inbox_actions_check", (None, None, None))
-    valid = binding == token and fingerprints == expected and report is not None
-    previews = {r.review_id: r.preview for r in report.reviews if r.preview} if valid else {}
     if request := _cited_run(
         queue, sources, files, numbers, reviewer, token, expected, choices, previews,
     ):

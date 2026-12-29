@@ -370,3 +370,93 @@ def test_mismatched_or_uncited_job_attempt_is_never_attached():
         inspect_cited_jobs(*args, "77", 1, transport=job_reader(state, [], changed=True))
     with pytest.raises(ValueError):
         inspect_cited_jobs(*args, "77", 1, transport=job_reader(state, [], other_attempt=True))
+
+
+def plain_job():
+    state, raw = accepted_input()
+    return state, raw.replace(b"/attempts/1", b"/job/42#step:5:1")
+
+
+def direct_job_reader(state, calls, *, changed=False, **updates):
+    def handle(request):
+        assert request.method == "GET" and not request.content and not request.url.query
+        assert request.url.host == "api.github.com" and "authorization" not in request.headers
+        path = request.url.path
+        calls.append(path)
+        if path.endswith("/pulls/1"):
+            head = "d" * 40 if changed and len(calls) == 4 else None
+            return httpx.Response(200, json=metadata(state, head=head))
+        if path.endswith("/actions/runs/77"):
+            return httpx.Response(200, json=dict(
+                RUN, head_sha=state.review.head_sha, run_attempt=5, name="PRIVATE",
+                repository=metadata(state)["base"]["repo"], pull_requests=[{"number": 1}],
+            ))
+        assert path.endswith("/actions/jobs/42")
+        job = dict(
+            id=42, run_id=77, head_sha=state.review.head_sha, status="completed",
+            name="PRIVATE job", run_attempt=2, conclusion="skipped",
+        )
+        job.update(updates)
+        return httpx.Response(200, json=job)
+
+    return httpx.MockTransport(handle)
+
+
+def test_recover_unnumbered_job_attempt_without_inheriting_the_run_number(tmp_path, capsys):
+    from scopeproof_core.github.job_citations import trace_job
+    from scopeproof_core.reviews.ci_history import saved_actions_runs
+    from scopeproof_core.reviews.ci_status import load_ci_status_manifest
+
+    state, raw = plain_job()
+    assert not saved_actions_runs(load_ci_status_manifest(raw), state.review.head_sha)
+    record = JsonReviewStore(tmp_path).save(state)
+    before = record.read_bytes()
+    file = tmp_path / "input.json"
+    file.write_bytes(raw)
+    args = ["handoff", "public-a", "--storage-dir", str(tmp_path), "--plan-ci", "public-a",
+            str(file), "--trace-job", "public-a", "1"]
+    for number in (2, None):
+        calls = []
+        transport = direct_job_reader(state, calls, run_attempt=number)
+        with patch("scopeproof_core.cli.trace_job", side_effect=lambda *a, reader=transport, **kw:
+                   trace_job(*a, **kw, transport=reader)):
+            assert main(args) == 0
+        assert len(calls) == 4 and calls[0] == calls[-1]
+        output = capsys.readouterr().out
+        assert all(s not in output for s in ("category_filter", "PRIVATE", "https:", "success"))
+        result = json.loads(output)
+        assert result["job"] == 42 and result["run_id"] == 77 and result["row"] == 1
+        assert result["attempt"] == number and result["latest"] == 5
+        assert result["execution"] == ["AC-01"] and result["skipped"]
+        assert result["later_attempts"] == (3 if number else None)
+        assert result["final_acceptance"] and before == record.read_bytes()
+        assert file.read_bytes() == raw
+
+
+def test_refuse_unrelated_jobs_and_ambiguous_links_before_display():
+    from scopeproof_core.github.discovery import ChangedPullRequest
+    from scopeproof_core.github.job_citations import trace_job
+
+    state, raw = plain_job()
+    calls = []
+
+    def inspect(data, row=1, **updates):
+        return trace_job(
+            {"public-a": state}, {"public-a": [data]}, "public-a", row,
+            transport=direct_job_reader(state, calls, **updates),
+        )
+
+    for bad in (b"/job%2f42", b"/job/0", b"/job/99999999999999999999", b"/artifacts/42",
+                b"/attempts/2/job/42", b"/job/42/../job/42"):
+        with pytest.raises(ValueError):
+            inspect(raw.replace(b"/job/42", bad))
+    for n in (0, 2, True):
+        with pytest.raises(ValueError):
+            inspect(raw, n)
+    assert not calls
+    with pytest.raises(ChangedPullRequest):
+        inspect(raw, changed=True)
+    for change in ({"id": 99}, {"run_id": 78}, {"head_sha": "d" * 40}, {"run_attempt": 6},
+                   {"run_url": "https://api.github.com/repos/other/repo/actions/runs/77"}):
+        with pytest.raises(ValueError):
+            inspect(raw, **change)
