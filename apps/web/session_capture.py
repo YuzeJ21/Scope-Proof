@@ -15,6 +15,7 @@ from scopeproof_core.reviews.ci_shared_sources import SharedCISource
 from scopeproof_core.schemas.models import ReviewBundle
 from scopeproof_core.verification.ci_files import check_upload_sizes
 from scopeproof_core.verification.handoff_returns import shared_references
+from scopeproof_core.verification.report_candidates import ReportArchive
 from scopeproof_core.verification.session import (
     CaseNote,
     ObservationDraft,
@@ -155,16 +156,36 @@ def _open_file() -> None:
         st.rerun()
 
 
-def _search_workbook(book: WorksheetArchive, inputs: WorkbookInputs, editor: _Editor) -> None:
+def _read_report_zip(upload) -> ReportArchive | None:
+    if upload is None:
+        return None
+    try:
+        return ReportArchive.read(upload.getvalue())
+    except ValueError as error:
+        st.warning(str(error))
+        return None
+
+
+def _workbook_archive(editor: _Editor, inputs: WorkbookInputs | None) -> ReportArchive | None:
+    book = editor.workbook
+    if not inputs or not book or len(book.sheets) < 2:
+        return None
     upload = st.file_uploader(
         "Search a report ZIP across worksheets", type=["zip"],
         key=f"workbook_zip_{editor.ci_key}", max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20,
         help="Optional local lookup. Only worksheets with all their original files are searched.",
     )
-    if upload is None:
-        return
+    archive = _read_report_zip(upload)
+    if archive:
+        _search_workbook(book, inputs, editor, archive)
+    return archive
+
+
+def _search_workbook(
+    book: WorksheetArchive, inputs: WorkbookInputs, editor: _Editor, archive: ReportArchive,
+) -> None:
     try:
-        search = scan_workbook(book, inputs, upload.getvalue())
+        search = scan_workbook(book, inputs, archive)
     except ValueError as error:
         st.warning(str(error))
         return
@@ -258,12 +279,12 @@ def _select_reports(editor: _Editor) -> WorkbookInputs | None:
             {"Worksheet": row.sheet_number, "Check": row.criterion_id, "CI follow-up": row.label()}
             for row in result.summary.items
         ], hide_index=True)
-        if len(book.sheets) > 1:
-            _search_workbook(book, result, editor)
     return result
 
 
-def _rerun_preview(editor: _Editor, files: tuple[bytes, ...]) -> None:
+def _rerun_preview(
+    editor: _Editor, files: tuple[bytes, ...], archive: ReportArchive | None,
+) -> None:
     sheet = editor.sheet
     upload = st.file_uploader(
         "Compare a new CI report", type=["json"],
@@ -274,7 +295,7 @@ def _rerun_preview(editor: _Editor, files: tuple[bytes, ...]) -> None:
     if upload is None:
         return
     try:
-        report = compare_worksheet_rerun(sheet, files, upload.getvalue())
+        report = compare_worksheet_rerun(sheet, files, upload.getvalue(), archive=archive)
     except ValueError as error:
         st.warning(str(error))
         return
@@ -342,6 +363,32 @@ def render_rerun_details(
             } for row in items], hide_index=True)
         else:
             st.caption("No mapped follow-up tests listed. Check the report history and coverage.")
+    if found := report.follow_up_reports:
+        st.markdown("**Find follow-up tests in the report ZIP**")
+        st.caption(found.guidance)
+        st.text(f"ZIP · SHA-256 {found.archive_sha256}")
+        st.dataframe([{
+            "ZIP member": row.member, "Context": row.context,
+            "Same bytes as": str(row.same_bytes_as or ""),
+            "Warnings": "Inspect" if row.check_warnings else "",
+            "Recovery lead": row.recovery.label() if row.recovery else "",
+        } for row in found.members], hide_index=True)
+        matches = [
+            t for t in found.tests
+            if not focused or any(link.startswith(focus.criterion_id + ".") for link in t.links)
+        ]
+        if matches:
+            st.dataframe([{
+                "Follow-up positions": ", ".join(t.links),
+                "Pass members": ", ".join(map(str, t.passed)),
+                "Failure members": ", ".join(map(str, t.failed)),
+                "Skip members": ", ".join(map(str, t.skipped)),
+                "ZIP disagreements": "Pass and failure" if t.conflict else "",
+                "Check mapping": ", ".join(map(str, t.mapping_differs)),
+                "Opposes proposal": ", ".join(map(str, t.opposes_proposed)),
+                "Opposes assigned": ", ".join(map(str, t.opposes_assigned)),
+                "Opposes earlier": ", ".join(map(str, t.opposes_earlier)),
+            } for t in matches], hide_index=True)
     retests = report.retests
     if focused:
         retests = tuple(
@@ -376,7 +423,7 @@ def render_rerun_details(
 
 
 def _batch_reruns(
-    editor: _Editor, inputs: WorkbookInputs | None,
+    editor: _Editor, inputs: WorkbookInputs | None, archive: ReportArchive | None,
 ) -> tuple[bool, WorkbookReruns | None]:
     book = editor.workbook
     if not inputs or not book or len(book.sheets) < 2:
@@ -393,7 +440,9 @@ def _batch_reruns(
         if len(uploads) > len(book.sheets):
             raise ValueError("Choose up to one new report for each worksheet in the ZIP.")
         check_upload_sizes([f.size for f in uploads], len(book.sheets))
-        result = compare_workbook_reruns(book, inputs, [f.getvalue() for f in uploads])
+        result = compare_workbook_reruns(
+            book, inputs, [f.getvalue() for f in uploads], archive=archive,
+        )
     except ValueError as error:
         st.warning(str(error))
         st.caption("No reruns compared. Clear these files to compare one worksheet directly.")
@@ -472,11 +521,19 @@ def _report_context(
     if not sheet.planned_ci:
         return
     cid = sheet.checks[editor.index].criterion_id
+    candidate = None
     if selection and selection.files[editor.position]:
         _retests(editor, selection.files[editor.position])
+        upload = st.file_uploader(
+            "Find mapped tests in a report ZIP", type=["zip"],
+            key=f"candidate_reports_{editor.key}",
+            max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20,
+            help="Search original and proposed mappings here. Batch reruns use the shared ZIP.",
+        )
+        candidate = _read_report_zip(upload)
         if not batch:
             with st.expander("Check for CI changes since assignment"):
-                _rerun_preview(editor, selection.files[editor.position])
+                _rerun_preview(editor, selection.files[editor.position], candidate)
     with st.expander(f"Inspect original CI for {cid}"):
         for index, digest in enumerate(sheet.planned_ci, 1):
             role = "Current" if index == len(sheet.planned_ci) else "Previous"
@@ -490,12 +547,6 @@ def _report_context(
             ))
             st.caption(item.label())
             return
-        candidate = st.file_uploader(
-            "Find mapped tests in a report ZIP", type=["zip"],
-            key=f"candidate_reports_{editor.key}",
-            max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20,
-            help="Optional local lookup. The ZIP and its results stay outside your worksheet.",
-        )
         try:
             view = inspect_worksheet_ci(sheet, cid, files)
         except ValueError as error:
@@ -522,7 +573,7 @@ def _report_context(
             st.dataframe(rows, hide_index=True)
         if candidate:
             try:
-                scan = scan_worksheet(sheet, files, candidate.getvalue())
+                scan = scan_worksheet(sheet, files, candidate)
             except ValueError as error:
                 st.warning(str(error))
             else:
@@ -944,7 +995,8 @@ def render_session_capture(bundle: ReviewBundle | None) -> None:
                 "keeps their observations unchanged. Only matching open checks are included."
             )
         reports = _select_reports(editor)
-        batch, reruns = _batch_reruns(editor, reports)
+        archive = _workbook_archive(editor, reports)
+        batch, reruns = _batch_reruns(editor, reports, archive)
         _report_context(editor, reports, batch=batch)
         if editor.prepared:
             _preview(editor, bundle)

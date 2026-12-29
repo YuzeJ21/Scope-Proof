@@ -952,6 +952,15 @@ select one `--sheet-number` and use only its proposed report. The lookup
 uses the current proposal and original files. It cannot reassign tests or
 change observations.
 
+To locate reports for newly mapped or still disputed tests, choose **Find
+mapped tests in a report ZIP** for a single worksheet or **Search a report
+ZIP across worksheets** for a batch. In the CLI, add `--candidate-zip
+reports.zip` to `--compare-rerun` without the private ID lookup. Under
+`follow_up_reports`, match the proposed positions to numbered ZIP members.
+Check duplicate files, different mappings and results that disagree with
+the proposal or earlier reports. JUnit alone cannot establish the tested
+commit. The lookup never imports results or changes your return.
+
 For a pack, use **Compare new CI reports across worksheets** or repeat
 `--compare-rerun FILE` without a sheet number. Choose one proposed manifest
 or continued comparison per affected worksheet. Numbers identify uploads

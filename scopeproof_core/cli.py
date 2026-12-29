@@ -741,12 +741,15 @@ def _worksheet_ci(args: argparse.Namespace) -> int:
         batch = archive and args.sheet_number is None
         number = args.sheet_number if archive else 1
         if (
-            args.scan_workbook or args.candidate_zip is not None or args.criterion is not None
+            args.scan_workbook or args.criterion is not None
+            or (args.candidate_zip is not None and args.reveal_test_ids is not None)
             or (not archive and args.sheet_number is not None)
             or len(args.compare_rerun) > (len(book.sheets) if batch else 1)
             or (not batch and not 1 <= number <= len(book.sheets))
         ):
-            raise ValueError("Use --compare-rerun alone, at most once per selected worksheet.")
+            raise ValueError(
+                "Choose one proposal per worksheet. Search a ZIP separately from ID lookup."
+            )
         candidates = [
             _read_bounded_regular_file(
                 Path(path), max_bytes=MAX_CI_CONTINUATION_BYTES, label="Proposed CI",
@@ -760,9 +763,13 @@ def _worksheet_ci(args: argparse.Namespace) -> int:
                 args.reveal_test_ids,
             ))
             return 0
-        result = compare_workbook_reruns(book, sources, candidates) if batch else (
-            compare_worksheet_rerun(
-                book.sheets[number - 1], sources.files[number - 1], candidates[0],
+        reports = ReportArchive.read(_read_bounded_regular_file(
+            Path(args.candidate_zip), max_bytes=MAX_CI_ARTIFACT_BYTES, label="Candidate ZIP",
+        )) if args.candidate_zip is not None else None
+        result = (
+            compare_workbook_reruns(book, sources, candidates, archive=reports) if batch
+            else compare_worksheet_rerun(
+                book.sheets[number - 1], sources.files[number - 1], candidates[0], archive=reports,
             )
         )
         _print_check(result.model_dump_json(indent=2))

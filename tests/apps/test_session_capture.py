@@ -449,6 +449,7 @@ def test_inspect_new_rerun_while_recording_offline_observations(monkeypatch):
 
 def test_batch_reruns_follow_navigation_without_entering_the_return(monkeypatch):
     from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.verification.test_candidate_reports import archive
     from tests.verification.test_worksheet_ci import pack_reruns
 
     returns = _capture_downloads(monkeypatch, "Download return ZIP")
@@ -467,6 +468,15 @@ def test_batch_reruns_follow_navigation_without_entering_the_return(monkeypatch)
     upload("Original CI files for this ZIP", other, pair)
     label = "Compare new CI reports across worksheets"
     upload(label, second, first)
+    reports = archive(("second.json", second), ("other.json", other))
+    shared = next(
+        u for u in app.file_uploader if u.label == "Search a report ZIP across worksheets"
+    )
+    shared.set_value(("candidate.zip", reports, "application/zip")).run()
+    assert not app.exception
+    left, right = [d.value for d in app.dataframe if "Follow-up positions" in d.value]
+    assert not any(left["Pass members"]) and not any(left["Failure members"])
+    assert right.iloc[0]["Opposes proposal"] == "2" and right.iloc[0]["Opposes assigned"] == "1"
     assert any("Worksheet 1 · Proposed file 2" in t.value for t in app.text)
     assert any("Worksheet 2 · Proposed file 1" in t.value for t in app.text)
     lookups = [b for b in app.checkbox if b.label == "Show follow-up test IDs for local lookup"]
@@ -716,4 +726,47 @@ def test_private_next_retests_expire_on_proposal_change_without_losing_notes():
     assert not next(box for box in app.checkbox if box.label == label).value
     assert not any("clean_case" in c.value for c in app.code)
     assert _field(app, "What did you check?").value == "Inspect the follow-up"
+    assert not _field(app, "What did you observe?").value
+
+
+def test_search_the_existing_zip_for_newly_assigned_retests_without_changing_drafts(monkeypatch):
+    from scopeproof_core.verification.report_candidates import ReportArchive
+    from tests.verification.test_candidate_reports import after_rerun_zip
+    from tests.verification.test_worksheet_ci import partial_retest
+
+    worksheet, files, proposal = partial_retest()
+    artifact = after_rerun_zip(proposal)
+    app = new_app()
+    _open(app, worksheet)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    _field(app, "What did you check?").set_value("Keep my original draft").run()
+
+    def upload(label):
+        return next(u for u in app.file_uploader if u.label == label)
+
+    upload("Original CI files for this worksheet").set_value([
+        (str(i) + ".json", b, "application/json") for i, b in enumerate(files)
+    ]).run()
+    upload("Find mapped tests in a report ZIP").set_value(
+        ("a.zip", artifact, "application/zip")
+    ).run()
+    reads = []
+    original = ReportArchive.read
+
+    def count(raw):
+        reads.append(raw)
+        return original(raw)
+
+    monkeypatch.setattr(ReportArchive, "read", staticmethod(count))
+    upload("Compare a new CI report").set_value(("rerun.json", proposal, "application/json")).run()
+    assert not app.exception and reads == [artifact]
+    table, = [d.value for d in app.dataframe if "Follow-up positions" in d.value]
+    assert table.iloc[2]["Follow-up positions"] == "AC-01.3, AC-03.1"
+    assert table.iloc[2]["ZIP disagreements"] == "Pass and failure"
+    assert table.iloc[-1]["Skip members"] == "1, 2, 5"
+    assert "new_skip" not in str(table)
+    upload("Find mapped tests in a report ZIP").set_value(None).run()
+    assert not any("Follow-up positions" in d.value for d in app.dataframe)
+    assert _field(app, "What did you check?").value == "Keep my original draft"
     assert not _field(app, "What did you observe?").value

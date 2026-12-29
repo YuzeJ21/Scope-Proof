@@ -408,3 +408,83 @@ def test_locate_recovery_members_across_a_workbook(tmp_path, capsys, monkeypatch
     assert not members[6]["leads"]
     assert all("recovery" not in lead for member in members[3:] for lead in member["leads"])
     assert path.read_bytes() == book and artifact.read_bytes() == reports
+
+
+def after_rerun_zip(proposal):
+    data = json.loads(proposal)
+
+    def entry(**values):
+        return json.dumps(dict(data, runs=[dict(data["runs"][0], **values)])).encode()
+
+    tests = {"clean_case": "passed", "new_skip": "failed", "new_missing": "skipped"}
+    one = entry(outcomes=tests)
+    moved = json.loads(one)
+    moved["expected_tests"]["AC-01"].remove("new_skip")
+    return archive(
+        ("private/one.json", one), ("again.json", one),
+        ("wrong.json", entry(outcomes={"new_missing": "passed"}, head_sha="b" * 40)),
+        ("disagree.json", entry(outcomes={"new_skip": "passed"})),
+        ("moved.json", json.dumps(moved).encode()), ("malformed.xml", b"<bad>"),
+    )
+
+
+def test_locate_proposed_retests_by_exact_mapping_without_disclosing_archive_content(
+    tmp_path, capsys,
+):
+    from tests.verification.test_worksheet_ci import partial_retest
+
+    sheet, files, proposal = partial_retest()
+    artifact = after_rerun_zip(proposal)
+    paths = [tmp_path / str(i) for i in range(5)]
+    for path, raw in zip(paths, (sheet, *files, proposal, artifact), strict=True):
+        path.write_bytes(raw)
+    source, a, b, rerun, candidate = map(str, paths)
+    args = ["worksheet-ci", source, "--reviewer", "QA", "--manifest", a, "--manifest", b,
+            "--compare-rerun", rerun]
+    assert main(args) == 0
+    comparison = json.loads(capsys.readouterr().out)
+    search = [*args, "--candidate-zip", candidate]
+    assert main(search) == 0
+    text = capsys.readouterr().out
+    assert all(s not in text for s in ("private", "new_skip", "new_missing", "https:", "one.json"))
+    found = json.loads(text)
+    index = found.pop("follow_up_reports")
+    assert found == comparison
+    assert index["archive_sha256"] == sha256(artifact).hexdigest()
+    assert index["plan_sha256"] == comparison["next_retests"]["preview_sha256"]
+    assert index["members"][1]["same_bytes_as"] == 1
+    assert index["members"][2]["context"] == "Other commit"
+    assert index["members"][5]["context"] == "Unsupported report"
+    hits = index["tests"]
+    assert len(hits) == len(comparison["next_retests"]["tests"])
+    assert hits[0]["passed"] == hits[0]["opposes_proposed"] == [1, 2, 5]
+    assert hits[2]["failed"] == [1, 2, 5] and hits[2]["passed"] == [4]
+    assert hits[2]["conflict"] and hits[2]["mapping_differs"] == [5]
+    assert hits[-1]["skipped"] == [1, 2, 5] and not hits[-1]["passed"]
+    with pytest.raises(SystemExit):
+        main([*search, "--reveal-test-ids", index["plan_sha256"]])
+    paths[-1].write_bytes(b"not an archive")
+    with pytest.raises(SystemExit):
+        main(search)
+    assert not capsys.readouterr().out and paths[0].read_bytes() == sheet
+
+
+def test_route_one_artifact_to_retest_lists_in_reversed_proposal_order(tmp_path, capsys):
+    from tests.verification.test_worksheet_ci import pack_reruns
+
+    book, one, two, first, second = pack_reruns()
+    zip_bytes = archive(("other.json", second), ("same.json", two))
+    paths = [tmp_path / str(i) for i in range(6)]
+    for p, raw in zip(paths, (book, one, two, first, second, zip_bytes), strict=True):
+        p.write_bytes(raw)
+    source, a, b, c, d, candidate = map(str, paths)
+    args = ["worksheet-ci", source, "--reviewer", "QA", "--manifest", b, "--manifest", a,
+            "--compare-rerun", d, "--compare-rerun", c, "--candidate-zip", candidate]
+    assert main(args) == 0
+    left, right = json.loads(capsys.readouterr().out)["matches"]
+    assert (left["file_number"], right["file_number"]) == (2, 1)
+    excluded = left["report"]["follow_up_reports"]["members"]
+    assert all(m["context"] == "Other PR or requirements" for m in excluded)
+    position, = right["report"]["follow_up_reports"]["tests"]
+    assert position["passed"] == [1] and position["failed"] == [2]
+    assert position["opposes_assigned"] == [1] and position["opposes_proposed"] == [2]

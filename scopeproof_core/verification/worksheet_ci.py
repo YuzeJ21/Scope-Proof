@@ -33,7 +33,6 @@ from scopeproof_core.verification.report_candidates import (
     find_reports,
     recovery_leads,
     scan_parsed,
-    scan_reports,
 )
 from scopeproof_core.verification.session import MAX_CHECKS, VerificationSheet
 from scopeproof_core.verification.worksheet_archive import WorksheetArchive
@@ -44,7 +43,13 @@ from scopeproof_core.verification.worksheet_reports import (
     report_rows_for_test,
     worksheet_citation,
 )
-from scopeproof_core.verification.worksheet_retests import FollowUpPlan, RetestTrace, trace_retests
+from scopeproof_core.verification.worksheet_retests import (
+    FollowUpPlan,
+    FollowUpReports,
+    RetestTrace,
+    locate_follow_up,
+    trace_retests,
+)
 
 _Row = Annotated[int, Field(ge=1, le=100)]
 
@@ -119,11 +124,12 @@ class WorksheetScan(ReportScan):
 
 
 def scan_worksheet(
-    sheet: VerificationSheet, payloads: Sequence[bytes], candidate_zip: bytes,
+    sheet: VerificationSheet, payloads: Sequence[bytes], candidate_zip: bytes | ReportArchive,
 ) -> WorksheetScan:
     reports = pinned_reports(sheet, payloads)
-    scan = scan_reports(
-        candidate_zip, tuple(check.criterion_id for check in sheet.checks),
+    scan = scan_parsed(
+        ReportArchive.read(candidate_zip) if isinstance(candidate_zip, bytes) else candidate_zip,
+        tuple(check.criterion_id for check in sheet.checks),
         sheet.context.head_sha, reports.current, reports.previous,
     )
     return WorksheetScan(
@@ -320,10 +326,12 @@ def _matched(row: Positions | None) -> bool:
 
 
 def scan_workbook(
-    book: WorksheetArchive, inputs: WorkbookInputs, candidate_zip: bytes,
+    book: WorksheetArchive, inputs: WorkbookInputs, candidate_zip: bytes | ReportArchive,
 ) -> WorkbookSearch:
     """Index one ZIP by worksheet without attributing a result to any build."""
-    archive = ReportArchive.read(candidate_zip)
+    archive = (
+        ReportArchive.read(candidate_zip) if isinstance(candidate_zip, bytes) else candidate_zip
+    )
     leads: list[list[WorksheetLead]] = [[] for _ in archive.parsed]
     targets = {}
     skipped = []
@@ -423,6 +431,7 @@ class WorksheetRerun(BaseModel, frozen=True, strict=True, extra="forbid"):
     proposed_sha256: _Digest
     retest_plan_sha256: _Digest | None = Field(default=None, exclude_if=lambda v: v is None)
     next_retests: FollowUpPlan | None = Field(default=None, exclude_if=lambda v: v is None)
+    follow_up_reports: FollowUpReports | None = Field(default=None, exclude_if=lambda v: v is None)
     retests: tuple[RetestTrace, ...] = Field(default=(), exclude_if=lambda v: not v)
     check_sources: tuple[_Row, ...]
     checks: tuple[RerunCheck, ...] = Field(min_length=1, max_length=MAX_CHECKS)
@@ -474,12 +483,13 @@ def _proposed_manifest(
 
 
 def compare_worksheet_rerun(
-    sheet: VerificationSheet, originals: Sequence[bytes], raw: bytes,
+    sheet: VerificationSheet, originals: Sequence[bytes], raw: bytes, *,
+    archive: ReportArchive | None = None,
 ) -> WorksheetRerun:
     """Inspect proposed evidence separately. Never rewrite the sheet's original input pins."""
     reports = pinned_reports(sheet, originals)
     _, proposed, digest = _proposed_manifest((sheet,), raw)
-    return _compare_proposal(sheet, reports, proposed, digest)
+    return _compare_proposal(sheet, reports, proposed, digest, archive)
 
 
 def reveal_rerun_tests(
@@ -491,15 +501,12 @@ def reveal_rerun_tests(
     plan = _compare_proposal(sheet, reports, proposed, digest).next_retests
     if not plan or not plan.tests or plan.preview_sha256 != expected:
         raise ValueError("Preview a nonempty follow-up list for this worksheet and proposed CI.")
-    names = []
-    for item in plan.tests:
-        cid, pos = item.links[0].split(".")
-        names.append(proposed.expected_tests[cid][int(pos) - 1])
-    return ci_test_ids_text(names)
+    return ci_test_ids_text(list(plan.names(proposed)))
 
 
 def _compare_proposal(
     sheet: VerificationSheet, reports: PinnedReports, proposed: CIStatusManifest, digest: str,
+    archive: ReportArchive | None = None,
 ) -> WorksheetRerun:
     if proposed == reports.current or proposed == reports.previous:
         raise ValueError("Choose a different report from the original worksheet inputs.")
@@ -553,6 +560,7 @@ def _compare_proposal(
     plan, retests = trace_retests(sheet, reports, proposed, conflicts, digest)
     return WorksheetRerun(
         retest_plan_sha256=plan.original_plan_sha256, retests=retests, next_retests=plan,
+        follow_up_reports=locate_follow_up(archive, plan, proposed, head) if archive else None,
         planned_ci=sheet.planned_ci, plan_sha256=tuple(c.plan_sha256 for c in sheet.checks),
         proposed_sha256=digest, checks=tuple(checks),
         check_sources=tuple(
@@ -582,7 +590,8 @@ class WorkbookReruns(BaseModel, frozen=True, strict=True, extra="forbid"):
 
 
 def compare_workbook_reruns(
-    book: WorksheetArchive, inputs: WorkbookInputs, updates: Sequence[bytes],
+    book: WorksheetArchive, inputs: WorkbookInputs, updates: Sequence[bytes], *,
+    archive: ReportArchive | None = None,
 ) -> WorkbookReruns:
     """Match a batch once, failing the entire preview for ambiguous or incompatible inputs."""
     size = len(book.sheets)
@@ -603,7 +612,7 @@ def compare_workbook_reruns(
             comparisons[i] = original.for_comparison(sheet, i + 1, proposed)
             matches[i] = RerunMatch(
                 sheet_number=i + 1, file_number=number,
-                report=_compare_proposal(sheet, original, proposed, digest),
+                report=_compare_proposal(sheet, original, proposed, digest, archive),
             )
         except ValueError as error:
             raise ValueError(f"Proposed input {number} · {error}") from None

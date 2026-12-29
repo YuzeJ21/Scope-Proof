@@ -11,9 +11,16 @@ from scopeproof_core.reviews.ci_status import (
     MAX_TEST_MAPPINGS,
     CIStatusManifest,
     ci_test_ids_text,
+    criteria_by_test,
     project_ci_statuses,
 )
 from scopeproof_core.verification.recovery import RecoveryChecklist, recovery_checklist
+from scopeproof_core.verification.report_candidates import (
+    Member,
+    RecoveryLead,
+    ReportArchive,
+    recovery_leads,
+)
 from scopeproof_core.verification.session import VerificationSheet
 from scopeproof_core.verification.worksheet_reports import (
     PinnedReports,
@@ -194,6 +201,13 @@ class FollowUpPlan(_Entry):
 
     preview_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
+    def names(self, proposed: CIStatusManifest) -> tuple[str, ...]:
+        """Only for a plan just built from this same validated manifest."""
+        return tuple(
+            proposed.expected_tests[cid][int(pos) - 1]
+            for cid, pos in (item.links[0].split(".") for item in self.tests)
+        )
+
 
 def _follow_up(
     selection: RetestSelection, traces: list[RetestTrace], reports: PinnedReports,
@@ -281,3 +295,88 @@ def trace_retests(
         ))
     follow_up = _follow_up(selection, traces, reports, proposed, digest, links, conflicts)
     return follow_up, tuple(traces)
+
+
+_Member = Annotated[int, Field(ge=1, le=32)]
+
+
+class FollowUpMember(Member):
+    recovery: RecoveryLead | None
+
+
+class TestReports(_Entry):
+    links: tuple[_Position, ...] = Field(min_length=1)
+    passed: tuple[_Member, ...]
+    failed: tuple[_Member, ...]
+    skipped: tuple[_Member, ...]
+    conflict: bool
+    mapping_differs: tuple[_Member, ...]
+    opposes_proposed: tuple[_Member, ...]
+    opposes_assigned: tuple[_Member, ...]
+    opposes_earlier: tuple[_Member, ...]
+
+
+class FollowUpReports(_Entry):
+    archive_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    plan_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    members: tuple[FollowUpMember, ...] = Field(min_length=1, max_length=32)
+    tests: tuple[TestReports, ...] = Field(max_length=MAX_TEST_MAPPINGS)
+    guidance: str = (
+        "Matches follow the proposed test positions. Numbers are ZIP members in original order. "
+        "Opposing results compare passes with failures only. JUnit cannot identify the tested "
+        "commit. Check the job, checkout, mapping and any duplicate bytes before relying on "
+        "a report. Recovery leads refer to the proposed history only. No results were imported."
+    )
+
+
+def locate_follow_up(
+    archive: ReportArchive, plan: FollowUpPlan, proposed: CIStatusManifest, head: str,
+) -> FollowUpReports:
+    """Find each exact proposed test once. Never take an assignment from an archive member."""
+    # Eligibility is per member, independent of the criterion used for the positions.
+    view = archive.detail(next(iter(proposed.expected_tests)), head, proposed, None)
+    eligible = {}
+    for row, (_, report) in zip(view.reports, archive.parsed, strict=True):
+        if row.current is not None and report is not None:
+            mapping = (
+                criteria_by_test(report.suggested_mappings) if report.format == "manifest" else None
+            )
+            eligible[row.member] = (report.outcomes, mapping)
+    assignments = criteria_by_test(proposed.expected_tests)
+    hits, matched = [], set()
+    for test, name in zip(plan.tests, plan.names(proposed), strict=True):
+        outcomes = {"passed": [], "failed": [], "skipped": []}
+        differs = []
+        for number, (results, links) in eligible.items():
+            if name not in results:
+                continue
+            matched.add(number)
+            outcomes[results[name]].append(number)
+            if links is not None and links.get(name) != assignments[name]:
+                differs.append(number)
+        passed, failed = tuple(outcomes["passed"]), tuple(outcomes["failed"])
+        hits.append(TestReports(
+            links=test.links, passed=passed, failed=failed, skipped=tuple(outcomes["skipped"]),
+            conflict=bool(passed and failed), mapping_differs=tuple(differs),
+            opposes_proposed=_opposed(test.proposed, passed, failed),
+            opposes_assigned=_opposed(test.assigned, passed, failed),
+            opposes_earlier=_opposed(test.earlier, passed, failed),
+        ))
+    leads = recovery_leads(archive, proposed, head, matched)
+    return FollowUpReports(
+        archive_sha256=archive.digest, plan_sha256=plan.preview_sha256, tests=tuple(hits),
+        members=tuple(FollowUpMember(
+            member=r.member, context=r.context, same_bytes_as=r.same_bytes_as,
+            check_warnings=r.check_warnings, recovery=leads.get(r.member),
+        ) for r in view.reports),
+    )
+
+
+def _opposed(
+    rows: RetestRows | None, passed: tuple[int, ...], failed: tuple[int, ...],
+) -> tuple[int, ...]:
+    if rows is None:
+        return ()
+    return tuple(sorted(
+        (passed if rows.failed_rows else ()) + (failed if rows.passed_rows else ())
+    ))
