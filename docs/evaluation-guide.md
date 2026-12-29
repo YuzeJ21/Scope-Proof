@@ -2060,6 +2060,12 @@ list, you can select that line before staging the other source. For example,
 and its own line numbers. The issue remains a separate reference. Review
 the selected lines in the draft before preparing and confirming criteria.
 
+Even when both lists match, check **Outside both lists** for possible
+limits, conditions and restrictions. The comparison points to related
+lines on the other side. Review both originals. Choosing **Other rules**
+adds only lines from the source you stage. The CLI lists source positions
+in `outside_rules` without copying the surrounding prose.
+
 For two local files, compare them before choosing a draft source.
 
 ```sh

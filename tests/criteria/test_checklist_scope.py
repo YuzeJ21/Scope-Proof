@@ -106,3 +106,37 @@ def test_two_source_preview_never_merges_rewrites_or_hidden_examples(tmp_path, c
     with pytest.raises(SystemExit):
         main(args)
     assert not capsys.readouterr().out
+
+
+PR_RULES = (
+    "Fixes #12\n## Acceptance Criteria\n- Export matching records.\n"
+    "## Limits\nExport a maximum of 100 records.\nOnly managers can export records.\n"
+    "Never include archived data.\n"
+)
+ISSUE_RULES = (
+    "## Acceptance Criteria\n- Export matching records.\n## Notes\n"
+    "Export a maximum of 10 records.\nNever include archived data.\n"
+    "Private unrelated note\n<!-- Only export blocked records. -->\n"
+    "~~Export a maximum of 500 records.~~\n"
+)
+
+
+def test_identical_lists_do_not_hide_restrictions_outside_both_sources(tmp_path, capsys):
+    a, b = tmp_path / "pr.md", tmp_path / "issue.md"
+    a.write_text(PR_RULES)
+    b.write_text(ISSUE_RULES)
+    assert main(["preview-checklist", "--requirements", str(a), "--compare-source", str(b)]) == 0
+    raw = capsys.readouterr().out
+    result = json.loads(raw)
+    assert not result["confirmed"] and result["rows"][0]["status"] == "Same wording"
+    cues = {(c["source"], c["line"]): c for c in result["outside_rules"]}
+    assert set(cues) == {("first", 5), ("first", 6), ("first", 7), ("second", 4), ("second", 5)}
+    assert cues["first", 5]["related"] == [4] and cues["second", 4]["related"] == [5, 6]
+    assert cues["first", 7]["same"] == [5] and cues["second", 5]["same"] == [7]
+    assert cues["second", 4]["listed_line"] == 2
+    assert not any(s in raw for s in ("Private unrelated", "archived data", "managers", "maximum"))
+    draft = tmp_path / "criteria.json"
+    assert main(["prepare-criteria", "--requirements", str(b), "--checklist-sha256",
+                 result["second_sha256"], "--include-line", "4", "--output", str(draft)]) == 0
+    criteria = NormalizedCriteriaDocument.model_validate_json(draft.read_bytes())
+    assert criteria.criteria_for_source(ISSUE_RULES)[-1].text == "Export a maximum of 10 records."

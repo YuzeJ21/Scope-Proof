@@ -293,6 +293,8 @@ partial work and the original CI context.
 Before choosing a draft, compare the PR and linked issue checklists. Locate
 exact wording outside either list and preserve the chosen source's line
 numbers. Inspect rewritten limits and exceptions separately.
+Check restrictions outside both lists even when the listed wording agrees.
+Stage selected lines only from the chosen description.
 
 Review the source around a PR or issue checklist before confirmation. Select
 additional lines with their source positions in the workbench or CLI.

@@ -382,3 +382,46 @@ def test_recover_an_issue_requirement_from_the_pr_without_mixing_source_anchors(
         assert not any(b.label.startswith("Stage PR description") for b in app.button)
         assert not app.session_state["criteria_confirmed"]
         assert app.button(key="run_analysis").disabled
+
+
+def test_compare_limits_outside_matching_lists_before_choosing_the_issue():
+    from tests.criteria.test_checklist_scope import ISSUE_RULES, PR_RULES
+    from tests.github.test_actions_discovery import PR, api
+
+    snapshot = public_snapshot().model_copy(update={"description": PR_RULES})
+    pull = "/pulls/44", {**PR, "body": PR_RULES}
+    issue = fetch_linked_issue(
+        snapshot, 12, transport=api(pull, ("/issues/12", {**ISSUE, "body": ISSUE_RULES}), pull),
+    )
+    changed = issue.model_copy(update={"updated_at": "2026-11-30T12:00:00Z"})
+    app = new_app()
+    app.session_state["snapshot"] = snapshot
+    app.run()
+
+    def select(source):
+        return next(m for m in app.multiselect if m.label == f"Other rules in the {source}")
+
+    with patch("apps.web.ci_discovery.fetch_linked_issue", side_effect=[issue, changed]) as fetch:
+        next(b for b in app.button if b.label == "Read public issue").click().run()
+        grid, = [d.value for d in app.dataframe if "Outside both lists" in d.value]
+        wording = grid["Outside both lists"].tolist()
+        assert "Export a maximum of 100 records." in wording
+        assert "Export a maximum of 10 records." in wording
+        assert not any(x in str(wording) for x in ("500 records", "blocked records", "Private"))
+        assert not select("issue description").value
+        select("issue description").set_value([4]).run()
+        next(b for b in app.button if b.label == "Read public issue").click().run()
+        assert not select("issue description").value
+        select("PR description").set_value([6]).run()
+        select("issue description").set_value([4]).run()
+        next(b for b in app.button if b.label == "Stage issue description with selected lines"
+             ).click().run()
+        assert fetch.call_count == 2 and not app.exception
+        next(b for b in app.button if b.label == "Prepare listed criteria").click().run()
+        assert app.session_state["source_text"] == ISSUE_RULES
+        assert [(c.source_span, c.text) for c in app.session_state["criteria"]] == [
+            ("L2", "Export matching records."), ("L4", "Export a maximum of 10 records."),
+        ]
+        assert app.text_input(key="criteria_source_reference").value.endswith("/issues/12")
+        assert not app.session_state["criteria_confirmed"]
+        assert app.button(key="run_analysis").disabled

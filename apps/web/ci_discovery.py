@@ -369,6 +369,30 @@ def _compare_issue_scope(
         "Related PR lines": lines(row.related_first),
         "Related issue lines": lines(row.related_second),
     } for row in comparison.rows], hide_index=True)
+    extra = {"PR description": set(), "issue description": set()}
+    if comparison.outside_rules:
+        st.caption(
+            "Check possible limits and exceptions outside both lists. The same or related "
+            "lines refer to the other source. Select only wording from the source you stage."
+        )
+        surrounding = {
+            "first": {r.number: r for r in first.other_lines},
+            "second": {r.number: r for r in second.other_lines},
+        }
+        rules = []
+        for cue in comparison.outside_rules:
+            label = "PR description" if cue.source == "first" else "issue description"
+            line = surrounding[cue.source][cue.line]
+            extra[label].add(cue.line)
+            rules.append({
+                "Source": label, "Line": f"L{cue.line}", "Section": line.section,
+                "Outside both lists": line.text,
+                "Local checklist lead": f"L{cue.listed_line}" if cue.listed_line else "—",
+                "Same in other source": lines(cue.same),
+                "Related in other source": lines(cue.related),
+                "Question": cue.question,
+            })
+        st.dataframe(rules, hide_index=True)
     if _has_draft():
         return
     pr = DescriptionDraft(
@@ -380,16 +404,27 @@ def _compare_issue_scope(
     ):
         # Repeated occurrences may refer to different sections. Leave these to manual review.
         eligible = {group[0] for group in matches if len(group) == 1}
-        if not eligible or len(preview.listed) == 100:
+        limit = 100 - len(preview.listed)
+        if not limit or not (eligible or extra[label]):
             continue
-        options = {line.number: line.label() for line in preview.other_lines
-                   if line.number in eligible}
-        key = f"{identity}_{issue.issue_preview_sha256}_{label}"
-        picked = st.multiselect(
-            f"Matching lines in the {label}", list(options), format_func=options.__getitem__,
-            max_selections=100 - len(preview.listed), key=f"compare_lines_{key}",
-            help="Select only lines that apply. Their wording appears on the other checklist.",
-        )
+        options = {line.number: line.label() for line in preview.other_lines}
+        key = f"{identity}_{comparison.first_sha256}_{issue.issue_preview_sha256}_{label}"
+        picked = []
+        if eligible:
+            picked.extend(st.multiselect(
+                f"Matching lines in the {label}", sorted(eligible), format_func=options.__getitem__,
+                max_selections=limit, key=f"compare_lines_{key}",
+                help="Select only lines that apply. Their wording appears on the other checklist.",
+            ))
+        if extra[label]:
+            picked.extend(st.multiselect(
+                f"Other rules in the {label}", sorted(extra[label]),
+                format_func=options.__getitem__, max_selections=limit, key=f"outside_rules_{key}",
+                help="Review these lines in context. A wording match cannot verify either rule.",
+            ))
+        if len(picked) > limit:
+            st.warning(f"Choose at most {limit} additional lines from the {label}.")
+            continue
         if picked and st.button(
             f"Stage {label} with selected lines", key=f"stage_matching_{key}_{sorted(picked)}",
             help="Keep this source and its actual line numbers. Review before preparation.",

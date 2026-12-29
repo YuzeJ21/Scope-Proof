@@ -267,6 +267,18 @@ class SourceWording(BaseModel):
     related_second: tuple[_LineNumber, ...] = Field(max_length=3)
 
 
+class OutsideRule(BaseModel):
+    """Only pointers leave the comparison. Each source owns its own line numbers."""
+
+    model_config = _CONFIG
+    source: Literal["first", "second"]
+    line: _LineNumber
+    listed_line: _LineNumber | None
+    same: tuple[_LineNumber, ...] = Field(max_length=200)
+    related: tuple[_LineNumber, ...] = Field(max_length=3)
+    question: str = Field(max_length=256)
+
+
 class ChecklistSources(BaseModel):
     model_config = _CONFIG
     confirmed: Literal[False] = False
@@ -274,9 +286,14 @@ class ChecklistSources(BaseModel):
     second_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     rows: tuple[SourceWording, ...] = Field(min_length=1, max_length=200)
     surrounding_incomplete: bool
+    outside_rules: tuple[OutsideRule, ...] = Field(
+        default=(), max_length=400, exclude_if=lambda rows: not rows,
+    )
     guidance: str = (
         "Line numbers refer to each original source. Outside means the same wording appears "
-        "outside that list. Related lines share words only. Compare limits, exceptions and "
+        "outside that list. For rules outside both lists, listed_line is local to the source. "
+        "Same and related lines refer to the opposite source. Related lines share words only. "
+        "Compare limits, exceptions and "
         "scope in context. Checkbox marks do not establish verification. Choose one source "
         "for the draft and review unmatched requirements separately."
     )
@@ -302,6 +319,40 @@ class _SourceIndex:
             if (score := len(words & terms)) >= 2 for line in self.listed[wording]
         )
         return tuple(line for _, line in ranked[:3])
+
+
+def _outside_rules(
+    first: ChecklistPreview, second: ChecklistPreview, listed: set[str],
+) -> tuple[OutsideRule, ...]:
+    """Compare potential restrictions that neither checklist includes verbatim."""
+    def candidates(preview: ChecklistPreview) -> list[ScopeQuestion]:
+        rows = []
+        for q in _local_questions(preview):
+            # Issue references alone are not numeric limits.
+            text = re.sub(r"https?://\S+|#\d+", "", q.line.text)
+            if q.line.text not in listed and (
+                q.line.cue or _CONDITION.search(text) or _LIMIT.search(text)
+            ):
+                rows.append(q)
+        return rows
+
+    left, right = candidates(first), candidates(second)
+    result = []
+    for source, rows, other in (("first", left, right), ("second", right, left)):
+        terms = [(q.line, _words(q.line.text)) for q in other]
+        for q in rows:
+            words = {w for w in _words(q.line.text) if not w.isdecimal()}
+            same = tuple(line.number for line, _ in terms if line.text == q.line.text)
+            leads = sorted(
+                (-score, line.number) for line, tokens in terms
+                if line.text != q.line.text and (score := len(words & tokens)) >= 2
+            )
+            result.append(OutsideRule(
+                source=source, line=q.line.number, same=same,
+                listed_line=int(q.related.source_span[1:]) if q.related else None,
+                related=tuple(n for _, n in leads[:3]), question=q.question,
+            ))
+    return tuple(result)
 
 
 def compare_sources(first: ChecklistPreview, second: ChecklistPreview) -> ChecklistSources:
@@ -331,4 +382,5 @@ def compare_sources(first: ChecklistPreview, second: ChecklistPreview) -> Checkl
         first_sha256=first.source_text_sha256, second_sha256=second.source_text_sha256,
         rows=tuple(rows),
         surrounding_incomplete=bool(first.beyond_preview or second.beyond_preview),
+        outside_rules=_outside_rules(first, second, a.listed.keys() | b.listed.keys()),
     )
