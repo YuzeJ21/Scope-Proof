@@ -1,0 +1,176 @@
+"""Compare two summaries of the same issued work. Never open a review named by an upload."""
+
+import json
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from scopeproof_core.schemas.models import HumanDecision, LocalReviewId
+from scopeproof_core.schemas.strict_json import require_unique_json_fields
+from scopeproof_core.storage.review_handoff import MAX_HANDOFF_BYTES
+from scopeproof_core.verification.assignment_progress import (
+    AssignmentProgress,
+    CurrentStatus,
+    ResponseStatus,
+    TrackedCheck,
+)
+
+
+class _Row(BaseModel, frozen=True, strict=True, extra="forbid", hide_input_in_errors=True):
+    pass
+
+
+class ProgressStatus(_Row):
+    response: ResponseStatus
+    check: CurrentStatus
+    decision: HumanDecision | None
+
+    @classmethod
+    def capture(cls, row: TrackedCheck) -> "ProgressStatus":
+        return cls(response=row.response, check=row.current, decision=row.decision)
+
+    def label(self) -> str:
+        result = self.decision.value.replace("_", " ") if self.decision else "No decision"
+        return f"{self.response} · {self.check} · {result}"
+
+
+class ProgressChange(_Row):
+    review_id: LocalReviewId
+    criterion_id: str = Field(pattern=r"^AC-\d{2,}$")
+    previous: ProgressStatus
+    current: ProgressStatus
+    reasons: tuple[str, ...] = Field(min_length=1)
+
+
+class ProgressChanges(_Row):
+    format: Literal["scopeproof-assignment-changes-v1"] = "scopeproof-assignment-changes-v1"
+    issued_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    changed_records: tuple[LocalReviewId, ...]
+    changes: tuple[ProgressChange, ...]
+    unchanged: int = Field(ge=0)
+    previous_unrequested: int = Field(ge=0)
+    current_unrequested: int = Field(ge=0)
+    guidance: str = (
+        "The earlier file is an unauthenticated reference. Compare assigned checks only. "
+        "File order and private wording are ignored. Unchanged statuses cannot establish "
+        "identical observations or verification. Missing inputs cannot resolve a dispute. "
+        "A record fingerprint can change outside these checks. No decision is changed."
+    )
+
+
+def _assigned(progress: AssignmentProgress) -> dict[tuple[str, str], TrackedCheck]:
+    rows = {}
+    for check in progress.checks:
+        if check.response == "Unrequested":
+            continue
+        key = check.review_id, check.criterion_id
+        if key in rows or check.current == "Outside assignment":
+            raise ValueError("Choose a progress report with each issued check once.")
+        rows[key] = check
+    return rows
+
+
+def _proposals(
+    progress: AssignmentProgress, sheets: dict[str, int],
+) -> dict[int, str]:
+    comparisons = progress.reruns
+    if comparisons is None:
+        if any(row.rerun for row in progress.checks):
+            raise ValueError
+        return {}
+    proposals = {m.sheet_number: m for m in comparisons.matches}
+    if len(proposals) != len(comparisons.matches) or not proposals.keys() <= set(sheets.values()):
+        raise ValueError
+    for row in progress.checks:
+        if row.response == "Unrequested":
+            continue
+        n = sheets[row.review_id]
+        match = proposals.get(n)
+        if (
+            not row.rerun or row.rerun.sheet_number != n
+            or row.rerun.file_number != (match.file_number if match else None)
+            or (match and not any(r.criterion_id == row.criterion_id for r in match.report.checks))
+        ):
+            raise ValueError
+    return {n: match.report.proposed_sha256 for n, match in proposals.items()}
+
+
+def _differences(
+    old: TrackedCheck, now: TrackedCheck, before: str | None, after: str | None,
+) -> tuple[str, ...]:
+    reasons = []
+    if old.response != now.response:
+        if now.response == "Missing":
+            reasons.append("Return no longer supplied")
+        elif old.response == "Missing":
+            reasons.append("Return supplied")
+        else:
+            reasons.append("Response status changed")
+    elif len(old.files) != len(now.files):
+        reasons.append("Number of responses changed")
+    if old.current != now.current:
+        reasons.append("Check status changed")
+    if old.decision != now.decision:
+        reasons.append("Saved decision changed")
+    # Only compare exported field names and linkage metadata. Never hash private text.
+    if (old.observation_review and old.observation_review.model_dump()) != (
+        now.observation_review and now.observation_review.model_dump()
+    ):
+        reasons.append("Observation comparison changed")
+    if old.rerun and not now.rerun:
+        reasons.append("CI comparison no longer supplied")
+    elif now.rerun and not old.rerun:
+        reasons.append("CI comparison supplied")
+    elif old.rerun and now.rerun:
+        if before != after:
+            if before and after:
+                reasons.append("Proposed report changed")
+            else:
+                reasons.append("Proposed report supplied" if after else "Proposed report missing")
+        if old.rerun.signals != now.rerun.signals or old.rerun.action != now.rerun.action:
+            reasons.append("CI follow-up changed")
+    return tuple(reasons)
+
+
+def compare_progress(current: AssignmentProgress, raw: bytes) -> ProgressChanges:
+    """Only emit current local identifiers, fixed descriptions and validated status values."""
+    try:
+        if not 0 < len(raw) <= MAX_HANDOFF_BYTES:
+            raise ValueError
+        require_unique_json_fields(raw, artifact="Assignment progress")
+        earlier = AssignmentProgress.model_validate_json(raw)
+        if (
+            earlier.issued_sha256 != current.issued_sha256
+            or earlier.saved_fingerprints.keys() != current.saved_fingerprints.keys()
+            or json.loads(raw) != json.loads(earlier.model_dump_json())
+        ):
+            raise ValueError
+        previous, rows = _assigned(earlier), _assigned(current)
+        if previous.keys() != rows.keys():
+            raise ValueError
+        sheets = {rid: i for i, rid in enumerate(current.saved_fingerprints, 1)}
+        before, after = _proposals(earlier, sheets), _proposals(current, sheets)
+    except (ValueError, RecursionError, KeyError):
+        raise ValueError(
+            "Choose a complete assignment progress report up to 1 MiB for this exact blank ZIP."
+        ) from None
+    changes = []
+    for key, now in rows.items():
+        old = previous[key]
+        n = sheets[now.review_id]
+        reasons = _differences(old, now, before.get(n), after.get(n))
+        if reasons:
+            changes.append(ProgressChange(
+                review_id=now.review_id, criterion_id=now.criterion_id, reasons=reasons,
+                previous=ProgressStatus.capture(old), current=ProgressStatus.capture(now),
+            ))
+    return ProgressChanges(
+        issued_sha256=current.issued_sha256,
+        changed_records=tuple(
+            k for k, pin in current.saved_fingerprints.items()
+            if earlier.saved_fingerprints[k] != pin
+        ),
+        previous_unrequested=len(earlier.checks) - len(previous),
+        current_unrequested=len(current.checks) - len(rows),
+        changes=tuple(changes), unchanged=len(rows) - len(changes),
+    )

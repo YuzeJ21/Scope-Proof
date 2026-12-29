@@ -124,6 +124,11 @@ the assignment. Keep each partial draft only with its original open check
 and confirm the private fields before downloading a working ZIP.
 Reconcile the updated copy against the earlier returns. Keep complete
 observations intact and flag any changed answer before download.
+Compare progress for the same issued ZIP across work sessions. Find
+changed decisions and omitted inputs even when the return order changes.
+Inspect proposed CI beside a returned observation without attaching the
+proposal. Rebuild the retest list from the proposed mapping, including
+tests that passed in the assignment and now fail.
 
 Check the selected public PRs once on request. For numbered Actions runs,
 look for later attempts even when the supplied reports passed. Inspect the
@@ -244,6 +249,8 @@ and partial drafts for follow-up.
 Challenge a decision explanation with manual questions or let a local
 assistant suggest which sentences to compare. Inspect conflicting results
 by input and test position without putting evidence or notes in the prompt.
+Compare each sentence with the reply and choose local scenarios for
+omitted rules. Keep the worksheet blank even if the assistant chose nothing.
 
 Match a selection of original CI manifests to returned sheets by exact
 bytes. Inspect only the complete inputs in the order planned for each PR.
@@ -252,6 +259,10 @@ Changing the reviewer retires the open return and its downloads.
 Continue through a returned sheet after individual decisions. Move to the
 next matching observation or continue just the unchanged checks, keeping
 partial work and the original CI context.
+
+Before choosing a draft, compare the PR and linked issue checklists. Locate
+exact wording outside either list and preserve the chosen source's line
+numbers. Inspect rewritten limits and exceptions separately.
 
 Review the source around a PR or issue checklist before confirmation. Select
 additional lines with their source positions in the workbench or CLI.

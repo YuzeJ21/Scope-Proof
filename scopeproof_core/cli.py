@@ -181,6 +181,7 @@ from scopeproof_core.storage.requirement_trace import compare_selected_checks, t
 from scopeproof_core.storage.review_handoff import MAX_HANDOFF_BYTES, locked_handoff_sources
 from scopeproof_core.storage.shared_issues import issue_rewrites, shared_issues
 from scopeproof_core.verification.archive_titles import archive_name_request, search_archive_titles
+from scopeproof_core.verification.assignment_changes import compare_progress
 from scopeproof_core.verification.assignment_progress import (
     PrivateReturn,
     assignment_progress,
@@ -1562,6 +1563,11 @@ def _handoff(args: argparse.Namespace) -> int:
     if args.from_ci and not args.plan_checks:
         raise ValueError("Use --from-ci only with --plan-checks.")
     tracking = args.track_worksheets is not None or args.from_assignment is not None
+    if args.compare_progress is not None and args.track_worksheets is None:
+        raise ValueError("Use --compare-progress with --track-worksheets and the original ZIP.")
+    prior_progress = _read_bounded_regular_file(
+        Path(args.compare_progress), max_bytes=MAX_HANDOFF_BYTES, label="Assignment progress",
+    ) if args.compare_progress is not None else None
     if args.received and not tracking:
         raise ValueError("Use --received with --track-worksheets or --from-assignment.")
     needs_reviewer = (
@@ -1677,7 +1683,11 @@ def _handoff(args: argparse.Namespace) -> int:
             progress = assignment_progress(
                 sources, args.reviewer, issued, sheets, manifests=return_uploads, reruns=proposals,
             )
-            _print_check(progress.model_dump_json(indent=2))
+            report = (
+                compare_progress(progress, prior_progress) if prior_progress is not None
+                else progress
+            )
+            _print_check(report.model_dump_json(indent=2))
             return 0
         manifests = restored_ci_files(sources, sheets, return_uploads)
         if args.triage_ci:
@@ -3112,6 +3122,10 @@ def _parser() -> argparse.ArgumentParser:
     handoff.add_argument(
         "--resume-unfinished", action="store_true",
         help="With --from-assignment, include private incomplete drafts in a working return ZIP.",
+    )
+    handoff.add_argument(
+        "--compare-progress", metavar="FILE",
+        help="Compare the earlier --track-worksheets output for this same blank ZIP.",
     )
     handoff.add_argument(
         "--received", action="append", metavar="FILE",

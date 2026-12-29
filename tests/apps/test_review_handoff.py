@@ -2481,3 +2481,49 @@ def test_compare_rerun_beside_closed_return_and_expire_private_selection():
     assert not any("Skips 1" in t.value for t in app.text)
     assert not app.session_state["review_state"]
     assert {p: p.read_bytes() for p in original} == original
+
+
+def test_assignment_progress_snapshot_matches_cli_expires_and_opens_only_local_checks(
+    monkeypatch, tmp_path, capsys,
+):
+    from scopeproof_core.cli import main
+    from tests.verification.test_assignment_progress import progress_inputs
+
+    downloads = _capture_downloads(monkeypatch, "Download assignment progress")
+    store = JsonReviewStore(default_local_review_directory())
+    states, _, issued, returned = progress_inputs(store)
+    original = {p: p.read_bytes() for p in store.directory.glob("*.json")}
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(states)).run()
+    app.toggle(key="track_worksheets").set_value(True).run()
+    app.file_uploader(key="issued_worksheets").set_value(
+        ("issued.zip", issued, "application/zip"),
+    ).run()
+    app.text_input(key="handoff_reviewer").set_value("QA").run()
+    app.toggle(key="progress_history").set_value(True).run()
+    first = downloads[-1]
+    old = first()
+    path = tmp_path / "issued.zip"
+    path.write_bytes(issued)
+    assert main(["handoff", *states, "--storage-dir", str(store.directory), "--reviewer", "QA",
+                 "--track-worksheets", str(path)]) == 0
+    assert old == capsys.readouterr().out
+    app.file_uploader(key="handoff_sheets").set_value([
+        ("one.json", returned, "application/json"),
+    ]).run()
+    with pytest.raises(DeferredExportUnavailable):
+        first()
+    app.file_uploader(key="prior_assignment_progress").set_value(
+        ("earlier.json", old.encode(), "application/json"),
+    ).run()
+    assert not app.exception
+    changes, = [d.value for d in app.dataframe if "Progress change" in d.value]
+    assert len(changes) == 2
+    assert not any(w in downloads[-1]() for w in ("Observed a missing", "private", "local-run-"))
+    latest = downloads[-1]
+    next(b for b in app.button if b.label == "Open changed requirement").click().run()
+    assert not app.exception and app.session_state["review_state"] == next(iter(states.values()))
+    assert app.session_state["selected_criterion"] == "AC-01"
+    with pytest.raises(DeferredExportUnavailable):
+        latest()
+    assert {p: p.read_bytes() for p in original} == original

@@ -524,6 +524,24 @@ field comparison, choose the returned observation separately. A historical
 assignment describes the earlier build only. A comparison cannot establish
 when a test ran or attach CI to a check. Keep the original files for staging.
 
+Choose **Save or compare assignment progress** to keep a local report
+without observation text, reviewer notes or raw CI files. The download
+includes local IDs and decision status. The regular `--track-worksheets`
+output above is the same JSON. Keep it as `earlier.json`. With the original
+blank ZIP and the latest returns, upload that earlier file or run
+
+```sh
+scopeproof handoff REVIEW_A REVIEW_B --reviewer QA --track-worksheets issued.zip \
+  --received returns.zip --compare-progress earlier.json
+```
+
+Supply the CI files for this comparison separately. A missing proposal
+or return can mean a file was omitted this time. File order is ignored.
+Unchanged status cannot tell you whether a private response was edited.
+Open the current requirement to inspect the local record. Use the original
+progress output for the next comparison. The differences alone cannot serve
+as a baseline. The earlier file must fit the 1 MiB handoff limit.
+
 To prepare a separate follow-up ZIP, include all received files and choose
 **Plan still-missing checks**. Only checks with no response that remain open
 on the same build are eligible. Restore any original CI manifests in the

@@ -506,3 +506,77 @@ def test_issued_order_links_reruns_even_when_a_shared_job_has_no_second_proposal
     assert old.decision is None and old.observation_review is None
     with pytest.raises(ValueError, match="original reviewer"):
         assignment_progress(states, "Other", issued, files, **reports)
+
+
+def test_compare_progress_from_the_same_assignment_by_check_not_by_file_order(tmp_path, capsys):
+    from scopeproof_core.verification.assignment_progress import assignment_progress
+
+    store = JsonReviewStore(tmp_path / "reviews")
+    states, plan, issued, first = progress_inputs(store)
+    earlier, _ = saved_pair(JsonReviewStore(tmp_path / "old"))
+    before_decision = {**states, earlier.review.review_id: earlier}
+    other = filled_sheet(plan.sheets[1].sheet.export())
+    previous = assignment_progress(before_decision, "QA", issued, [first, other])
+    history = tmp_path / "earlier.json"
+    history.write_text(previous.model_dump_json())
+    archive = tmp_path / "issued.zip"
+    archive.write_bytes(issued)
+    paths = [tmp_path / str(n) for n in (1, 2)]
+    paths[0].write_bytes(other)
+    paths[1].write_bytes(first)
+    args = [
+        "handoff", *reversed(states), "--storage-dir", str(store.directory), "--reviewer", "QA",
+        "--track-worksheets", str(archive), "--compare-progress", str(history),
+    ]
+    current = [*args, "--received", str(paths[0]), "--received", str(paths[1])]
+    assert main(current) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["changed_records"] == [next(iter(states))]
+    assert result["unchanged"] == 2
+    decision, = result["changes"]
+    assert decision["criterion_id"] == "AC-03"
+    assert decision["previous"]["decision"] is None
+    assert decision["current"]["decision"] == "accepted"
+    assert "Saved decision changed" in decision["reasons"]
+    assert main([*args, "--received", str(paths[1])]) == 0
+    output = capsys.readouterr().out
+    assert all(t not in output for t in ("Private", "Observed", "local-run-15"))
+    missing, = [c for c in json.loads(output)["changes"] if c["current"]["response"] == "Missing"]
+    assert "Return no longer supplied" in missing["reasons"]
+    doc = json.loads(previous.model_dump_json())
+    for suspect in (
+        dict(doc, issued_sha256="0" * 64),
+        dict(doc, checks=doc["checks"][:-1]),
+        dict(doc, checks=doc["checks"] + doc["checks"][:1]),
+        dict(doc, checks=[dict(doc["checks"][0], response="private"), *doc["checks"][1:]]),
+    ):
+        history.write_text(json.dumps(suspect))
+        with pytest.raises(SystemExit):
+            main(args)
+        result = capsys.readouterr()
+        assert not result.out and "private" not in result.err
+    history.write_text('{"format":"private",' + previous.model_dump_json()[1:])
+    with pytest.raises(SystemExit):
+        main(args)
+    for key, state in states.items():
+        assert store.load(key) == state
+
+
+def test_changed_or_missing_proposal_cannot_be_mistaken_for_a_resolved_conflict(tmp_path):
+    from scopeproof_core.verification.assignment_changes import compare_progress
+    from scopeproof_core.verification.assignment_progress import assignment_progress
+
+    state, issued, returned = closed_assignment(JsonReviewStore(tmp_path), with_ci=True)
+    sources = {state.review.review_id: state}
+    args = sources, "QA", issued, [returned]
+    original, failure = decision_report(state, "passed"), decision_report(state, "failed")
+    earlier = assignment_progress(*args, manifests=[original], reruns=[failure])
+    raw = earlier.model_dump_json().encode()
+    current = assignment_progress(*args, manifests=[original], reruns=[failure + b"\n"])
+    updated, = compare_progress(current, raw).changes
+    assert "Proposed report changed" in updated.reasons
+    assert updated.previous.decision == updated.current.decision
+    omitted, = compare_progress(assignment_progress(*args), raw).changes
+    assert "CI comparison no longer supplied" in omitted.reasons
+    assert not compare_progress(earlier, raw).changes
+    assert not any(t in raw for t in (b"private_shared", b"Private original", b"private-job"))

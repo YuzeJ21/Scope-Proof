@@ -51,6 +51,7 @@ from scopeproof_core.storage.review_handoff import (
     locked_review_handoff,
 )
 from scopeproof_core.storage.shared_issues import SharedIssue, issue_rewrites, shared_issues
+from scopeproof_core.verification.assignment_changes import compare_progress
 from scopeproof_core.verification.assignment_progress import (
     AssignmentProgress,
     AssignmentResume,
@@ -258,6 +259,7 @@ def retire_handoff_download() -> None:
         "requirement_trace_lease", "ci_pack_lease", "reuse_lease", "reassessment_pack_lease",
         "replan_pack_lease", "follow_up_pack_lease", "selected_evidence_lease", "resume_pack_lease",
         "review_handoff_lease", "overlap_repeat_lease", "sheet_pack_lease", "missing_pack_lease",
+        "assignment_progress_lease",
     ):
         lease = st.session_state.pop(name, None)
         if lease is not None:
@@ -2428,6 +2430,77 @@ def _resolve_return_conflicts(review: AssignmentUpdateReview) -> AssignmentUpdat
     return review.confirm([(rows[k].review_id, rows[k].criterion_id, pin) for k in retained])
 
 
+def _progress_history(
+    store: JsonReviewStore, expected: dict[str, str], progress: AssignmentProgress,
+) -> InboxTarget | None:
+    if not st.toggle(
+        "Save or compare assignment progress", key="progress_history",
+        help="Compare an earlier status report for this same blank ZIP without staging returns.",
+    ):
+        return None
+    st.caption(
+        "Includes local IDs, fingerprints, response and decision status, differing field names "
+        "and CI positions. Excludes private observations, notes, test names and uploaded files."
+    )
+    # Keep only the redacted bytes in the deferred callback, never the live observation objects.
+    text = progress.model_dump_json(indent=2) + "\n"
+    pin = sha256(text.encode()).hexdigest()
+    if len(text.encode()) <= MAX_HANDOFF_BYTES:
+        def render() -> str:
+            try:
+                with locked_review_handoff(store, tuple(expected), expected=expected):
+                    return text
+            except (ValueError, OSError):
+                raise DeferredExportUnavailable(_EXPIRED) from None
+
+        lease = st.session_state["assignment_progress_lease"] = Event()
+        st.download_button(
+            "Download assignment progress", data=_leased_download(render, lease, _EXPIRED),
+            file_name="scopeproof-assignment-progress.json", mime="application/json",
+            key=f"assignment_snapshot_{pin}", on_click="ignore",
+        )
+    else:
+        st.warning("Progress exceeds 1 MiB. Omit the CI comparison for a smaller status report.")
+    prior = st.file_uploader(
+        "Earlier assignment progress", type=["json"], max_upload_size=1,
+        key="prior_assignment_progress",
+    )
+    if prior is None:
+        return None
+    try:
+        changes = compare_progress(progress, prior.getvalue())
+    except ValueError as error:
+        st.warning(str(error))
+        return None
+    st.caption(changes.guidance)
+    st.text(
+        f"{len(changes.changes)} changed checks · {changes.unchanged} unchanged · "
+        f"Unrequested checks {changes.previous_unrequested} → {changes.current_unrequested}"
+    )
+    if changes.changed_records:
+        st.text("Changed saved records · " + ", ".join(changes.changed_records))
+    if not changes.changes:
+        return None
+    st.dataframe([{
+        "Review": c.review_id, "Check": c.criterion_id,
+        "Progress change": " · ".join(c.reasons), "Earlier report": c.previous.label(),
+        "Current status": c.current.label(),
+    } for c in changes.changes], hide_index=True)
+    options = [
+        (c.review_id, c.criterion_id) for c in changes.changes
+        if c.current.check not in ("Different review context", "Outside assignment")
+    ]
+    if options:
+        key = f"{pin}_{sha256(prior.getvalue()).hexdigest()}"
+        choice = st.selectbox(
+            "Changed assignment to inspect", options, key=f"changed_assignment_{key}",
+            format_func=" · ".join,
+        )
+        if st.button("Open changed requirement", key=f"open_changed_{key}_{choice}"):
+            return InboxTarget(*choice)
+    return None
+
+
 def _track_assignments(
     store: JsonReviewStore, expected: dict[str, str],
     sources: dict[str, ReviewState], reviewer: str, issued: bytes, payloads: tuple[bytes, ...],
@@ -2473,6 +2546,8 @@ def _track_assignments(
         or r.response in ("Repeated", "Changed plan", "Unrequested") for r in progress.checks
     ):
         st.warning("Check changed or disputed entries separately against the original records.")
+    if request := _progress_history(store, expected, progress):
+        return request
     if request := _inspect_decided_returns(progress, payloads):
         return request
     rows = progress.checks

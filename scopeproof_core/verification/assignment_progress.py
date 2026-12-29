@@ -69,6 +69,16 @@ class AssignmentRerun(_Row):
         return " · ".join((self.action, *self.signals))
 
 
+ResponseStatus = Literal[
+    "Missing", "Unrequested", "Repeated", "Changed plan", "Blank", "Incomplete",
+    "Observation supplied",
+]
+CurrentStatus = Literal[
+    "Open", "Restore CI inputs", "No longer open", "Context changed", "Review closed",
+    "Different review context", "Outside assignment",
+]
+
+
 class TrackedCheck(_Row):
     rerun: AssignmentRerun | None = Field(default=None, exclude_if=lambda v: v is None)
     observation_review: ObservationReview | None = Field(
@@ -77,14 +87,8 @@ class TrackedCheck(_Row):
     review_id: LocalReviewId
     criterion_id: str = Field(pattern=r"^AC-\d{2,}$")
     files: tuple[int, ...]
-    response: Literal[
-        "Missing", "Unrequested", "Repeated", "Changed plan", "Blank", "Incomplete",
-        "Observation supplied",
-    ]
-    current: Literal[
-        "Open", "Restore CI inputs", "No longer open", "Context changed", "Review closed",
-        "Different review context", "Outside assignment",
-    ]
+    response: ResponseStatus
+    current: CurrentStatus
     decision: HumanDecision | None
 
 
