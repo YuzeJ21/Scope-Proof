@@ -3172,3 +3172,34 @@ def test_review_original_ci_for_a_closed_assignment_after_a_failed_rerun():
     next(b for b in app.button if b.label == "Use different CI inputs").click().run()
     assert app.text_area(key="final_acceptance_note").value == "Recheck the failed position"
     assert store.load(key) == state and state.review.final_acceptance
+
+
+def test_same_build_disagreement_follows_only_the_selected_review_and_expires():
+    from tests.storage.test_ci_queue import same_build_reports
+
+    records, first, other = same_build_reports()
+    store = JsonReviewStore(default_local_review_directory())
+    for state in records.values():
+        store.save(state)
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(records)).run()
+    app.toggle(key="batch_ci_review").set_value(True).run()
+    app.file_uploader(key="triage_ci_inputs").set_value([
+        ("one.json", first, "application/json"), ("two.json", other, "application/json"),
+    ]).run()
+    for n, key in enumerate(records, 1):
+        next(s for s in app.selectbox if s.label == f"Review for file {n}").set_value(key).run()
+    assert not app.exception and any("on the same build" in w.value for w in app.warning)
+    assert not any("across builds" in w.value for w in app.warning)
+    next(b for b in app.button if b.label == "Inspect shared CI citation").click().run()
+    assert not app.exception and app.session_state["handoff_inspection"].manifests == (first,)
+    assert any("Inbox comparison · AC-01" in w.value and "on the same build" in w.value
+               for w in app.warning)
+    assert all(store.load(k) == v for k, v in records.items())
+    peer = records["b"]
+    peer.review.tool_version = peer.bundle.review.tool_version = "peer-changed"
+    store.save(peer)
+    app.run()
+    assert any("Inbox comparison expired" in w.value for w in app.warning)
+    assert not any("Inbox comparison ·" in w.value for w in app.warning)
+    assert store.load("a") == records["a"]

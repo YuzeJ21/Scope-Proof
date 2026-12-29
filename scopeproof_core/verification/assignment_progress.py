@@ -206,10 +206,12 @@ def _track_reruns(
     comparison: WorkbookReruns,
 ) -> list[TrackedCheck]:
     """Join on the issued review and criterion, never on response order or supplied text."""
-    shared, opposed = set(), set()
+    shared, opposed, same = set(), set(), set()
     for group in comparison.shared_sources:
         for use in group.uses:
-            shared.update((use.sheet_number, cid) for cid in use.criterion_ids)
+            if group.across_builds:
+                shared.update((use.sheet_number, cid) for cid in use.criterion_ids)
+            same.update((use.sheet_number, cid) for cid in use.same_build_opposed_criteria)
             opposed.update((use.sheet_number, cid) for cid in use.opposed_criteria)
     matches = {m.sheet_number: m for m in comparison.matches}
     tracked = {(c.review_id, c.criterion_id): c for c in checks}
@@ -228,6 +230,8 @@ def _track_reruns(
             cid = original.criterion_id
             row = tracked[key, cid]
             signals = []
+            if (n, cid) in same:
+                signals.append("Opposing results on the same build")
             if (n, cid) in opposed:
                 signals.append("Opposing results across builds")
             elif (n, cid) in shared:

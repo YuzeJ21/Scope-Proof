@@ -239,11 +239,14 @@ def ci_queue(sources: Mapping[str, ReviewState], reports: Mapping[str, Sequence[
     warnings = defaultdict(set)
     for group in shared:
         for use in group.uses:
-            for cid in use.criterion_ids:
-                labels = warnings[use.review_id, cid]
-                labels.add("Shared CI source across builds")
-                if group.different_heads:
-                    labels.add("Different commits cited")
+            if group.across_builds:
+                for cid in use.criterion_ids:
+                    labels = warnings[use.review_id, cid]
+                    labels.add("Shared CI source across builds")
+                    if group.different_heads:
+                        labels.add("Different commits cited")
+            for cid in use.same_build_opposed_criteria:
+                warnings[use.review_id, cid].add("Opposing results on the same build")
             for cid in use.opposed_criteria:
                 warnings[use.review_id, cid].add("Opposing results across builds")
     for scan in inspections:
@@ -252,6 +255,7 @@ def ci_queue(sources: Mapping[str, ReviewState], reports: Mapping[str, Sequence[
         reason in r.reasons
         for reason in (
             "Failed", "Conflicting reports", "Mapping removed", "Opposing results across builds",
+            "Opposing results on the same build",
         )
     )))
     return CIQueue(

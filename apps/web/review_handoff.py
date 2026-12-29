@@ -209,7 +209,7 @@ class CIInspection:
         if self.comparison_expired:
             return (
                 "Inbox comparison expired. A related review changed or became unavailable. "
-                "Compare the builds again before relying on these results."
+                "Compare the reviews again before relying on these results."
             )
         uses = [u for u in self.shared_rows if cid is None or cid in u.criterion_ids]
         if not uses:
@@ -218,12 +218,19 @@ class CIInspection:
         opposing = sorted({
             ac for u in uses for ac in u.opposed_criteria if cid is None or ac == cid
         })
+        same = sorted({
+            ac for u in uses for ac in u.same_build_opposed_criteria if cid is None or ac == cid
+        })
         rows = ", ".join(f"{u.role} row {u.report_row}" for u in uses[:4])
         if len(uses) > 4:
             rows += f" and {len(uses) - 4} more"
-        result = "Opposing results for " + ", ".join(opposing) + ". " if opposing else ""
+        result = ""
+        if same:
+            result += "Opposing results on the same build for " + ", ".join(same) + ". "
+        if opposing:
+            result += "Opposing results across builds for " + ", ".join(opposing) + ". "
         return (
-            f"Inbox comparison · {', '.join(affected)} · {result}Another build cited the "
+            f"Inbox comparison · {', '.join(affected)} · {result}Another review cited the "
             f"same CI source as {rows}. Recheck the tested commit and mapping. "
             "This warning describes the original inbox files only. Compare new reruns separately."
         )
@@ -832,7 +839,7 @@ def _shared_ci_citations(
         return None
     groups = queue.shared_sources
     st.warning(
-        f"{len(groups)} CI sources cited across builds. Check the tested commit and "
+        f"{len(groups)} CI sources cited across reviews. Check the tested commit and "
         "mapping on each side before relying on a result."
     )
     index = 0
@@ -846,7 +853,9 @@ def _shared_ci_citations(
     st.caption(f"{group.kind} · {len(group.uses)} citations · Rows count from one in each input")
     if group.different_heads:
         st.warning("Reports cite this source for different commits.")
-    if group.opposing_results:
+    if group.same_build_conflict:
+        st.warning("Same test reported passing and failing on the same build. Check both reports.")
+    if group.cross_build_conflict:
         st.warning("Same test reported passing and failing across builds. Inspect both citations.")
     key = f"{token}_{index}"
     offset = 0
@@ -863,8 +872,12 @@ def _shared_ci_citations(
             f"PR #{review.pr_number} · {review.head_sha[:12]} · "
             f"{rid} · {use.role} row {use.report_row} · " + ", ".join(use.criterion_ids)
         )
+        if use.same_build_opposed_criteria:
+            st.text("Opposing results on the same build · " + ", ".join(
+                use.same_build_opposed_criteria,
+            ))
         if use.opposed_criteria:
-            st.text("Opposing results · " + ", ".join(use.opposed_criteria))
+            st.text("Opposing results across builds · " + ", ".join(use.opposed_criteria))
         choices.extend((rid, cid) for cid in use.criterion_ids)
     targets = list(dict.fromkeys(choices))
     target = st.selectbox(

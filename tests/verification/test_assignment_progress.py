@@ -718,3 +718,35 @@ def test_trace_retains_moved_wording_when_both_ids_were_decided(tmp_path):
     assert check.criterion_id == "AC-02" and check.decision is None
     assert "Invoice totals" not in result.model_dump_json()
     assert store.load("changed") == target
+
+
+def test_same_build_conflict_across_two_confirmed_revisions_in_one_assignment():
+    from scopeproof_core.schemas.models import ReviewState
+    from scopeproof_core.verification.assignment_progress import assignment_progress
+    from tests.storage.test_shared_issues import split_reviews
+    from tests.verification.test_worksheet_ci import offline_shared_jobs
+
+    states = split_reviews()
+    second = states["b"]
+    second.review.pr_number = second.bundle.review.pr_number = 1
+    states["b"] = ReviewState.model_validate_json(second.model_dump_json())
+    _, (first, previous, current), proposed, _ = offline_shared_jobs()
+
+    def same_pr(raw):
+        return json.dumps(dict(json.loads(raw), pr_number=1)).encode()
+
+    plan = sheet_plan(
+        states, "QA", [("a", "AC-02"), ("b", "AC-01")],
+        manifests={"a": [first], "b": [same_pr(previous), same_pr(current)]},
+    )
+    issued = plan.archive(plan.preview_sha256)
+    progress = assignment_progress(
+        states, "QA", issued, [], manifests=[same_pr(current), first, same_pr(previous)],
+        reruns=[same_pr(proposed)],
+    )
+    assert all("Opposing results on the same build" in r.rerun.signals for r in progress.checks)
+    assert all("Opposing results across builds" not in r.rerun.signals for r in progress.checks)
+    group, = progress.reruns.shared_sources
+    assert [(u.sheet_number, u.role, u.conflicts) for u in group.uses] == [
+        (1, "current", ("AC-02",)), (2, "proposed", ("AC-01",)),
+    ]

@@ -22,7 +22,15 @@ class SourceUse(_Entry):
     role: Literal["previous", "current", "proposed"]
     report_row: int = Field(ge=1, le=100)
     criterion_ids: tuple[str, ...] = Field(min_length=1)
+    # Keep cross-build warnings separate, including when a third PR cites this job.
     opposed_criteria: tuple[str, ...] = Field(default=(), exclude_if=lambda ids: not ids)
+    same_build_opposed_criteria: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda ids: not ids,
+    )
+
+    @property
+    def conflicts(self) -> tuple[str, ...]:
+        return tuple(sorted(set(self.opposed_criteria) | set(self.same_build_opposed_criteria)))
 
     @model_validator(mode="after")
     def require_one_reference(self) -> "SourceUse":
@@ -36,6 +44,15 @@ class SharedCISource(_Entry):
     different_heads: bool
     opposing_results: bool
     uses: tuple[SourceUse, ...] = Field(min_length=2)
+    across_builds: bool = Field(default=True, exclude_if=lambda value: value)
+
+    @property
+    def same_build_conflict(self) -> bool:
+        return any(u.same_build_opposed_criteria for u in self.uses)
+
+    @property
+    def cross_build_conflict(self) -> bool:
+        return any(u.opposed_criteria for u in self.uses)
 
 
 @dataclass(frozen=True, repr=False)
@@ -83,34 +100,47 @@ def shared_sources(reports: Sequence[ReportSet]) -> tuple[SharedCISource, ...]:
     shared = []
     for (_, source), citations in groups.items():
         builds = {c.build for c in citations}
-        if len(builds) < 2:
+        if len({c.key for c in citations}) < 2:
             continue
-        observed = defaultdict(set)
+        across = len(builds) > 1
+        observed = defaultdict(lambda: defaultdict(set))
         for c in citations:
             for test, result in c.run.outcomes.items():
                 if test in c.mapping:
-                    observed[test, result].add(c.build)
+                    observed[test, result][c.build].add(c.key)
         uses = []
         opposite = {"passed": "failed", "failed": "passed"}
         for c in citations:
-            affected, opposed = set(), set()
+            affected, opposed, same = set(), set(), set()
             for test, result in c.run.outcomes.items():
                 if test not in c.mapping:
                     continue
                 affected.update(c.mapping[test])
                 if result in opposite:
                     others = observed.get((test, opposite[result]))
-                    if others and (len(others) > 1 or c.build not in others):
+                    if not others:
+                        continue
+                    if len(others) > 1 or c.build not in others:
                         opposed.update(c.mapping[test])
+                    if any(key != c.key for key in others.get(c.build, ())):
+                        same.update(c.mapping[test])
+            # Agreeing copies and reports from this review alone are not independent evidence.
+            if not across:
+                if not same:
+                    continue
+                affected = same
             uses.append(SourceUse(
                 review_id=c.key if isinstance(c.key, str) else None,
                 sheet_number=c.key if isinstance(c.key, int) else None,
                 role=c.role, report_row=c.row,
                 criterion_ids=tuple(sorted(affected)), opposed_criteria=tuple(sorted(opposed)),
+                same_build_opposed_criteria=tuple(sorted(same)),
             ))
+        if not uses:
+            continue
         shared.append(SharedCISource(
             kind="Actions job" if isinstance(source, ActionsJob) else "source link",
             different_heads=len({build[2] for build in builds}) > 1,
-            opposing_results=any(u.opposed_criteria for u in uses), uses=tuple(uses),
+            opposing_results=any(u.conflicts for u in uses), uses=tuple(uses), across_builds=across,
         ))
     return tuple(shared)

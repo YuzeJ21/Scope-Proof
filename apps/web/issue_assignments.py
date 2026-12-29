@@ -67,7 +67,12 @@ def render_issue_assignments(
                 f"ZIP {source.zip_number} · Sheet {source.sheet_number} · "
                 f"{source.review_id} · {status}"
             )
-        if any(group.opposing_results for group in report.shared_sources):
+        if any(group.same_build_conflict for group in report.shared_sources):
+            st.warning(
+                "Opposing results on the same build cite the same source. Check both reports "
+                "before relying on either decision."
+            )
+        if any(group.cross_build_conflict for group in report.shared_sources):
             st.warning(
                 "Opposing results across builds cite the same source. Recheck the original "
                 "reports before relying on either decision."
@@ -77,7 +82,8 @@ def render_issue_assignments(
                 "Shared citation": i, "Kind": group.kind, "Sheet": use.sheet_number,
                 "Input": use.role, "Report row": use.report_row,
                 "Checks": ", ".join(use.criterion_ids),
-                "Opposing results": ", ".join(use.opposed_criteria),
+                "Opposing on same build": ", ".join(use.same_build_opposed_criteria),
+                "Opposing across builds": ", ".join(use.opposed_criteria),
             } for i, group in enumerate(report.shared_sources, 1) for use in group.uses],
                 hide_index=True)
     groups = {f"{g.repository} #{g.issue_number}": g for g in report.issues}

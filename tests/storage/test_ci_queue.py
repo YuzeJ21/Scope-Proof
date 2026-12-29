@@ -236,3 +236,55 @@ def test_same_link_across_heads_but_not_duplicate_reviews_or_unrelated_tests(tmp
     assert group.kind == "source link" and group.different_heads and not group.opposing_results
     assert any(i.review_id == old.review.review_id and i.criterion_id == "AC-01"
                and "Different commits cited" in i.reasons for i in queue.items)
+
+
+def same_build_reports():
+    from tests.github.test_selected_public_sources import ticket_review
+
+    records = {k: ticket_review(k, 1) for k in ("a", "b")}
+    root = f"https://github.com/{records['a'].review.repository}/actions/runs/77/"
+    first = cited_run(records["a"], root + "attempts/1/job/42#step:3")
+    other = cited_run(records["b"], root + "job/42", "failed", cid="AC-02")
+    return records, first, other
+
+
+def test_same_job_disagreement_within_one_build_reopens_only_affected_checks():
+    from scopeproof_core.storage.ci_queue import CIQueue, ci_queue
+    from tests.github.test_selected_public_sources import ticket_review
+
+    states, first, other = same_build_reports()
+    warnings = "Opposing results on the same build"
+    files = {"a": [first], "b": [other]}
+    report = ci_queue(states, files)
+    group, = report.shared_sources
+    assert group.opposing_results and not group.across_builds and not group.different_heads
+    assert [(u.review_id, u.same_build_opposed_criteria) for u in group.uses] == [
+        ("a", ("AC-01",)), ("b", ("AC-02",)),
+    ]
+    assert CIQueue.model_validate_json(report.model_dump_json()) == report
+    assert not any(s in report.model_dump_json() for s in ("private_", "github.com", "PRIVATE"))
+    assert {(i.review_id, i.criterion_id, i.reported) for i in report.items
+            if warnings in i.reasons} == {("a", "AC-01", "passed"), ("b", "AC-02", "failed")}
+    assert report.items[0].action == "Recheck decision"
+    assert not any("across builds" in reason for i in report.items for reason in i.reasons)
+    for independent in (
+        other.replace(b"job/42", b"job/43"), other.replace(b"failed", b"skipped"),
+        other.replace(b"private_shared", b"another"), other.replace(b"failed", b"passed"),
+    ):
+        assert not ci_queue(states, dict(files, b=[independent])).shared_sources
+    assert not ci_queue(states, {"a": [first, other]}).shared_sources
+
+    # A second PR sharing the citation must not relabel a disagreement on the first PR.
+    states["c"] = ticket_review("c", 2)
+    url = json.loads(other)["runs"][0]["source_url"]
+    files["c"] = [cited_run(states["c"], url, test="unrelated")]
+    mixed = ci_queue(states, files)
+    assert mixed.shared_sources[0].across_builds
+    assert {i.review_id for i in mixed.items if warnings in i.reasons} == {"a", "b"}
+    assert not any("Opposing results across builds" in i.reasons for i in mixed.items)
+    files["c"] = [cited_run(states["c"], url, "failed")]
+    both = ci_queue(states, files)
+    assert {i.review_id for i in both.items if "Opposing results across builds" in i.reasons} == {
+        "a", "c",
+    }
+    assert {i.review_id for i in both.items if warnings in i.reasons} == {"a", "b"}

@@ -680,11 +680,14 @@ def render_shared_ci_rows(
 ) -> dict[tuple[int, str], str]:
     if not groups:
         return {}
-    conflicts = sum(g.opposing_results for g in groups)
+    conflicts = sum(g.cross_build_conflict for g in groups)
+    same = sum(g.same_build_conflict for g in groups)
     st.warning(
-        f"{len(groups)} CI sources cited across worksheets for different PRs or commits. "
+        f"{len(groups)} CI sources cited across worksheets. "
         "Check the tested commit and the mapping on each worksheet."
     )
+    if same:
+        st.warning(f"Opposing results on the same build for the same test · {same} sources")
     if conflicts:
         st.warning(f"Opposing results across builds for the same test · {conflicts} sources")
     flags = {}
@@ -692,7 +695,7 @@ def render_shared_ci_rows(
         for use in group.uses:
             for cid in use.criterion_ids:
                 flags.setdefault((use.sheet_number, cid), "Shared CI source")
-            for cid in use.opposed_criteria:
+            for cid in use.conflicts:
                 flags[use.sheet_number, cid] = "Opposing CI results"
     index = 0
     if len(groups) > 1:
@@ -717,8 +720,12 @@ def render_shared_ci_rows(
             f"Worksheet {use.sheet_number} · {use.role} row {use.report_row} · "
             + ", ".join(use.criterion_ids)
         )
+        if use.same_build_opposed_criteria:
+            st.text("Opposing results on the same build · " + ", ".join(
+                use.same_build_opposed_criteria,
+            ))
         if use.opposed_criteria:
-            st.text("Opposing results · " + ", ".join(use.opposed_criteria))
+            st.text("Opposing results across builds · " + ", ".join(use.opposed_criteria))
     return flags
 
 

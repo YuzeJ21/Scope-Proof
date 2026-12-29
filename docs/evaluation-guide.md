@@ -383,8 +383,13 @@ When two PRs or commits cite the same Actions job or source link, compare
 their report rows in **Check new CI across reviews** or the shared issue
 view. Each citation uses its own input and mappings. **Inspect shared CI
 citation** opens only the chosen review and its reports. An opposing result
-means the same test identifier has a pass on one build and a failure on
-another. A shared link alone cannot establish what ran or which result to trust.
+means that the same mapped test identifier has a pass and a failure.
+Two reviews of one PR at the same commit can disagree, even with different
+confirmed criteria. In that case **Opposing results on the same build** lists
+the affected checks on each side. A third PR citing that job does not make
+it a party to the disagreement unless its own mapped results conflict.
+Identical copies on one build add no warning. A shared link alone cannot
+establish what ran or which result to trust.
 A reminder follows the selected review into its criterion and final decision
 notes. It refers to the original inbox comparison. Later reruns need a fresh
 comparison. If a related saved review changes, the reminder expires without

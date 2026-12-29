@@ -39,8 +39,9 @@ def _show(result: LinkComparison, key: str) -> None:
     st.caption(result.guidance)
     if result.shared:
         opposing = sum(source.opposing_results for source in result.shared)
+        scope = "on the same build" if result.a.head == result.b.head else "across commits"
         st.warning(
-            f"Both manifests cite {len(result.shared)} shared sources across commits. "
+            f"Both manifests cite {len(result.shared)} shared sources {scope}. "
             f"Opposing results in {opposing}. Inspect the original jobs before using either report."
         )
     if not result.rows:
