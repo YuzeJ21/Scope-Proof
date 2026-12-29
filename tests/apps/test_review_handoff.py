@@ -2003,3 +2003,67 @@ def test_stale_member_or_pending_draft_expires_the_entire_download(monkeypatch):
         fresh()
     assert not any(b.label.startswith("Inspect #") for b in app.button)
     assert app.text_area(key="requirements_input").value == "Preserve these edits"
+
+
+def test_shared_issue_ci_pins_each_build_and_opens_only_the_selected_reports(
+    monkeypatch, tmp_path, capsys,
+):
+    from hashlib import sha256
+
+    from scopeproof_core.cli import main
+    from scopeproof_core.schemas.models import normalized_criteria_sha256
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.ci_comparison_fixture import ci_comparison_inputs
+    from tests.storage.test_shared_issues import split_reviews
+
+    records = split_reviews()
+    store = JsonReviewStore(default_local_review_directory())
+    files = [store.save(s) for s in records.values()]
+    original = [p.read_bytes() for p in files]
+    summaries = _capture_downloads(monkeypatch, "Download shared issues")
+    archives = _capture_downloads(monkeypatch, "Download shared issue worksheets")
+    previous, current = ci_comparison_inputs()[-2:]
+    other = json.dumps(dict(
+        json.loads(current), pr_number=2,
+        criteria_sha256=normalized_criteria_sha256(records["b"].bundle.criteria),
+    )).encode()
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(records)).run()
+    app.toggle(key="inspect_shared_issues").set_value(True).run()
+    initial = summaries[-1]
+    app.toggle(key="compare_issue_ci").set_value(True).run()
+    app.file_uploader(key="issue_ci_inputs").set_value([
+        (str(i) + ".json", data, "application/json")
+        for i, data in enumerate([current, other, previous])
+    ]).run()
+    with pytest.raises(DeferredExportUnavailable):
+        initial()
+    next(s for s in app.selectbox if s.label == "Current report for review 1").set_value(1).run()
+    assert not app.exception
+    args = ["handoff", *records, "--shared-issues", "--storage-dir", str(store.directory)]
+    for name, rid, data in (("old", "a", previous), ("now", "a", current), ("pr2", "b", other)):
+        path = tmp_path / name
+        path.write_bytes(data)
+        args.extend(["--plan-ci", rid, str(path)])
+    assert main(args) == 0
+    assert summaries[-1]() == capsys.readouterr().out
+    next(s for s in app.selectbox if s.label == "Confirmed wording").set_value(1).run()
+    assert any("a · AC-02" in t.value and "Skipped" in t.value for t in app.text)
+    assert any("b · AC-01" in t.value and "Failed" in t.value for t in app.text)
+    checks = next(m for m in app.multiselect if m.label == "Open checks for this wording")
+    checks.set_value(checks.options).run()
+    next(c for c in app.checkbox if c.label.startswith("Include the selected")).check().run()
+    issued = archives[-1]
+    sheets = WorksheetArchive.read(issued(), issued_only=True).sheets
+    assert [s.planned_ci for s in sheets] == [
+        tuple(sha256(b).hexdigest() for b in [previous, current]), (sha256(other).hexdigest(),),
+    ]
+    target = next(s for s in app.selectbox if s.label == "Issue check to inspect")
+    target.select(next(o for o in target.options if "#2" in o)).run()
+    with pytest.raises(DeferredExportUnavailable):
+        issued()
+    next(b for b in app.button if b.label == "Open issue check").click().run()
+    assert not app.exception and app.session_state["reopened_review_id"] == "b"
+    assert app.session_state["handoff_inspection"].manifests == (other,)
+    assert app.session_state["selected_criterion"] == "AC-01"
+    assert [p.read_bytes() for p in files] == original

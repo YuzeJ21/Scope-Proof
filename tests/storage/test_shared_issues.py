@@ -125,3 +125,36 @@ def test_same_pr_unsupported_sources_and_changed_selection_do_not_join():
     issue, = shared_issues(handoff_from_sources(records), records).issues
     assert len(issue.rules) == 3
     assert all(len(r.matches) == 2 and not r.missing_verbatim for r in issue.rules)
+
+
+def test_shared_issue_ci_redacts_and_rejects_reports_for_an_unrelated_issue(tmp_path, capsys):
+    from hashlib import sha256
+
+    from tests.ci_comparison_fixture import ci_comparison_inputs
+
+    store = JsonReviewStore(tmp_path / "reviews")
+    records = split_reviews()
+    for state in records.values():
+        store.save(state)
+    args = ["handoff", *records, "--shared-issues", "--storage-dir", str(store.directory)]
+    previous, current = ci_comparison_inputs()[-2:]
+    old, new = tmp_path / "old.json", tmp_path / "current.json"
+    old.write_bytes(previous)
+    new.write_bytes(current)
+    assert main([*args, "--plan-ci", "a", str(old), "--plan-ci", "a", str(new)]) == 0
+    text = capsys.readouterr().out
+    assert all(s not in text for s in ("row_entitlement", "https:", "PRIVATE"))
+    ci = json.loads(text)["ci"]
+    assert ci["without_reports"] == ["b"]
+    entry, = ci["reviews"]
+    assert entry["review_id"] == "a"
+    assert entry["inputs"] == [sha256(b).hexdigest() for b in (previous, current)]
+    row, = [i for i in ci["items"] if i["criterion_id"] == "AC-02"]
+    assert row["reported"] == "failed" and "Skipped in another report" in row["reasons"]
+    assert all(i["review_id"] == "a" for i in ci["items"])
+    with pytest.raises(SystemExit):
+        main([*args, "--plan-ci", "b", str(new)])
+    new.write_text(json.dumps(dict(json.loads(current), pr_number=3)))
+    with pytest.raises(SystemExit):
+        main([*args, "--plan-ci", "c", str(new)])
+    assert not capsys.readouterr().out

@@ -25,7 +25,7 @@ from scopeproof_core.reviews.ci_history import saved_actions_runs
 from scopeproof_core.reviews.ci_status import load_ci_status_manifest
 from scopeproof_core.reviews.saved_comparison import SavedComparisonSelection
 from scopeproof_core.schemas.models import ReviewState
-from scopeproof_core.storage.ci_queue import ci_queue
+from scopeproof_core.storage.ci_queue import CIQueue, ci_queue
 from scopeproof_core.storage.discovery import DISCOVERY_PAGE_SIZE
 from scopeproof_core.storage.evidence_reuse import shared_evidence
 from scopeproof_core.storage.json_store import JsonReviewStore
@@ -260,15 +260,15 @@ def _review(record: HandoffRecord, diff: RecordComparison | None) -> str | None:
 
 def _matched_ci(
     sources: dict[str, ReviewState], choices: list[tuple[str, str]] | None, reviewer: str,
-    *, input_key: str = "plan_ci_inputs", restore: bool = False,
+    *, input_key: str | None = None, restore: bool = False,
 ) -> dict[str, list[bytes]] | None:
     triage = choices is None
     subject = "review" if triage else "worksheet"
     detach = detach_ci_inspection if triage else None
-    upload_key = "triage_ci_inputs" if triage else input_key
+    upload_key = input_key or ("triage_ci_inputs" if triage else "plan_ci_inputs")
     label = "Match CI manifests to selected worksheets (optional)"
     if triage:
-        label = "Check CI manifests across reviews"
+        label = "CI reports for shared issues" if input_key else "Check CI manifests across reviews"
     elif restore:
         label = "Restore original CI manifests for the selected checks"
     uploads = st.file_uploader(
@@ -737,8 +737,24 @@ def _offer_sheets(
     )
 
 
+def _issue_ci_text(ci: CIQueue, rid: str, cid: str) -> str:
+    if rid in ci.without_reports:
+        return "No CI supplied for this review"
+    entry = next(r for r in ci.reviews if r.review_id == rid)
+    status = f"Final decision input comparison · {entry.note_inputs}"
+    item = next((i for i in ci.items if (i.review_id, i.criterion_id) == (rid, cid)), None)
+    if item is None:
+        return f"No CI follow-up flagged for this check · {status}"
+    lines = [f"{item.action} · {item.reported} · " + " · ".join(item.reasons), status]
+    if item.test_positions:
+        lines.append("Current test positions · " + ", ".join(map(str, item.test_positions)))
+    if item.lost_report_rows:
+        lines.append("Previous report rows · " + ", ".join(map(str, item.lost_report_rows)))
+    return "\n".join(lines)
+
+
 def _issue_checks(
-    issue: SharedIssue, sources: dict[str, ReviewState], key: str,
+    issue: SharedIssue, sources: dict[str, ReviewState], key: str, ci: CIQueue | None,
 ) -> dict[str, tuple[str, str]]:
     builds = {b.review_id: b for b in issue.builds}
     if len({b.issue_revision for b in issue.builds}) > 1:
@@ -757,10 +773,14 @@ def _issue_checks(
         (rid, c.criterion_id): c.text for rid in builds for c in sources[rid].bundle.criteria
     }
     labels = []
+    flagged = {(i.review_id, i.criterion_id) for i in ci.items} if ci else set()
     for i, rule in enumerate(issue.rules, 1):
         first = rule.matches[0]
         text = wording[first.review_id, first.check.criterion_id]
         label = f"{i} · {text[:90]}"
+        count = sum((m.review_id, m.check.criterion_id) in flagged for m in rule.matches)
+        if count:
+            label += f" · CI follow-ups {count}"
         if rule.missing_verbatim:
             label += f" · Missing exact match in {len(rule.missing_verbatim)}"
         waiting = sum(m.check.decision is None for m in rule.matches)
@@ -797,6 +817,7 @@ def _issue_checks(
             f"Requires {check.required_level.value}"
             + "".join(f"\n{reason}" for reason in check.follow_up)
             + "".join(f"\n{_report(report)}" for report in check.report_issues)
+            + ("\n" + _issue_ci_text(ci, rid, check.criterion_id) if ci else "")
         )
     return choices
 
@@ -880,11 +901,11 @@ def _shared_issues(
 ) -> InboxTarget | None:
     if sum(bool(saved_issue_number(s.review)) for s in sources.values()) < 2 or not st.toggle(
         "Compare saved issue requirements across PRs", key="inspect_shared_issues",
+        on_change=detach_ci_inspection,
     ):
         return None
     try:
         comparison = shared_issues(packet, sources)
-        pin = sha256(comparison.export().encode()).hexdigest()
     except ValueError as error:
         st.warning(str(error))
         return None
@@ -895,10 +916,40 @@ def _shared_issues(
     if comparison.excluded:
         st.caption("Outside the shared issue groups · " + ", ".join(comparison.excluded))
 
+    reports = {}
+    reviewer = ""
+    try:
+        if not blocked and st.toggle(
+            "Compare CI for shared issues", key="compare_issue_ci", on_change=detach_ci_inspection,
+        ):
+            reviewer = st.text_input(
+                "Reviewer for shared issue CI and worksheets", value="Local reviewer",
+                key="issue_ci_reviewer", on_change=detach_ci_inspection,
+            ).strip()
+            if not reviewer:
+                st.info("Enter a reviewer to inspect reports.")
+                return None
+            included = {k: s for k, s in sources.items() if k not in comparison.excluded}
+            for i, (rid, state) in enumerate(included.items(), 1):
+                st.text(f"Review {i} · PR #{state.review.pr_number} · {rid}")
+            files = _matched_ci(included, None, reviewer, input_key="issue_ci_inputs")
+            if not files:
+                st.info("Add CI files or switch off CI comparison to inspect saved records alone.")
+                return None
+            reports = files
+            comparison = comparison.with_ci(sources, reports)
+            st.caption(comparison.ci.guidance)
+        raw = comparison.export()
+    except ValueError as error:
+        st.warning(str(error))
+        return None
+    pin = sha256(repr((raw, reviewer)).encode()).hexdigest()
+
     def render() -> str:
         try:
-            with locked_handoff_sources(store, tuple(expected), expected=expected) as (p, saved):
-                return shared_issues(p, saved).export() + "\n"
+            # Only retain the redacted summary. Expire it on selection or source changes.
+            with locked_handoff_sources(store, tuple(expected), expected=expected):
+                return raw + "\n"
         except (OSError, ValueError):
             raise DeferredExportUnavailable(_EXPIRED) from None
 
@@ -913,13 +964,17 @@ def _shared_issues(
     issues = {f"{i.repository} #{i.issue_number}": i for i in comparison.issues}
     title = st.selectbox("Shared issue", list(issues), key=f"issue_choice_{pin}")
     key = f"{pin}_{title}"
-    choices = _issue_checks(issues[title], sources, key)
+    choices = _issue_checks(issues[title], sources, key, comparison.ci)
     selection = sha256(repr((key, choices)).encode()).hexdigest()
     target = st.selectbox(
         "Issue check to inspect", list(choices), key=f"issue_target_{selection}",
     )
     if st.button("Open issue check", key=f"open_issue_{selection}_{target}"):
-        return InboxTarget(*choices[target])
+        rid, cid = choices[target]
+        inspection = CIInspection(
+            expected[rid], reviewer, cid, tuple(reports[rid]),
+        ) if rid in reports else None
+        return InboxTarget(rid, cid, inspection=inspection)
     if blocked:
         return None
     origin = choices[target]
@@ -937,13 +992,18 @@ def _shared_issues(
     if not eligible and not explore:
         st.caption("No open checks for this wording in the selected reviews.")
         return None
-    reviewer = st.text_input("Shared issue worksheet reviewer", key=f"issue_actor_{pin}").strip()
+    if not reviewer:
+        reviewer = st.text_input(
+            "Shared issue worksheet reviewer", key=f"issue_actor_{pin}",
+        ).strip()
     alternatives = {}
     if explore:
         alternatives, selection = _inspect_issue_rewrites(
             packet, sources, origin, reviewer, f"{selection}_{target}",
         )
         for label, (rid, cid) in alternatives.items():
+            if comparison.ci:
+                st.text(f"{label}\n" + _issue_ci_text(comparison.ci, rid, cid))
             if rid not in available:
                 available[rid] = verification_plans(sources[rid].bundle)
             if cid in available[rid]:
@@ -960,7 +1020,11 @@ def _shared_issues(
         )
         if picked:
             try:
-                plan = sheet_plan(sources, reviewer, [choices[t] for t in picked])
+                selected = [choices[t] for t in picked]
+                plan = sheet_plan(
+                    sources, reviewer, selected,
+                    manifests={rid: reports[rid] for rid, _ in selected if rid in reports},
+                )
             except ValueError as error:
                 st.warning(str(error))
                 return None

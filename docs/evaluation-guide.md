@@ -360,6 +360,18 @@ Pick a wording to see its exact matches, missing matches, required evidence,
 exceptions and outstanding checks. Check rewritten or intentionally split
 scope in the original issue. Each decision stays with its own saved build.
 
+Turn on **Compare CI for shared issues** to match one saved comparison or
+up to two manifests per participating review. Mark the current file for
+each pair. The wording menu counts follow-ups. Inspect failed and skipped
+tests, missing results and changes against the saved decision on each PR.
+**Open issue check** carries only that review’s inputs into inspection.
+A missing report or an empty follow-up list cannot establish verification.
+Worksheets pin the selected build’s report fingerprints. Keep the originals
+for returns. The shared summary includes fingerprints and check positions
+and omits raw reports and test names. For the same comparison in the CLI,
+use `handoff REVIEW_A REVIEW_B --shared-issues --plan-ci REVIEW_A OLD.json
+--plan-ci REVIEW_A NEW.json --plan-ci REVIEW_B COMPARISON.json`.
+
 If wording is missing on another PR, select the original check and turn on
 **Look for rewritten checks**. Search the other PRs for shared words and
 inspect possible rewrites, including split rules. The optional assistant

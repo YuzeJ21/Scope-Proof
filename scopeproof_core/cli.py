@@ -1458,11 +1458,12 @@ def _handoff(args: argparse.Namespace) -> int:
     planning_uploads: dict[str, list[bytes]] = {}
     if args.plan_ci:
         if (
-            not (args.plan_checks or args.triage_ci or args.check_attempts)
+            not (args.plan_checks or args.triage_ci or args.check_attempts or args.shared_issues)
             or len(args.plan_ci) > 2 * DISCOVERY_PAGE_SIZE
         ):
             raise ValueError(
-                "Use --plan-ci with --plan-checks, --triage-ci or --check-attempts."
+                "Use --plan-ci with --plan-checks, --triage-ci, --shared-issues "
+                "or --check-attempts."
             )
         for key, name in args.plan_ci:
             files = planning_uploads.setdefault(key, [])
@@ -1602,7 +1603,10 @@ def _handoff(args: argparse.Namespace) -> int:
                 lines.append("No leads. Review the confirmed requirements manually.")
             _print_check("\n\n".join(lines))
         elif args.shared_issues:
-            _print_check(shared_issues(packet, sources).export())
+            issues = shared_issues(packet, sources)
+            if planning_inputs:
+                issues = issues.with_ci(sources, planning_inputs)
+            _print_check(issues.export())
         elif args.shared_evidence:
             _print_check(shared_evidence(packet, sources).export())
         elif args.compare_checks:
@@ -2770,7 +2774,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     mode.add_argument(
         "--shared-issues", action="store_true",
-        help="Compare confirmed wording and decisions across PRs citing a common saved issue",
+        help="Compare confirmed wording and decisions across PRs with optional --plan-ci files",
     )
     mode.add_argument(
         "--shared-evidence", action="store_true",

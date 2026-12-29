@@ -1,6 +1,6 @@
 """Offline review of confirmed issue wording across independently decided PRs."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from typing import Literal
 
@@ -14,6 +14,7 @@ from scopeproof_core.schemas.models import (
     Priority,
     ReviewState,
 )
+from scopeproof_core.storage.ci_queue import CIQueue, ci_queue
 from scopeproof_core.storage.discovery import DISCOVERY_PAGE_SIZE
 from scopeproof_core.storage.evidence_reuse import SelectedBuild
 from scopeproof_core.storage.review_handoff import (
@@ -70,6 +71,21 @@ class SharedIssues(_Row):
         "Decisions and evidence apply separately to each build. Check current issue, head "
         "and CI independently."
     )
+
+    ci: CIQueue | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    def with_ci(
+        self, sources: Mapping[str, ReviewState], reports: Mapping[str, Sequence[bytes]],
+    ) -> "SharedIssues":
+        """Keep one CI queue across groups, keyed by exact saved review and local check ID."""
+        builds = {b.review_id: b for issue in self.issues for b in issue.builds}
+        selected = {key: value for key, value in sources.items() if key in builds}
+        if selected.keys() != builds.keys() or reports.keys() - selected.keys():
+            raise ValueError("Choose CI files only for the reviews sharing a saved issue.")
+        queue = ci_queue(selected, reports)
+        if any(r.fingerprint != builds[r.review_id].state_fingerprint for r in queue.reviews):
+            raise ValueError("Reload the selected issue reviews before comparing CI.")
+        return self.model_copy(update={"ci": queue})
 
     def export(self) -> str:
         text = self.model_dump_json(indent=2)
