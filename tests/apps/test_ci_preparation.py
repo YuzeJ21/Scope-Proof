@@ -3281,6 +3281,73 @@ def test_restore_parallel_failure_to_an_earlier_attempt(guided, monkeypatch, res
     assert record.read_bytes() == before
 
 
+def test_recover_two_missing_attempts_from_one_zip_with_separate_member_choices(
+    guided, monkeypatch,
+):
+    from scopeproof_core.reviews.ci_comparison import compare_ci_status
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation
+    from tests.importers.test_ci_artifact import archive
+
+    app, record = guided
+    before = record.read_bytes()
+    packages = _capture_downloads(monkeypatch, "Download CI comparison file")
+    state, source, _, _, _ = ci_comparison_inputs()
+
+    def attempt(n, status="passed"):
+        return source.runs[-1].model_copy(update={
+            "run_id": f"report-{n}", "outcomes": {"csv_header": status},
+            "source_url": f"https://github.com/constructed/export/actions/runs/12/attempts/{n}",
+        })
+
+    def payload(*runs):
+        return source.model_copy(update={"runs": list(runs)}).model_dump_json().encode()
+
+    one, two, three, four = attempt(1), attempt(2, "failed"), attempt(3), attempt(4)
+    baseline = payload(one, four)
+    pair = compare_ci_status(state.bundle, payload(one), baseline)
+    app = _upload_resume_file(_resume(app), export_ci_continuation(pair).encode())
+    _by_label(app.checkbox, "Fill a missing attempt").check().run()
+    original_download = packages.pop()
+    with pytest.raises(DeferredExportUnavailable):
+        original_download()
+    members = (("b.json", payload(three)), ("a.json", payload(two)), ("old.json", payload(one)))
+    data = archive(*members)
+    _upload(app, "Missing attempt results", "matrix.zip", data)
+    _by_label(app.toggle, "Find mapped tests in missing attempt").set_value(True).run()
+    assert _by_label(app.selectbox, "Missing attempt report in ZIP").value is None
+    assert not any(b.label.startswith("Choose member 3") for b in app.button)
+    _by_label(app.button, "Choose member 2 · Run 12 · Attempt 2").click().run()
+    assert _by_label(app.selectbox, "Missing attempt report in ZIP").value == "a.json"
+    assert not _by_label(app.checkbox, _CONFIRM).value and not packages
+    _by_label(app.number_input, "Additional reports").set_value(1).run()
+    _by_label(app.checkbox, "Use the first ZIP for additional report 2").check().run()
+    assert not any(u.label == "Additional report 2 results" for u in app.file_uploader)
+    assert not any(c.label.startswith(_CONFIRM) for c in app.checkbox)
+    _by_label(app.toggle, "Find mapped tests in additional report 2").set_value(True).run()
+    assert not any(b.label.startswith("Choose member 2 ·") and not b.disabled for b in app.button)
+    _by_label(app.button, "Choose member 1 · Run 12 · Attempt 3 for additional").click().run()
+    assert not app.error and not app.exception
+    assert any("Report rows 2, 3 share the same ZIP" in w.value for w in app.warning)
+    assert _source_preview(app).index.tolist() == [f"report-{i}" for i in range(1, 5)]
+    rows, = [d.value for d in app.dataframe if {"Preview", "Mapped test"} <= set(d.value)]
+    header = rows.set_index("Mapped test").loc["csv_header"]
+    assert header["Result"] == "Unknown"
+    assert header["Attempt outcomes"] == "#1 Passed · #2 Failed · #3 Passed · #4 Passed"
+    assert not _by_label(app.checkbox, _CONFIRM).value and not packages
+    _by_label(app.checkbox, _CONFIRM).check().run()
+    download = packages[-1]
+    returned = load_ci_continuation(state.bundle, download().encode())
+    assert returned.previous_payload == baseline
+    assert returned.current_manifest.runs == [one, two, three, four]
+    assert "a.json" not in download() and "matrix.zip" not in download()
+    _upload(app, "Missing attempt results", "matrix.zip", archive(*reversed(members)))
+    assert _by_label(app.selectbox, "Missing attempt report in ZIP").value is None
+    assert not any(c.label.startswith(_CONFIRM) for c in app.checkbox)
+    with pytest.raises(DeferredExportUnavailable):
+        download()
+    assert record.read_bytes() == before
+
+
 def test_restore_multiple_missing_reports_with_one_preview_and_a_single_confirmation(
     guided, monkeypatch,
 ):

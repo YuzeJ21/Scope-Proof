@@ -1753,6 +1753,17 @@ parallel jobs in attempt 2, cite a distinct numbered GitHub job link for each.
 Use the same format for the new reports. The five-report limit includes the
 saved history. Use append mode for later reruns.
 
+When several reports share a ZIP, upload it once. Turn on **Find mapped
+tests in missing attempt ZIP**. For the selected requirement, inspect
+one-run JSON reports that cite a missing GitHub Actions attempt on this PR,
+commit and criteria revision. Check the saved test positions and any
+disagreements. **Choose member** selects only that report for the preview.
+For JUnit, select the file and supply its provenance separately.
+
+Set **Additional reports**, choose **Use the first ZIP for additional report
+2**, then select the next file. The preview flags shared archive bytes.
+Check the original jobs before treating reports as separate executions.
+
 Inspect each source, tested commit and mapping in the combined preview.
 Confirm once for the whole selection. A changed upload needs a new confirmation.
 The previous side of the new comparison is the exact saved current input.

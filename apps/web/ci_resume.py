@@ -291,6 +291,7 @@ def _append_rerun(
         bundle, key, discover=prepare_download is not None, recover=saved,
         later=not fill_gap and not parallel_to, parallel_to=parallel_to,
     )
+    archives.fill_gaps = fill_gap and inspected is None
     # Retain only matched uploads. A gap fill can shift every subsequent report row,
     # so compare ZIPs by run ID and let the combined manifest assign positions.
     baseline_sources: CheckedArchives | PendingSources = PendingSources()
@@ -315,10 +316,22 @@ def _append_rerun(
                     f"Report 1 is the first upload above. Add {extra} more in the same format. "
                     "Check all sources and mappings together before confirming."
                 )
+            first_zip = uploads[-1][1] if label in archives.multi_report_zips else None
             for index in range(2, extra + 2):
+                report_key = f"{key}_report_{index}"
+                reuse = False
+                if first_zip is not None:
+                    digest = sha256(first_zip).hexdigest()
+                    reuse = st.checkbox(
+                        f"Use the first ZIP for additional report {index}",
+                        key=f"{report_key}_reuse_{digest}", on_change=invalidate_note_evidence,
+                        help="Choose a separate report. Verify each source and attempt.",
+                    )
+                    if reuse:
+                        report_key += f"_from_first_{digest}"
                 item = read_attempt(
-                    f"Additional report {index}", f"{key}_report_{index}",
-                    uploads, archives, bundle,
+                    f"Additional report {index}", report_key, uploads, archives, bundle,
+                    reuse_zip=first_zip if reuse else None,
                 )
                 if item is None:
                     return None, baseline_sources

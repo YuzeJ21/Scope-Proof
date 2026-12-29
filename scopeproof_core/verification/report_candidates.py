@@ -8,7 +8,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from scopeproof_core.importers.ci_artifact import iter_ci_reports
 from scopeproof_core.importers.ci_attempt import ParsedCIAttempt
-from scopeproof_core.reviews.ci_status import MAX_TESTS_PER_CRITERION, CIStatusManifest
+from scopeproof_core.reviews.ci_history import missing_actions_attempts
+from scopeproof_core.reviews.ci_preparation import github_attempt_link, github_numbered_job_link
+from scopeproof_core.reviews.ci_status import (
+    MAX_TESTS_PER_CRITERION,
+    CIStatusManifest,
+    github_actions_identity,
+    project_ci_statuses,
+)
 
 _Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 _MemberNumber = Annotated[int, Field(gt=0, le=32)]
@@ -139,6 +146,74 @@ def _detail(
         previous_conflicts=_conflicts([r.previous for r in reports]),
         current_conflicts=_conflicts([r.current for r in reports]),
     )
+
+
+class MissingReportChoice(_Entry):
+    """Positions refer only to the saved requirement. Member identity is local to this ZIP."""
+
+    member: _MemberNumber
+    run: str = Field(pattern=r"^[1-9][0-9]{0,18}$")
+    attempt: int = Field(gt=0, le=999999)
+    job: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$")] | None
+    unreported: tuple[_Position, ...]
+    disputed: tuple[_Position, ...]
+    skipped: tuple[_Position, ...]
+    failed: tuple[_Position, ...]
+    stale: tuple[_Position, ...]
+    opposes_pass: tuple[_Position, ...]
+    skip_only: tuple[_Position, ...]
+
+
+def missing_report_choices(
+    archive: ReportArchive, saved: CIStatusManifest, head: str, cid: str,
+) -> tuple[MissingReportChoice, ...]:
+    """Only explicit Actions citations in a saved gap may offer a direct member choice."""
+    gaps = missing_actions_attempts(saved, head)
+    if not gaps or not saved.expected_tests.get(cid):
+        return ()
+    status, = project_ci_statuses([cid], head, saved)
+    choices = []
+    detail = archive.detail(cid, head, saved, None)
+    for row, (_, report) in zip(detail.reports, archive.parsed, strict=True):
+        matches = row.current
+        if (
+            not report or not matches or report.format != "manifest" or row.same_bytes_as
+            or not report.source_url or any(report.run_id == r.run_id for r in saved.runs)
+        ):
+            continue
+        link = report.source_url
+        job = github_numbered_job_link(link, saved.repository)
+        source = job[:2] if job else github_attempt_link(link, saved.repository)
+        if not source or not github_actions_identity(
+            link, include_subpaths=True, run_id=report.run_id,
+        ):
+            continue
+        run, number = source
+        if not any(g.run_id == run and g.first <= number <= g.last for g in gaps):
+            continue
+        executed = set(matches.failed + matches.passed)
+        if not executed and not matches.skipped:
+            continue
+        by_reason: dict[str, list[int]] = {}
+        for pos, test in enumerate(status.tests, 1):
+            if pos not in executed:
+                continue
+            reason = test.status
+            if test.status == "unknown":
+                reason = "disputed" if test.run_ids else "unreported"
+            elif test.status == "passed" and pos not in matches.failed:
+                continue
+            by_reason.setdefault(reason, []).append(pos)
+        choices.append(MissingReportChoice(
+            member=row.member, run=run, attempt=number, job=job[2] if job else None,
+            unreported=tuple(by_reason.get("unreported", ())),
+            disputed=tuple(by_reason.get("disputed", ())),
+            skipped=tuple(by_reason.get("skipped", ())), failed=tuple(by_reason.get("failed", ())),
+            stale=tuple(by_reason.get("stale", ())),
+            opposes_pass=tuple(by_reason.get("passed", ())),
+            skip_only=matches.skipped,
+        ))
+    return tuple(sorted(choices, key=lambda item: (item.run, item.attempt, item.member)))
 
 
 class MappingHits(_Entry):

@@ -7,7 +7,7 @@ from scopeproof_core.verification.report_candidates import ReportCandidates, Rep
 
 def render_scan(
     scan: ReportScan, *, focus: str, key: str, label: str = "Inspect ZIP members for",
-) -> None:
+) -> str:
     st.caption(scan.guidance)
 
     def numbers(values: tuple[int, ...]) -> str:
@@ -50,6 +50,7 @@ def render_scan(
                 + numbers(hits.opposes_original) + ". Inspect both sources."
             )
     render_candidates(detail)
+    return focus
 
 
 def render_candidates(view: ReportCandidates) -> None:

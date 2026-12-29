@@ -92,7 +92,11 @@ from scopeproof_core.reviews.ci_status import (
 )
 from scopeproof_core.reviews.junit_suggestions import review_suggestions
 from scopeproof_core.schemas.models import Review, ReviewBundle
-from scopeproof_core.verification.report_candidates import scan_reports
+from scopeproof_core.verification.report_candidates import (
+    ReportArchive,
+    missing_report_choices,
+    scan_parsed,
+)
 
 _EXPIRED = "Prepared results expired. Confirm the current files and mappings again."
 
@@ -116,6 +120,9 @@ class ArchiveReview:
     saved_job_ids: frozenset[str] = frozenset()
     recovery_manifest: CIStatusManifest | None = field(default=None, repr=False)
     recovery_job: int | None = None
+    fill_gaps: bool = False
+    multi_report_zips: set[str] = field(default_factory=set)
+    search: ReportArchive | None = field(default=None, repr=False)
 
     def conflicts_with_skip(self, run: CIStatusRun) -> bool:
         """Only a fresh inspection of this exact source can dispute a new execution claim."""
@@ -449,10 +456,10 @@ ReportSelection = tuple[SuppliedAttempt | None, ParsedCIAttempt, str]
 
 def read_attempt(
     label: str, key: str, uploads: list[tuple[BytesIO, bytes]], archives: ArchiveReview,
-    bundle: ReviewBundle, *, initial: bool = False,
+    bundle: ReviewBundle, *, initial: bool = False, reuse_zip: bytes | None = None,
 ) -> ReportSelection | None:
     """Keep parsed JUnit tests editable while the reviewer corrects their provenance."""
-    selected = _read_report(label, key, uploads, archives, bundle.review)
+    selected = _read_report(label, key, uploads, archives, bundle.review, reuse_zip=reuse_zip)
     if selected is None:
         return None
     raw, preview, identity = selected
@@ -547,11 +554,56 @@ def _copy_inspected_source(
         })
 
 
+def _offer_missing_reports(
+    search: ReportArchive, saved: CIStatusManifest, head: str, focus: str,
+    archives: ArchiveReview, label: str, selector: str, expected: str,
+) -> None:
+    choices = missing_report_choices(search, saved, head, focus)
+    if not choices:
+        st.caption(
+            "No distinct mapped JSON report cites a missing Actions attempt for this check. "
+            "For JUnit, choose the file manually and verify the original job."
+        )
+        return
+    st.caption(
+        f"{focus} · Possible matches for missing attempts. Positions use the saved mapping. "
+        "A file choice changes the preview only. Check the source and tested commit."
+    )
+    for choice in choices:
+        name, report = search.parsed[choice.member - 1]
+        if report is None:
+            continue
+        title = f"Choose member {choice.member} · Run {choice.run} · Attempt {choice.attempt}"
+        if choice.job:
+            title += f" · Job {choice.job}"
+        reasons = [
+            f"{reason} " + ", ".join(map(str, positions))
+            for reason, positions in (
+                ("No saved result at", choice.unreported), ("Saved conflict at", choice.disputed),
+                ("Saved skip at", choice.skipped), ("Saved failure at", choice.failed),
+                ("Other commit at", choice.stale), ("Opposes saved pass at", choice.opposes_pass),
+                ("Only skips in this file at", choice.skip_only),
+            ) if positions
+        ]
+        st.text(f"{name} · " + (" · ".join(reasons) or "Mapped test reported"))
+        if st.button(
+            f"{title} for {label.lower()}", key=f"{selector}_choose_{focus}_{choice.member}",
+            disabled=(
+                st.session_state.get(selector) == name
+                or any(item.run_id == report.run_id for item in archives.selected)
+                or bool(expected and expected.removeprefix("sha256:") != search.digest)
+            ),
+            on_click=invalidate_note_evidence,
+        ):
+            # Use the ordinary picker and its full binding, source checks and confirmation.
+            st.session_state[selector] = name
+
+
 def _read_report(
     label: str, key: str, uploads: list[tuple[BytesIO, bytes]], archives: ArchiveReview,
-    review: Review,
+    review: Review, *, reuse_zip: bytes | None = None,
 ) -> ReportSelection | None:
-    uploaded = st.file_uploader(
+    uploaded = None if reuse_zip is not None else st.file_uploader(
         f"{label} results", type=["xml", "json", "zip"], key=key,
         on_change=invalidate_note_evidence,
         max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20,
@@ -559,7 +611,9 @@ def _read_report(
     )
     # Keep the expected digest mounted before inspecting the replacement file.
     # A new ZIP must get a fresh member choice, not silently drop the prior check.
-    zipped = uploaded is not None and uploaded.name.lower().endswith(".zip")
+    zipped = reuse_zip is not None or (
+        uploaded is not None and uploaded.name.lower().endswith(".zip")
+    )
     expected = ""
     if zipped or st.session_state.get(f"{key}_expected_zip"):
         fingerprints_panel = st.expander(f"{label} ZIP and report fingerprints")
@@ -568,13 +622,16 @@ def _read_report(
             on_change=invalidate_note_evidence,
             max_chars=80, help="Paste the digest from the original artifact record.",
         ).strip().lower()
-    if uploaded is None:
+    if reuse_zip is not None:
+        original = reuse_zip
+    elif uploaded is not None:
+        original = uploaded.getvalue()
+        uploads.append((uploaded, original))
+    else:
         return None
     if expected and not zipped:
         st.info(f"Attach the {label.lower()} ZIP or clear its expected digest to use a plain file.")
         return None
-    original = uploaded.getvalue()
-    uploads.append((uploaded, original))
     payload = original
     identity = ""
     digest = member = None
@@ -586,6 +643,8 @@ def _read_report(
         fingerprints_panel.text(f"ZIP SHA-256 · {digest}")
         archives.zip_sizes[digest] = len(payload)
         archives.zip_by_label[label] = digest
+        if len(archive.members) > 1:
+            archives.multi_report_zips.add(label)
         selection_scope = digest
         selector = f"{key}_member_{digest}"
         if len(archive.members) > 1 and any(
@@ -616,11 +675,21 @@ def _read_report(
                 help="Check report contents locally without selecting a file or importing results.",
             )
         ):
-            scan = scan_reports(payload, tuple(saved.expected_tests), review.head_sha, saved)
-            render_scan(
-                scan, focus=next(iter(saved.expected_tests)), key=f"{selector}_requirement",
+            if archives.search is None or archives.search.digest != digest:
+                archives.search = ReportArchive.read(payload)
+            scan = scan_parsed(
+                archives.search, tuple(saved.expected_tests), review.head_sha, saved,
+            )
+            first_hit = next((c for c in scan.checks if c.current.members), scan.checks[0])
+            focus = render_scan(
+                scan, focus=first_hit.criterion_id, key=f"{selector}_requirement",
                 label=f"Requirement to locate in {label.lower()} ZIP",
             )
+            if archives.fill_gaps:
+                _offer_missing_reports(
+                    archives.search, saved, review.head_sha, focus,
+                    archives, label, selector, expected,
+                )
         member = st.selectbox(
             f"{label} report in ZIP", archive.members, index=None,
             placeholder="Choose one report for this attempt",

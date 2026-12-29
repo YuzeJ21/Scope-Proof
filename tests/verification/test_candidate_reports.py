@@ -42,6 +42,47 @@ def triage_reports(manifest):
     )
 
 
+def test_missing_attempt_choices_follow_saved_mappings_and_exact_actions_sources():
+    from scopeproof_core.reviews.ci_status import load_ci_status_manifest
+    from scopeproof_core.verification.report_candidates import ReportArchive, missing_report_choices
+
+    _, files = offline_inputs()
+    data = json.loads(files[-1])
+    url = f"https://github.com/{data['repository']}/actions/runs/12/attempts/"
+    tests = ["absent", "flaky", "skipped", "failed", "passed", "not_in_zip"]
+    data["expected_tests"] = {"AC-01": tests}
+    first = dict(data["runs"][0], run_id="start", source_url=url + "1",
+                 outcomes={"flaky": "passed", "skipped": "skipped", "failed": "failed"})
+    last = dict(first, run_id="end", source_url=url + "4",
+                outcomes={"flaky": "failed", "passed": "passed"})
+    saved = load_ci_status_manifest(json.dumps(dict(data, runs=[first, last])).encode())
+    head = first["head_sha"]
+
+    def row(link, sha=head, pr=data["pr_number"], outcome="failed"):
+        run = dict(first, run_id="proposed", source_url=link, head_sha=sha,
+                   outcomes={k: outcome for k in tests[:-1]})
+        return json.dumps(dict(data, runs=[run], pr_number=pr)).encode()
+
+    zip_file = archive(
+        ("private.json", row(url + "2/job/456")),
+        ("skipped.json", row(url + "3", outcome="skipped")),
+        ("old.json", row(url + "1")), ("late.json", row(url + "5")),
+        ("other.json", row(url.replace("/12/", "/13/") + "2")),
+        ("sha.json", row(url + "2", sha="a" * 40)),
+        ("pr.json", row(url + "3", pr=data["pr_number"] + 1)),
+        ("copy.json", row(url + "2/job/456")), ("malformed.xml", b"<x"),
+    )
+    index = missing_report_choices(ReportArchive.read(zip_file), saved, head, "AC-01")
+    assert [m.member for m in index] == [1, 2]
+    job, skipped = index
+    assert (job.run, job.attempt, job.job) == ("12", 2, "456")
+    assert job.unreported == (1,) and job.disputed == (2,)
+    assert job.skipped == (3,) and job.failed == (4,) and job.opposes_pass == (5,)
+    assert job.skip_only == () and skipped.skip_only == (1, 2, 3, 4, 5)
+    assert not skipped.opposes_pass and not skipped.unreported
+    assert all(s not in job.model_dump_json() for s in ("private", "flaky", "github.com"))
+
+
 def mixed_workbook():
     from scopeproof_core.importers.ci_attempt import parse_ci_attempt
     from scopeproof_core.verification.session import export_session, read_sheet
