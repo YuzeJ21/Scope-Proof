@@ -160,6 +160,8 @@ of the same PR even when only test mappings changed. Inspect accepted targets
 separately or open blank affected checks on an undecided target. For split
 or combined requirements, link earlier decisions to rewritten open checks
 explicitly. Preserve those links when reissuing missing checks from the plan.
+After decisions, compare the original ZIP and plan with current answers.
+Group outstanding checks by earlier decision without reviving the old plan.
 After a public PR check, use a stale build as history and start fresh checks on a
 selected saved target that matches the observed head and base.
 

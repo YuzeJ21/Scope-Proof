@@ -1575,6 +1575,11 @@ def _handoff(args: argparse.Namespace) -> int:
     if args.from_ci and not args.plan_checks:
         raise ValueError("Use --from-ci only with --plan-checks.")
     tracking = args.track_worksheets is not None or args.from_assignment is not None
+    if args.trace_reassessment is not None and args.track_worksheets is None:
+        raise ValueError("Compare --trace-reassessment with the original --track-worksheets ZIP.")
+    trace_plan = _read_bounded_regular_file(
+        Path(args.trace_reassessment), max_bytes=MAX_PLAN_BYTES, label="Reassessment plan",
+    ) if args.trace_reassessment is not None else None
     if args.compare_progress is not None and args.track_worksheets is None:
         raise ValueError("Use --compare-progress with --track-worksheets and the original ZIP.")
     prior_progress = _read_bounded_regular_file(
@@ -1708,6 +1713,7 @@ def _handoff(args: argparse.Namespace) -> int:
         if args.track_worksheets is not None:
             progress = assignment_progress(
                 sources, args.reviewer, issued, sheets, manifests=return_uploads, reruns=proposals,
+                reassessment_plan=trace_plan,
             )
             report = (
                 compare_progress(progress, prior_progress) if prior_progress is not None
@@ -3149,6 +3155,10 @@ def _parser() -> argparse.ArgumentParser:
     handoff.add_argument(
         "--resume-unfinished", action="store_true",
         help="With --from-assignment, include private incomplete drafts in a working return ZIP.",
+    )
+    handoff.add_argument(
+        "--trace-reassessment", metavar="PLAN.json",
+        help="With --track-worksheets, group assigned checks by earlier decision. Read only.",
     )
     handoff.add_argument(
         "--compare-progress", metavar="FILE",

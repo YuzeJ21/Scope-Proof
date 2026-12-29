@@ -2647,3 +2647,39 @@ def test_choose_rewrites_from_a_removed_requirement_and_expire_old_selection(mon
     with pytest.raises(DeferredExportUnavailable):
         reader()
     assert all(store.load(k) == v for k, v in records.items())
+
+
+def test_review_a_split_after_a_decision_and_open_the_unanswered_target(monkeypatch):
+    from tests.verification.test_assignment_progress import split_progress
+
+    store = JsonReviewStore(default_local_review_directory())
+    records, plan, issued, answer = split_progress(store)
+    receipts = _capture_downloads(monkeypatch, "Download assignment progress")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(records)).run()
+    app.toggle(key="track_worksheets").set_value(True).run()
+    app.file_uploader(key="issued_worksheets").set_value(("i.zip", issued, "application/zip")).run()
+    app.text_input(key="handoff_reviewer").set_value("QA").run()
+    app.file_uploader(key="handoff_sheets").set_value([
+        ("a.json", answer, "application/json"),
+    ]).run()
+    raw = plan.model_dump_json().encode()
+    app.file_uploader(key="trace_reassessment").set_value(("p.json", raw, "application/json")).run()
+    assert not app.exception
+    grid, = [d.value for d in app.dataframe if "Earlier decision" in d.value]
+    assert grid["Target check"].tolist() == ["AC-03", "AC-04"]
+    assert grid["Returned work"].tolist() == ["Observation supplied", "Missing"]
+    assert grid["Current decision"].tolist() == ["accepted exception", "—"]
+    assert not any("Private new rationale" in t.value for t in app.text)
+    app.toggle(key="progress_history").set_value(True).run()
+    reader = receipts[-1]
+    assert json.loads(reader())["reassessment"]["plan_sha256"] == plan.preview_sha256
+    app.file_uploader(key="trace_reassessment").set_value(None).run()
+    assert not any("Earlier decision" in d.value for d in app.dataframe)
+    with pytest.raises(DeferredExportUnavailable):
+        reader()
+    app.file_uploader(key="trace_reassessment").set_value(("p.json", raw, "application/json")).run()
+    next(b for b in app.button if b.label == "Inspect linked target").click().run()
+    assert not app.exception and app.session_state["reopened_review_id"] == "split"
+    assert app.session_state["selected_criterion"] == "AC-04"
+    assert all(store.load(k) == v for k, v in records.items())

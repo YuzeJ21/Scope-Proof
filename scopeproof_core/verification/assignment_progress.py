@@ -15,6 +15,7 @@ from scopeproof_core.schemas.models import (
 )
 from scopeproof_core.storage.discovery import DISCOVERY_PAGE_SIZE
 from scopeproof_core.storage.json_store import JsonReviewStore
+from scopeproof_core.verification.reassessment_trace import ReassessmentTrace, trace_reassessment
 from scopeproof_core.verification.session import (
     ObservationDraft,
     VerificationSheet,
@@ -93,6 +94,7 @@ class TrackedCheck(_Row):
 
 
 class AssignmentProgress(_Row):
+    reassessment: ReassessmentTrace | None = Field(default=None, exclude_if=lambda v: v is None)
     reruns: WorkbookReruns | None = Field(default=None, exclude_if=lambda v: v is None)
     format: Literal["scopeproof-assignment-progress-v1"] = "scopeproof-assignment-progress-v1"
     guidance: str = (
@@ -272,6 +274,7 @@ def _track_reruns(
 def assignment_progress(
     sources: Mapping[str, ReviewState], reviewer: str, issued: bytes, files: Sequence[bytes],
     *, manifests: Sequence[bytes] = (), reruns: Sequence[bytes] = (),
+    reassessment_plan: bytes | None = None,
 ) -> AssignmentProgress:
     if not 1 <= len(sources) <= DISCOVERY_PAGE_SIZE or len(files) > DISCOVERY_PAGE_SIZE:
         raise ValueError("Choose up to ten saved records and ten returns.")
@@ -313,6 +316,8 @@ def assignment_progress(
         comparison = compare_workbook_reruns(book, workbook_inputs(book, manifests), reruns)
         checks = _track_reruns(book, sources, checks, comparison)
     return AssignmentProgress(
+        reassessment=trace_reassessment(sources, reviewer, reassessment_plan, issued, book)
+        if reassessment_plan is not None else None,
         reruns=comparison,
         issued_sha256=sha256(issued).hexdigest(), checks=tuple(checks),
         saved_fingerprints={k: JsonReviewStore.state_fingerprint(sources[k]) for k in statuses},

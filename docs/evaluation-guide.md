@@ -538,6 +538,15 @@ staging the return or reissuing a stale plan.
 scopeproof handoff REVIEW_A REVIEW_B --reviewer QA --track-worksheets issued.zip --received returns.zip
 ```
 
+For a reassessment, also select the original baseline reviews and supply
+the plan under **Trace earlier decisions with the reassessment plan**. In
+the command above, add `--trace-reassessment plan.json`. The comparison
+groups assigned checks by earlier decision, including reviewer links for
+splits and merges. A reused ID can have different wording. Open a missing
+check or inspect its baseline separately. The grouping is a reference only.
+It cannot reopen a stale plan for reissue or establish that someone verified
+a requirement. Use the same plan on both sides of a progress comparison.
+
 To check a new CI report alongside these responses, choose **Compare CI
 reruns with assignments**. Supply the original manifests or saved comparisons
 and one proposed report per affected worksheet. In the command above add

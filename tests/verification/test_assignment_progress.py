@@ -580,3 +580,114 @@ def test_changed_or_missing_proposal_cannot_be_mistaken_for_a_resolved_conflict(
     assert "CI comparison no longer supplied" in omitted.reasons
     assert not compare_progress(earlier, raw).changes
     assert not any(t in raw for t in (b"private_shared", b"Private original", b"private-job"))
+
+
+def split_progress(store):
+    from tests.verification.test_sheet_pack import split_requirements
+
+    records = split_requirements(store)
+    plan = sheet_plan(
+        records, "QA", [], reassessments=[("baseline", "split")],
+        recheck_links=[("split", "AC-01", "AC-03"), ("split", "AC-01", "AC-04")],
+    )
+    issued = plan.archive(plan.preview_sha256)
+    first = json.loads(filled_sheet(plan.sheets[0].sheet.export()))
+    first["checks"].pop()
+    records["split"] = append_resolution(records["split"], ResolutionEvent(
+        criterion_id="AC-03", decision=HumanDecision.ACCEPTED_EXCEPTION,
+        comment="Private new rationale", reviewer="Second reviewer",
+    ))
+    store.save(records["split"])
+    return records, plan, issued, json.dumps(first).encode()
+
+
+def test_trace_a_split_decision_across_returns_without_reviving_the_plan(tmp_path, capsys):
+    store = JsonReviewStore(tmp_path / "records")
+    states, plan, issued, response = split_progress(store)
+    receipt = plan.model_dump_json().encode()
+    with pytest.raises(ValueError, match="unchanged saved reviews"):
+        compare_sheet_plan(states, "QA", receipt, [response])
+    sources = [tmp_path / f"input{i}" for i in range(3)]
+    for path, payload in zip(sources, (issued, response, receipt), strict=True):
+        path.write_bytes(payload)
+    archive, answer, reference = map(str, sources)
+    args = ["handoff", "split", "baseline", "--storage-dir", str(store.directory),
+            "--reviewer", "QA", "--track-worksheets", archive, "--trace-reassessment", reference]
+    assert main([*args, "--received", answer]) == 0
+    raw = capsys.readouterr().out
+    assert all(s not in raw for s in (
+        "Private reviewer", "Private new rationale", "Second reviewer", "Invoice totals",
+        "Observed a missing header", "Private author", "sales tax",
+    ))
+    report = json.loads(raw)
+    trace = report["reassessment"]
+    assert trace["plan_sha256"] == plan.preview_sha256
+    group, = trace["decisions"]
+    assert group["baseline"] == "baseline" and group["target"] == "split"
+    assert group["criterion_id"] == "AC-01" and group["decision"] == "accepted_exception"
+    assert group["targets"] == {"AC-03": "Reviewer link", "AC-04": "Reviewer link"}
+    first, second = report["checks"]
+    assert first["decision"] == "accepted_exception" and first["response"] == "Observation supplied"
+    assert second["decision"] is None and second["response"] == "Missing"
+    prior = tmp_path / "before.json"
+    prior.write_text(raw)
+    assert main([*args, "--compare-progress", str(prior)]) == 0
+    delta, = json.loads(capsys.readouterr().out)["changes"]
+    assert delta["criterion_id"] == "AC-03" and delta["current"]["response"] == "Missing"
+    assert all(store.load(key) == state for key, state in states.items())
+
+
+def test_trace_rejects_a_different_assignment_changed_baseline_or_stale_definition(tmp_path):
+    from scopeproof_core.verification.assignment_progress import assignment_progress
+
+    store = JsonReviewStore(tmp_path)
+    states, plan, issued, response = split_progress(store)
+    raw = plan.model_dump_json().encode()
+    current = sheet_plan(states, "QA", [("split", "AC-04")])
+    other = current.archive(current.preview_sha256)
+    edited = raw.replace(b'"baseline_id":"AC-01"', b'"baseline_id":"AC-99"')
+    assert edited != raw
+    for sources, data, receipt in (
+        (states, issued, edited), (states, other, raw),
+        ({"split": states["split"]}, issued, raw),
+        (dict(states, split=store.load("changed")), issued, raw),
+    ):
+        with pytest.raises(ValueError):
+            assignment_progress(sources, "QA", data, [response], reassessment_plan=receipt)
+    states["baseline"].review.tool_version = states["baseline"].bundle.review.tool_version = "new"
+    with pytest.raises(ValueError):
+        assignment_progress(states, "QA", issued, [response], reassessment_plan=raw)
+
+
+def test_trace_distinguishes_unassigned_decisions_and_moved_or_reused_ids(tmp_path):
+    from scopeproof_core.verification.assignment_changes import compare_progress
+    from scopeproof_core.verification.assignment_progress import assignment_progress
+    from tests.verification.test_sheet_pack import moved_requirement, reassessment_builds
+
+    store = JsonReviewStore(tmp_path)
+    states, ids, _ = reassessment_builds(store)
+    records = dict(zip(ids, states, strict=True))
+    a, b, c, d = ids
+    plan = sheet_plan(
+        records, "QA", [(b, "AC-02"), (d, "AC-01")], reassessments=[(a, b), (c, d)],
+    )
+    issued = plan.archive(plan.preview_sha256)
+    result = assignment_progress(
+        records, "QA", issued, [], reassessment_plan=plan.model_dump_json().encode(),
+    )
+    rows = {(r.target, r.criterion_id): r.targets for r in result.reassessment.decisions}
+    assert rows[b, "AC-01"] == {} and rows[b, "AC-02"] == {"AC-02": "Same ID"}
+    assert rows[d, "AC-01"] == {"AC-01": "Reused ID"}
+    without = assignment_progress(records, "QA", issued, [])
+    with pytest.raises(ValueError):
+        compare_progress(result, without.model_dump_json().encode())
+    pair = moved_requirement(JsonReviewStore(tmp_path / "another"))
+    plan = sheet_plan(
+        pair, "QA", [("changed", "AC-02")], reassessments=[("baseline", "changed")],
+    )
+    result = assignment_progress(
+        pair, "QA", plan.archive(plan.preview_sha256), [],
+        reassessment_plan=plan.model_dump_json().encode(),
+    )
+    lead, = result.reassessment.decisions
+    assert lead.targets == {"AC-02": "Same wording"}

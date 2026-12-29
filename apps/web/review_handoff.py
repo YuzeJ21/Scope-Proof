@@ -2711,6 +2711,47 @@ def _progress_history(
     return None
 
 
+def _trace_decisions(progress: AssignmentProgress) -> InboxTarget | None:
+    trace = progress.reassessment
+    if trace is None:
+        return None
+    st.markdown("**Follow earlier decisions across the returned checks**")
+    st.caption(trace.guidance)
+    statuses = {(c.review_id, c.criterion_id): c for c in progress.checks}
+    rows, options = [], {}
+    for group in trace.decisions:
+        baseline = f"{group.baseline} · {group.criterion_id}"
+        origin = f"{baseline} · {group.decision.value.replace('_', ' ')}"
+        for cid, relation in group.targets.items():
+            item = statuses[group.target, cid]
+            rows.append({
+                "Earlier decision": origin, "Target": group.target, "Target check": cid,
+                "Link": relation, "Returned work": item.response, "Current check": item.current,
+                "Current decision": item.decision.value.replace("_", " ") if item.decision else "—",
+                "Files": ", ".join(map(str, item.files)) or "—",
+                "CI follow-up": item.rerun.label() if item.rerun else "—",
+            })
+            label = f"{baseline} → {group.target} · {cid} · {item.response} · {item.current}"
+            options[label] = (group, item)
+        if not group.targets:
+            st.warning(f"{origin} · No assigned check linked in {group.target}")
+    if not rows:
+        return None
+    st.dataframe(rows, hide_index=True)
+    ordered = sorted(options, key=lambda label: (
+        options[label][1].current not in {"Open", "Restore CI inputs"},
+        options[label][1].response not in {"Missing", "Blank", "Incomplete"},
+    ))
+    token = sha256(progress.model_dump_json().encode()).hexdigest()
+    selected = st.selectbox("Earlier decision and linked check", ordered, key=f"link_{token}")
+    group, item = options[selected]
+    if st.button("Inspect linked target", key=f"target_{token}_{selected}"):
+        return InboxTarget(group.target, item.criterion_id)
+    if st.button("Inspect earlier decision", key=f"before_{token}_{selected}"):
+        return InboxTarget(group.baseline, group.criterion_id)
+    return None
+
+
 def _track_assignments(
     store: JsonReviewStore, expected: dict[str, str],
     sources: dict[str, ReviewState], reviewer: str, issued: bytes, payloads: tuple[bytes, ...],
@@ -2738,11 +2779,21 @@ def _track_assignments(
             raise ValueError("Choose up to one proposed report per review.")
         for uploads in (originals, proposals):
             check_upload_sizes([f.size for f in uploads], len(sources))
+    reference = st.file_uploader(
+        "Trace earlier decisions with the reassessment plan", type=["json"],
+        key="trace_reassessment", max_upload_size=1,
+        help="Optional. Keep the original baselines selected. The plan is for inspection only.",
+    )
+    if reference is not None and reference.size > MAX_PLAN_BYTES:
+        raise ValueError("Choose a reassessment plan up to 1 MiB.")
     progress = assignment_progress(
         sources, reviewer, issued, payloads,
         manifests=[f.getvalue() for f in originals], reruns=[f.getvalue() for f in proposals],
+        reassessment_plan=reference.getvalue() if reference is not None else None,
     )
     st.caption(progress.guidance)
+    if request := _trace_decisions(progress):
+        return request
     open_checks = [r for r in progress.checks if r.current in ("Open", "Restore CI inputs")]
     missing = sum(r.response == "Missing" for r in open_checks)
     incomplete = sum(r.response in ("Blank", "Incomplete") for r in open_checks)

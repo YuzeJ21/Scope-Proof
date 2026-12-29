@@ -141,6 +141,7 @@ def compare_progress(current: AssignmentProgress, raw: bytes) -> ProgressChanges
         earlier = AssignmentProgress.model_validate_json(raw)
         if (
             earlier.issued_sha256 != current.issued_sha256
+            or earlier.reassessment != current.reassessment
             or earlier.saved_fingerprints.keys() != current.saved_fingerprints.keys()
             or json.loads(raw) != json.loads(earlier.model_dump_json())
         ):
