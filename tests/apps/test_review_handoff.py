@@ -959,6 +959,86 @@ def test_recover_attempt_from_inbox_and_cancel_without_reuploading(monkeypatch, 
     assert record.read_bytes() == before and app.session_state["review_state"] == state
 
 
+@pytest.mark.parametrize("rerun", [False, True])
+def test_continue_ci_inspection_after_a_decision_without_changing_reports(monkeypatch, rerun):
+    from scopeproof_core.schemas.models import HumanDecision
+    from tests.apps.test_ci_preparation import _CONFIRM, _by_label, _upload
+    from tests.ci_comparison_fixture import ci_comparison_inputs
+    from tests.storage.test_ci_queue import queue_inputs
+
+    state, _, _, previous, current = ci_comparison_inputs()
+    other, reports = queue_inputs()
+    store = JsonReviewStore(default_local_review_directory())
+    path = store.save(state)
+    unrelated = store.save(other[1])
+    before = path.read_bytes(), unrelated.read_bytes()
+    files = _capture_downloads(monkeypatch, "Download CI comparison file")
+    app = load_details(new_app())
+    key = state.review.review_id
+    app.multiselect(key="handoff_ids").set_value([key, other[1].review.review_id]).run()
+    app.toggle(key="batch_ci_review").set_value(True).run()
+    if rerun:
+        baseline = json.loads(previous)
+        baseline["runs"] = baseline["runs"][-1:]
+        previous = json.dumps(baseline).encode()
+    inputs = [previous] if rerun else [previous, current]
+    app.file_uploader(key="triage_ci_inputs").set_value([
+        (f"{i}.json", data, "application/json") for i, data in enumerate([*inputs, reports[0]])
+    ]).run()
+    if not rerun:
+        _by_label(app.selectbox, "Current report for review 1").select(2).run()
+    _by_label(app.button, "Inspect review 1 · AC-01").click().run()
+    assert not app.exception and app.session_state["handoff_inspection"].manifests == tuple(inputs)
+    if rerun:
+        _by_label(app.toggle, "Recover attempts from this inbox report").set_value(True).run()
+        payload = json.loads(previous)
+        payload["runs"] = [{
+            "run_id": "follow-up", "head_sha": state.review.head_sha,
+            "source_url": "https://ci.example.org/follow-up",
+            "outcomes": {"category_filter": "passed"},
+        }]
+        _upload(app, "New rerun results", "follow.json", json.dumps(payload).encode())
+        _by_label(app.checkbox, _CONFIRM).check().run()
+    issued = files[-1]
+    comparison = issued()
+    assert "second_private" not in comparison
+    app.selectbox(key="resolution_decision").set_value(HumanDecision.CHANGE_REQUIRED).run()
+    app.text_area(key="resolution_note").set_value("Investigate the filter result.").run()
+    assert path.read_bytes() == before[0]
+    with pytest.raises(DeferredExportUnavailable):
+        issued()
+    if rerun:
+        assert any("Conflicting" in str(d.value) for d in app.dataframe)
+    assert not any(b.label.startswith("Next undecided CI check") and not b.disabled
+                   for b in app.button)
+    app.button(key="save_resolution").click().run()
+    assert not app.exception and len(store.load(key).resolution_events) == 1
+    assert "handoff_inspection" in app.session_state
+    assert app.session_state["handoff_inspection"].manifests == tuple(inputs)
+    assert files[-1]() == comparison
+    if rerun:
+        assert _by_label(app.checkbox, _CONFIRM).value
+    _by_label(app.button, "Next undecided CI check · AC-02").click().run()
+    assert not app.exception and app.selectbox(key="selected_criterion").value == "AC-02"
+    if not rerun:
+        assert _by_label(app.selectbox, "Inspect CI criterion").value == "AC-02"
+    assert files[-1]() == comparison and unrelated.read_bytes() == before[1]
+    assert not store.load(key).review.final_acceptance
+    app.selectbox(key="resolution_decision").set_value(HumanDecision.CHANGE_REQUIRED).run()
+    app.text_area(key="resolution_note").set_value("Request an entitlement check.").run()
+    app.button(key="save_resolution").click().run()
+    assert not app.exception
+    recorded = store.load(key)
+    assert [e.criterion_id for e in recorded.resolution_events] == ["AC-01", "AC-02"]
+    assert not recorded.review.final_acceptance and "second_private" not in path.read_text()
+    latest = files[-1]
+    assert latest() == comparison
+    app.text_input(key="decision_reviewer").set_value("Different reviewer").run()
+    assert "handoff_inspection" not in app.session_state
+    with pytest.raises(DeferredExportUnavailable):
+        latest()
+
+
 @pytest.mark.parametrize("saved", [False, True])
 def test_inspect_prior_acceptance_from_batch_ci_without_attaching_other_reports(monkeypatch, saved):
     from hashlib import sha256

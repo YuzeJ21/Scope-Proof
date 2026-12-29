@@ -235,7 +235,8 @@ def render_criterion_ci_status(
         if inspection:
             restored = inspection.manifests
             receipt = "inbox_" + hashlib.sha256(json.dumps([
-                inspection.fingerprint, inspection.reviewer, inspection.lookup_id,
+                inspection.opened_fingerprint or inspection.fingerprint,
+                inspection.reviewer, inspection.lookup_id,
                 *[hashlib.sha256(raw).hexdigest() for raw in restored],
             ]).encode()).hexdigest()
             widget_suffix = f"{widget_suffix}_{receipt}_{inspection.criterion_id}"
@@ -506,12 +507,14 @@ def render_criterion_ci_status(
                     for item in attempts
                 ], hide_index=True)
         by_criterion = {item.criterion_id: item for item in statuses}
+        picker = f"criterion_ci_inspect_{widget_suffix}"
+        focus = None
+        if inspection:
+            focus = st.session_state.get("selected_criterion", inspection.criterion_id)
+            picker += f"_{focus}"
         criterion_id = st.selectbox(
-            "Inspect CI criterion", list(by_criterion), key=f"criterion_ci_inspect_{widget_suffix}",
-            index=(
-                list(by_criterion).index(inspection.criterion_id)
-                if inspection and inspection.criterion_id else 0
-            ),
+            "Inspect CI criterion", list(by_criterion), key=picker,
+            index=list(by_criterion).index(focus) if focus in by_criterion else 0,
         )
         tests = by_criterion[criterion_id].tests
         # Keep skipped reports available for inspection, outside the effective result citations.

@@ -114,6 +114,7 @@ class CIInspection:
     manifests: tuple[bytes, ...] = field(repr=False)
     lookup_id: str = ""
     listing: RunPreview | None = field(default=None, repr=False)
+    opened_fingerprint: str = ""
 
 
 def detach_ci_inspection() -> None:
@@ -131,14 +132,31 @@ class InboxTarget:
     inspection: CIInspection | None = None
 
 
-def continue_return_after_decision(
+def continue_inbox_after_decision(
     previous: str, updated: ReviewState, cid: str, reviewer: str,
 ) -> None:
-    """Bind only a local decision on this sheet to the next expected save.
+    """Bind only a local decision on this review to the next expected save.
 
     The active review must still match the saved fingerprint on rerun. External updates,
-    failed saves and reviewer changes retire the return. Each remaining plan is checked again.
+    failed saves and reviewer changes retire the inputs. Each remaining plan is checked again.
     """
+    inspection = st.session_state.get("handoff_inspection")
+    if inspection and (
+        updated.bundle and inspection.fingerprint == previous
+        and inspection.reviewer == reviewer.strip() and not updated.review.final_acceptance
+    ):
+        key = updated.review.review_id
+        try:
+            ci_queue({key: updated}, {key: inspection.manifests})
+        except ValueError:
+            detach_ci_inspection()
+        else:
+            # The opened input identity keeps the same wizard controls. Only the
+            # new fingerprint may authorize the next render or its downloads.
+            st.session_state["handoff_inspection"] = replace(
+                inspection, fingerprint=JsonReviewStore.state_fingerprint(updated),
+                opened_fingerprint=inspection.opened_fingerprint or previous, listing=None,
+            )
     launch = st.session_state.get("handoff_return")
     if (
         not launch or not updated.bundle or launch.fingerprint != previous

@@ -397,6 +397,7 @@ def render_review_queue(
     bundle: ReviewBundle, *, comparison: ReviewComparison | None, ci_view: CIStatusView | None,
     coverage: dict[str, CriterionCoverageRow], actions: dict[str, str], pending: bool,
     inspect: Callable[[str], None], context: str, definitions: tuple[DefinitionBaseline, ...],
+    inbox_criterion: str | None = None,
 ) -> tuple[QueueEntry, ...]:
     rows = queue_entries(
         bundle, comparison=comparison, ci_view=ci_view, definitions=definitions,
@@ -414,6 +415,22 @@ def render_review_queue(
     if pending:
         st.info("Save or discard pending edits before opening another requirement.")
     ordered = _focus(rows, bundle, context)
+    if inbox_criterion and ci_view and not (
+        bundle.review.final_acceptance or ci_view.pending_rerun or ci_view.source_check_pending
+    ):
+        undecided = [
+            r for r in ordered if r.ci and "Awaiting decision" in r.reasons
+            and r.criterion_id != inbox_criterion
+        ]
+        if undecided:
+            target = undecided[0]
+            st.button(
+                f"Next undecided CI check · {target.criterion_id}", disabled=pending,
+                key=f"inbox_next_{context}_{target.criterion_id}",
+                on_click=inspect, args=(target.criterion_id,),
+                help="Open the next flagged requirement on this build with the same CI reports.",
+            )
+            st.caption(" · ".join(target.ci))
     for row in ordered:
         action = "Review" if "Awaiting decision" in row.reasons else "Recheck"
         cid = row.criterion_id

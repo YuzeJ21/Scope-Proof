@@ -83,7 +83,7 @@ from apps.web.launcher import WORKBENCH_STORAGE_ENV
 from apps.web.repeat_build import RepeatDraft, render_failure_setup
 from apps.web.reverification import render_reverification_guide
 from apps.web.review_handoff import (
-    continue_return_after_decision,
+    continue_inbox_after_decision,
     detach_ci_inspection,
     retire_handoff_download,
 )
@@ -3851,7 +3851,7 @@ else:
                     continue_recovery_after_decision(
                         inspection_fingerprint, review_state, decision_reviewer,
                     )
-                    continue_return_after_decision(
+                    continue_inbox_after_decision(
                         inspection_fingerprint, review_state, selected_id, decision_reviewer,
                     )
                     st.session_state["resolution_form_reset_pending"] = True
@@ -4384,7 +4384,7 @@ else:
                         continue_recovery_after_decision(
                             inspection_fingerprint, review_state, normalized_runtime_reviewer,
                         )
-                        continue_return_after_decision(
+                        continue_inbox_after_decision(
                             inspection_fingerprint, review_state, selected_id,
                             normalized_runtime_reviewer,
                         )
@@ -5151,6 +5151,7 @@ else:
                     bundle, comparison=comparison, definitions=definitions,
                     ci_view=ci_view, coverage=coverage_by_id,
                     actions=next_action_by_id, pending=inspection_paused, context=queue_key,
+                    inbox_criterion=selected_id if inspection else None,
                     inspect=partial(_request_inspection, inspection_fingerprint, context=queue_key),
                 )
         if (

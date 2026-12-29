@@ -1770,7 +1770,7 @@ def confirm_preparation(
     review_saved: bool, archives: ArchiveReview, attempts: list[ParsedCIAttempt],
     retained_run_ids: frozenset[str] = frozenset(),
     retained_cases: tuple[UploadedCase, ...] = (),
-    before_note: AbstractContextManager | None = None,
+    before_note: AbstractContextManager | None = None, inbox_recovery: bool = False,
 ) -> CIStatusView | None:
     """Confirm the exact preview and bind downloads to every input, including a resumed file."""
     manifest = load_ci_status_manifest(prepared.combined)
@@ -1879,10 +1879,10 @@ def confirm_preparation(
         st.session_state["ci_note_origin"] = f"prepared:{binding}"
     if prepare_download is None:
         st.info("Resolve pending review changes before downloading a report.")
-        if (
-            (not inspected and not st.session_state.get("final_acceptance_note_context"))
-            or st.session_state.get("ci_note_display") == "visible"
-        ):
+        keep_visible = (
+            inspected or inbox_recovery or st.session_state.get("final_acceptance_note_context")
+        )
+        if not keep_visible or st.session_state.get("ci_note_display") == "visible":
             return None
         # Discovery is hidden during editing. Never refresh away a ZIP attribution
         # warning that cannot be recomputed from the supplied reports alone.
@@ -1892,7 +1892,7 @@ def confirm_preparation(
             and any(getattr(upload, "name", "").lower().endswith(".zip") for upload, _ in uploads)
         ):
             st.caption(
-                "GitHub ZIP attribution needs another inspection. Finish or clear the note "
+                "GitHub ZIP attribution needs another inspection. Finish or clear your draft "
                 "before checking the artifact against the original attempt again."
             )
             return None

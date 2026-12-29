@@ -272,6 +272,13 @@ selected review's inputs. A reported pass can still appear here after
 a mapping disappears or a parallel job skips the test. Compare any changes
 with the original decision. No saved acceptance or gate changes on inspection.
 
+After saving a criterion decision, choose **Next undecided CI check** in
+the reviewer queue to open another flagged requirement on the same build.
+The selected reports and any confirmed rerun stay in this session while the
+saved decision matches. Report downloads pause during drafts. A different
+reviewer or conflicting save ends the inspection. Download the comparison
+before switching reviews if you want to resume it later.
+
 For live public PRs, choose **Check for later Actions attempts** to compare
 numbered runs in current reports with the first page of GitHub metadata.
 This explicit request includes the public repository, PR number and head

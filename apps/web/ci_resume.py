@@ -260,7 +260,7 @@ def _append_rerun(
     prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None, review_saved: bool,
     *, fill_gap: bool, parallel_to: tuple[str, int] | None, links: ReattachedLinks,
     before_note: AbstractContextManager | None = None,
-    inspected: RecoveryStart | None = None,
+    inspected: RecoveryStart | None = None, inbox_recovery: bool = False,
 ) -> tuple[CIStatusView | None, CheckedArchives | PendingSources]:
     """Return the confirmed view or a separate source check for the saved baseline."""
     if parallel_to:
@@ -347,6 +347,7 @@ def _append_rerun(
             review_saved=review_saved, archives=archives, attempts=attempts,
             retained_cases=links.uploaded_cases,
             retained_run_ids=frozenset(run.run_id for run in saved.runs), before_note=before_note,
+            inbox_recovery=inbox_recovery,
         )
         return confirmed, baseline_sources
     except ValidationError:
@@ -423,6 +424,7 @@ def render_manifest_rerun(
         bundle, saved, payload, key, [(uploaded, payload)], prepare_download, review_saved,
         fill_gap=fill_gap, links=links,
         parallel_to=None if fill_gap else _parallel_target(saved, key),
+        inbox_recovery=inbox_baseline is not None,
     )
     if result is not None or st.session_state.get("ci_note_origin"):
         # A confirmed preview owns the history notices, including any resolved gaps.
