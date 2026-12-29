@@ -511,6 +511,19 @@ staging the return or reissuing a stale plan.
 scopeproof handoff REVIEW_A REVIEW_B --reviewer QA --track-worksheets issued.zip --received returns.zip
 ```
 
+To check a new CI report alongside these responses, choose **Compare CI
+reruns with assignments**. Supply the original manifests or saved comparisons
+and one proposed report per affected worksheet. In the command above add
+`--manifest original.json --compare-rerun proposed.json`. Repeat the options
+for more inputs. This works even if some checks have no response.
+
+Worksheet numbers follow the blank ZIP. Proposed file numbers and return
+file numbers each follow their own input order. Inspect failures, changed
+test mappings and shared job citations beside saved decisions. For a private
+field comparison, choose the returned observation separately. A historical
+assignment describes the earlier build only. A comparison cannot establish
+when a test ran or attach CI to a check. Keep the original files for staging.
+
 To prepare a separate follow-up ZIP, include all received files and choose
 **Plan still-missing checks**. Only checks with no response that remain open
 on the same build are eligible. Restore any original CI manifests in the

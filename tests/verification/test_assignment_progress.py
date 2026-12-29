@@ -16,7 +16,7 @@ from tests.verification.test_session import filled_sheet
 from tests.verification.test_sheet_pack import saved_pair
 
 
-def closed_assignment(store, *, change=False):
+def closed_assignment(store, *, change=False, with_ci=False):
     from scopeproof_core.reviews.lifecycle import (
         append_external_verification,
         append_runtime_change_request,
@@ -27,7 +27,8 @@ def closed_assignment(store, *, change=False):
 
     state = _review_requiring(EvidenceLevel.E3)
     key = state.review.review_id
-    plan = sheet_plan({key: state}, "QA", [(key, "AC-01")])
+    reports = {key: [decision_report(state, "passed")]} if with_ci else {}
+    plan = sheet_plan({key: state}, "QA", [(key, "AC-01")], manifests=reports)
     issued = plan.archive(plan.preview_sha256)
     returned = filled_sheet(plan.sheets[0].sheet.export())
     fields = json.loads(returned)["checks"][0]["observation"]
@@ -430,3 +431,78 @@ def test_retain_complete_and_changed_drafts_as_whole_checks_then_use_independent
     ).return_zip())
     with pytest.raises(SystemExit):
         main(approved)
+
+
+def decision_report(state, result):
+    from tests.storage.test_ci_queue import cited_run
+
+    return cited_run(state, "https://ci.example.org/private-job", result)
+
+
+def test_closed_assignment_compares_rerun_separately_from_the_return(tmp_path, capsys):
+    store = JsonReviewStore(tmp_path / "reviews")
+    state, issued, returned = closed_assignment(store, with_ci=True)
+    key = state.review.review_id
+    original = decision_report(state, "passed")
+    proposed = decision_report(state, "failed")
+    # The response and the linked decision agree. Only the CI report calls for a recheck.
+    returned = returned.replace(b"Observed a missing header", b"Private original result")
+    args = ["handoff", key, "--storage-dir", str(store.directory), "--reviewer", "QA"]
+    for option, payload in (
+        ("--track-worksheets", issued), ("--received", returned),
+        ("--manifest", original), ("--compare-rerun", proposed),
+    ):
+        path = tmp_path / option[2:]
+        path.write_bytes(payload)
+        args.extend([option, str(path)])
+    assert main(args) == 0
+    text = capsys.readouterr().out
+    assert not any(s in text for s in ("Private", "private_shared", "private-job", "local-run"))
+    report = json.loads(text)
+    row, = report["checks"]
+    assert row["response"] == "Observation supplied" and row["current"] == "Review closed"
+    assert not row["observation_review"]["different_fields"]
+    assert row["rerun"]["action"] == "Revisit recorded acceptance"
+    assert "Conflicting outcomes" in row["rerun"]["signals"]
+    match, = report["reruns"]["matches"]
+    assert match["report"]["proposed_sha256"] == sha256(proposed).hexdigest()
+    assert match["report"]["checks"][0]["failed"] == [1]
+    for bad in (args[:-2], args[:-4] + args[-2:], args + args[-2:], args[:5] + args[-2:]):
+        with pytest.raises(SystemExit):
+            main(bad)
+    (tmp_path / "manifest").write_bytes(proposed)
+    with pytest.raises(SystemExit):
+        main(args)
+    assert store.load(key) == state
+
+
+def test_issued_order_links_reruns_even_when_a_shared_job_has_no_second_proposal():
+    from scopeproof_core.verification.assignment_progress import assignment_progress
+    from tests.storage.test_shared_issues import split_reviews
+    from tests.verification.test_worksheet_ci import offline_shared_jobs
+
+    states = split_reviews()
+    _, (first, previous, current), proposed, _ = offline_shared_jobs()
+    plan = sheet_plan(
+        states, "QA", [("a", "AC-02"), ("b", "AC-01")],
+        manifests={"a": [first], "b": [previous, current]},
+    )
+    issued = plan.archive(plan.preview_sha256)
+    files = [filled_sheet(row.sheet.export()) for row in reversed(plan.sheets)]
+    reports = dict(manifests=[current, first, previous], reruns=[proposed])
+    progress = assignment_progress(states, "QA", issued, files, **reports)
+    a, b = progress.checks
+    assert a.files == (2,) and b.files == (1,)
+    assert a.rerun.sheet_number == 1 and a.rerun.file_number is None
+    assert "No proposed report" in a.rerun.signals
+    assert "Opposing results across builds" in a.rerun.signals
+    assert b.rerun.sheet_number == 2 and b.rerun.file_number == 1
+    assert "Failure" in b.rerun.signals
+    assert b.current == "Restore CI inputs" and progress.reruns.shared_sources
+    stale = {**states, "b": states["a"]}
+    old = assignment_progress(stale, "QA", issued, [], **reports).checks[1]
+    assert old.current == "Different review context" and old.response == "Missing"
+    assert old.rerun.action == "Historical assignment"
+    assert old.decision is None and old.observation_review is None
+    with pytest.raises(ValueError, match="original reviewer"):
+        assignment_progress(states, "Other", issued, files, **reports)

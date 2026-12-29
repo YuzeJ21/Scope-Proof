@@ -2439,3 +2439,45 @@ def test_rebuild_earlier_instructions_by_file_and_retire_download(monkeypatch):
     with pytest.raises(DeferredExportUnavailable):
         issued()
     assert not any(c.value for c in app.checkbox if c.label.startswith("Repeat instructions"))
+
+
+def test_compare_rerun_beside_closed_return_and_expire_private_selection():
+    from tests.verification.test_assignment_progress import closed_assignment, decision_report
+
+    store = JsonReviewStore(default_local_review_directory())
+    state, issued, returned = closed_assignment(store, with_ci=True)
+    returned = returned.replace(b"Observed a missing header", b"Private original result")
+    original = {p: p.read_bytes() for p in store.directory.glob("*.json")}
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value([state.review.review_id]).run()
+    app.toggle(key="track_worksheets").set_value(True).run()
+    app.file_uploader(key="issued_worksheets").set_value(
+        ("issued.zip", issued, "application/zip"),
+    ).run()
+    app.text_input(key="handoff_reviewer").set_value("QA").run()
+    app.file_uploader(key="handoff_sheets").set_value([
+        ("one.json", returned, "application/json"),
+    ]).run()
+    assert not any("Revisit recorded acceptance" in t.value for t in app.warning)
+    app.toggle(key="track_assignment_ci").set_value(True).run()
+
+    def upload(label, outcome):
+        picker = next(f for f in app.file_uploader if f.label == label)
+        picker.set_value([("ci.json", decision_report(state, outcome), "application/json")]).run()
+        assert not app.exception
+
+    upload("Original assignment CI files", "passed")
+    upload("Proposed assignment reruns", "failed")
+    assert any("Revisit recorded acceptance" in t.value for t in app.warning)
+    assert any("Conflicting proposed tests 1" in t.value for t in app.text)
+    assert not any("Private original" in t.value or "private_shared" in t.value for t in app.text)
+    picker = next(s for s in app.selectbox if s.label == "Compare a return with a saved decision")
+    picker.select(picker.options[0]).run()
+    assert any("Private original result" in t.value for t in app.text)
+    upload("Proposed assignment reruns", "skipped")
+    assert not any("Private original" in t.value or "Failures 1" in t.value for t in app.text)
+    assert any("Skips 1" in t.value for t in app.text)
+    upload("Proposed assignment reruns", "passed")
+    assert not any("Skips 1" in t.value for t in app.text)
+    assert not app.session_state["review_state"]
+    assert {p: p.read_bytes() for p in original} == original

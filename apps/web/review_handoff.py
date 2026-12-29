@@ -10,6 +10,7 @@ import streamlit as st
 from apps.web.deferred_exports import DeferredExportUnavailable, _leased_download
 from apps.web.replan_wording import offer_wording_leads
 from apps.web.requirement_links import render_test_links
+from apps.web.session_capture import render_rerun_details, render_shared_ci_rows
 from apps.web.source_attachment import block_source_context, source_authority_guard
 from scopeproof_core.github.attempt_check import inspect_selected_attempts
 from scopeproof_core.github.client import GitHubIngestionError, PrivateOrInaccessibleRepository
@@ -55,6 +56,7 @@ from scopeproof_core.verification.assignment_progress import (
     AssignmentResume,
     AssignmentUpdate,
     AssignmentUpdateReview,
+    TrackedCheck,
     assignment_progress,
     follow_up_plan,
     inspect_assignment_update,
@@ -2230,11 +2232,61 @@ def _replan_returns(
     _offer_sheets(store, sources, expected, reviewer, plan, batch=token, repeat_menu=menu)
 
 
+def _assignment_reruns(
+    progress: AssignmentProgress, private: TrackedCheck | None = None,
+) -> None:
+    reports = progress.reruns
+    if not reports:
+        return
+    pin = sha256(progress.model_dump_json().encode()).hexdigest()
+    st.caption(reports.guidance)
+    st.caption(
+        "Compare against the issued checks, even for missing or disputed returns. "
+        "These files stay separate from staging and follow-up worksheets. "
+        "Historical assignments describe only the earlier context."
+    )
+    render_shared_ci_rows(reports.shared_sources, f"tracking_{pin}")
+    linked = [c for c in progress.checks if c.rerun]
+    for action in ("Revisit recorded acceptance", "Revisit saved decision"):
+        flagged = [c for c in linked if c.rerun.action == action]
+        if flagged:
+            first = flagged[0]
+            st.warning(
+                f"{action} · {len(flagged)} checks · {first.review_id} · {first.criterion_id} · "
+                + " · ".join(first.rerun.signals) + ". No decision changed."
+            )
+    if private is None:
+        options = sorted(
+            (c for c in linked if c.rerun.file_number),
+            key=lambda c: (not c.rerun.action.startswith("Revisit"), not c.rerun.signals),
+        )
+        index = st.selectbox(
+            "Inspect proposed CI by assignment", range(len(options)),
+            key=f"tracking_rerun_{pin}", format_func=lambda i: (
+                f"{options[i].review_id} · {options[i].criterion_id} · {options[i].rerun.action}"
+            ),
+        )
+        row = options[index]
+    else:
+        row = private
+    link = row.rerun
+    if link is None:
+        return
+    st.text(f"Worksheet {link.sheet_number} · {row.criterion_id} · {link.label()}")
+    if link.file_number is None:
+        return
+    st.text(f"Proposed file {link.file_number} · Return status · {row.response}")
+    report = next(m.report for m in reports.matches if m.sheet_number == link.sheet_number)
+    index = next(i for i, r in enumerate(report.checks) if r.criterion_id == row.criterion_id)
+    render_rerun_details(report, index, focused=True)
+
+
 def _inspect_decided_returns(
     progress: AssignmentProgress, payloads: tuple[bytes, ...],
 ) -> InboxTarget | None:
     comparisons = [row for row in progress.checks if row.observation_review]
     if not comparisons:
+        _assignment_reruns(progress)
         return None
     if any(
         info.final_acceptance_recorded and (
@@ -2268,8 +2320,10 @@ def _inspect_decided_returns(
         help="Choosing a check reveals private observation fields locally. Nothing is staged.",
     )
     if index is None:
+        _assignment_reruns(progress)
         return None
     row = comparisons[index]
+    _assignment_reruns(progress, row)
     info = row.observation_review
     st.text(
         f"{row.criterion_id} · {row.decision.value.replace('_', ' ')} · "
@@ -2280,7 +2334,7 @@ def _inspect_decided_returns(
         "Differences can reflect a different scenario or environment. Matching fields cannot "
         "prove a repeat execution. A change request gives no verification credit."
     )
-    if info.planned_ci_inputs:
+    if info.planned_ci_inputs and not (row.rerun and row.rerun.file_number):
         st.caption("Restore and check the original CI separately before revisiting the decision.")
     if info.missing_fields:
         st.text("Missing on return · " + ", ".join(info.missing_fields))
@@ -2378,7 +2432,33 @@ def _track_assignments(
     store: JsonReviewStore, expected: dict[str, str],
     sources: dict[str, ReviewState], reviewer: str, issued: bytes, payloads: tuple[bytes, ...],
 ) -> InboxTarget | None:
-    progress = assignment_progress(sources, reviewer, issued, payloads)
+    originals, proposals = [], []
+    if st.toggle(
+        "Compare CI reruns with assignments", key="track_assignment_ci",
+        help="Compare reports with the original ZIP, including checks already decided.",
+    ):
+        key = sha256(issued).hexdigest()
+        originals = st.file_uploader(
+            "Original assignment CI files", type=["json"], accept_multiple_files=True,
+            key=f"tracked_inputs_{key}", max_upload_size=_CI_UPLOAD_MB,
+            help="Use the exact manifests or saved comparisons bound to the blank ZIP.",
+        )
+        proposals = st.file_uploader(
+            "Proposed assignment reruns", type=["json"], accept_multiple_files=True,
+            key=f"tracked_updates_{key}", max_upload_size=_CI_UPLOAD_MB,
+            help="One new manifest or continued comparison per affected worksheet.",
+        )
+        if not originals or not proposals:
+            st.caption("Choose both sets of files or turn off comparison to continue tracking.")
+            return None
+        if len(proposals) > len(sources):
+            raise ValueError("Choose up to one proposed report per review.")
+        for uploads in (originals, proposals):
+            check_upload_sizes([f.size for f in uploads], len(sources))
+    progress = assignment_progress(
+        sources, reviewer, issued, payloads,
+        manifests=[f.getvalue() for f in originals], reruns=[f.getvalue() for f in proposals],
+    )
     st.caption(progress.guidance)
     open_checks = [r for r in progress.checks if r.current in ("Open", "Restore CI inputs")]
     missing = sum(r.response == "Missing" for r in open_checks)
@@ -2408,6 +2488,7 @@ def _track_assignments(
         "Observation comparison": (
             row.observation_review.label() if row.observation_review else "—"
         ),
+        **({"CI follow-up": row.rerun.label() if row.rerun else "—"} if progress.reruns else {}),
     } for row in rows], hide_index=True)
     if payloads and st.toggle(
         "Reconcile a resumed return", key="reconcile_assignments",

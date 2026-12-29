@@ -277,10 +277,12 @@ def _rerun_preview(editor: _Editor, files: tuple[bytes, ...]) -> None:
     except ValueError as error:
         st.warning(str(error))
         return
-    _rerun_details(report, editor.index)
+    render_rerun_details(report, editor.index)
 
 
-def _rerun_details(report: WorksheetRerun, index: int) -> None:
+def render_rerun_details(
+    report: WorksheetRerun, index: int, *, focused: bool = False,
+) -> None:
     st.caption(report.guidance)
     st.text(f"Proposed manifest · SHA-256 {report.proposed_sha256}")
     if report.check_sources:
@@ -288,9 +290,18 @@ def _rerun_details(report: WorksheetRerun, index: int) -> None:
             "Review commit and source details on proposed report rows "
             + ", ".join(map(str, report.check_sources))
         )
-    for check in report.checks:
+    focus = report.checks[index]
+    for check in (focus,) if focused else report.checks:
         st.text(check.summary())
-    if report.retests:
+    retests = report.retests
+    if focused:
+        retests = tuple(
+            row for row in retests if any(
+                link.startswith(focus.criterion_id + ".")
+                for link in (*row.assigned_links, *row.proposed_links)
+            )
+        )
+    if retests:
         st.markdown("**Follow the original retest list**")
         st.caption(
             "Numbers in the source columns refer to proposed report rows on this commit. "
@@ -306,8 +317,7 @@ def _rerun_details(report: WorksheetRerun, index: int) -> None:
             "Repeated source and result": ", ".join(map(str, row.repeated_rows)),
             "Changed claim on existing source": ", ".join(map(str, row.revised_rows)),
             "Different source": ", ".join(map(str, row.different_source_rows)),
-        } for row in report.retests], hide_index=True)
-    focus = report.checks[index]
+        } for row in retests], hide_index=True)
     if focus.proposed_to_assigned:
         st.text(
             f"{focus.criterion_id} · Proposed test → assigned test · " + ", ".join(
@@ -355,7 +365,7 @@ def _batch_reruns(
         )
         with st.expander(f"Inspect proposed CI for worksheet {match.sheet_number}"):
             index = editor.index if match.sheet_number == editor.position + 1 else 0
-            _rerun_details(match.report, index)
+            render_rerun_details(match.report, index)
     return True, result
 
 
@@ -465,7 +475,7 @@ def _report_context(
                 render_scan(scan, focus=cid, key=f"inspect_zip_{editor.key}")
 
 
-def _shared_ci_rows(
+def render_shared_ci_rows(
     groups: tuple[SharedCISource, ...], key: str,
 ) -> dict[tuple[int, str], str]:
     if not groups:
@@ -518,7 +528,7 @@ def _worksheet_list(
     book = editor.updated_archive()
     st.markdown("**Worksheets in this ZIP**")
     reports = reruns or ci
-    source_flags = _shared_ci_rows(reports.shared_sources, editor.ci_key) if reports else {}
+    source_flags = render_shared_ci_rows(reports.shared_sources, editor.ci_key) if reports else {}
     groups = shared_references(book.sheets)
     shared = {
         (use.file_number, use.criterion_id): n

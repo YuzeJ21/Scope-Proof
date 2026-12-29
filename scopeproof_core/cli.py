@@ -1620,13 +1620,26 @@ def _handoff(args: argparse.Namespace) -> int:
         _read_bounded_regular_file(Path(name), max_bytes=sheet_limit, label="Return sheet")
         for name in responses
     ])
-    if (tracking and args.manifest) or len(args.manifest or ()) > 2 * len(sheets):
+    if args.compare_rerun:
+        if args.track_worksheets is None or not args.manifest:
+            raise ValueError("Use --compare-rerun with --track-worksheets and --manifest.")
+        if len(args.compare_rerun) > len(args.review_ids) or len(args.manifest) > 2 * len(
+            args.review_ids
+        ):
+            raise ValueError("Use up to two original files and one proposal per saved review.")
+    elif (tracking and args.manifest) or len(args.manifest or ()) > 2 * len(sheets):
         raise ValueError("Supply --manifest with --return-sheet, up to two inputs per sheet.")
     return_uploads = [
         _read_bounded_regular_file(
             Path(name), max_bytes=MAX_CI_CONTINUATION_BYTES, label="CI input",
         )
         for name in args.manifest or ()
+    ]
+    proposals = [
+        _read_bounded_regular_file(
+            Path(name), max_bytes=MAX_CI_CONTINUATION_BYTES, label="Proposed CI",
+        )
+        for name in args.compare_rerun or ()
     ]
     prior_file = args.reconcile_handoff if args.reconcile_handoff is not None else args.check
     previous = _read_bounded_regular_file(
@@ -1647,11 +1660,14 @@ def _handoff(args: argparse.Namespace) -> int:
         return 0
     with locked_handoff_sources(store, args.review_ids) as (packet, sources):
         planning_inputs = planned_ci_files(sources, planning_uploads)
-        manifests = restored_ci_files(sources, sheets, return_uploads)
         if args.track_worksheets is not None:
-            progress = assignment_progress(sources, args.reviewer, issued, sheets)
+            progress = assignment_progress(
+                sources, args.reviewer, issued, sheets, manifests=return_uploads, reruns=proposals,
+            )
             _print_check(progress.model_dump_json(indent=2))
-        elif args.triage_ci:
+            return 0
+        manifests = restored_ci_files(sources, sheets, return_uploads)
+        if args.triage_ci:
             _print_check(ci_queue(sources, planning_inputs).model_dump_json(indent=2))
         elif args.plan_checks:
             choices = [(key, cid) for key, cid in args.choose]
@@ -3188,7 +3204,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     handoff.add_argument(
         "--manifest", action="append", metavar="FILE",
-        help="Match original CI manifests or a saved comparison to returned sheets by exact bytes",
+        help="Match original manifests or a saved comparison to returned or issued worksheets",
+    )
+    handoff.add_argument(
+        "--compare-rerun", action="append", metavar="FILE",
+        help="Compare one proposed CI file per issued review with --track-worksheets "
+             "and original --manifest inputs. Does not attach evidence.",
     )
     handoff.set_defaults(handler=_handoff)
     delete = commands.add_parser("delete", help="Delete one saved local review")

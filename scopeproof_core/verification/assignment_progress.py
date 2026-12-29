@@ -23,6 +23,11 @@ from scopeproof_core.verification.session import (
 )
 from scopeproof_core.verification.sheet_pack import SheetPlan, assignment_checks, sheet_plan
 from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+from scopeproof_core.verification.worksheet_ci import (
+    WorkbookReruns,
+    compare_workbook_reruns,
+    workbook_inputs,
+)
 
 
 class _Row(BaseModel):
@@ -51,7 +56,21 @@ class ObservationReview(_Row):
         return "Matching fields only"
 
 
+class AssignmentRerun(_Row):
+    sheet_number: int = Field(ge=1, le=DISCOVERY_PAGE_SIZE)
+    file_number: int | None = Field(ge=1, le=DISCOVERY_PAGE_SIZE)
+    action: Literal[
+        "Revisit recorded acceptance", "Revisit saved decision", "Historical assignment",
+        "Inspect proposed report", "Check assignment",
+    ]
+    signals: tuple[str, ...]
+
+    def label(self) -> str:
+        return " · ".join((self.action, *self.signals))
+
+
 class TrackedCheck(_Row):
+    rerun: AssignmentRerun | None = Field(default=None, exclude_if=lambda v: v is None)
     observation_review: ObservationReview | None = Field(
         default=None, exclude_if=lambda v: v is None,
     )
@@ -70,6 +89,7 @@ class TrackedCheck(_Row):
 
 
 class AssignmentProgress(_Row):
+    reruns: WorkbookReruns | None = Field(default=None, exclude_if=lambda v: v is None)
     format: Literal["scopeproof-assignment-progress-v1"] = "scopeproof-assignment-progress-v1"
     guidance: str = (
         "Compare the supplied blank ZIP with received files. File numbers follow return order. "
@@ -173,12 +193,82 @@ def _compare_response(
     )
 
 
+def _track_reruns(
+    book: WorksheetArchive, sources: Mapping[str, ReviewState], checks: Sequence[TrackedCheck],
+    comparison: WorkbookReruns,
+) -> list[TrackedCheck]:
+    """Join on the issued review and criterion, never on response order or supplied text."""
+    shared, opposed = set(), set()
+    for group in comparison.shared_sources:
+        for use in group.uses:
+            shared.update((use.sheet_number, cid) for cid in use.criterion_ids)
+            opposed.update((use.sheet_number, cid) for cid in use.opposed_criteria)
+    matches = {m.sheet_number: m for m in comparison.matches}
+    tracked = {(c.review_id, c.criterion_id): c for c in checks}
+    for n, sheet in enumerate(book.sheets, 1):
+        key = sheet.context.review_id
+        bundle = sources[key].bundle
+        criteria = {c.criterion_id: c for c in bundle.criteria} if bundle else {}
+        match = matches.get(n)
+        reports = {r.criterion_id: r for r in match.report.checks} if match else {}
+        for original in sheet.checks:
+            cid = original.criterion_id
+            row = tracked[key, cid]
+            signals = []
+            if (n, cid) in opposed:
+                signals.append("Opposing results across builds")
+            elif (n, cid) in shared:
+                signals.append("Shared source across builds")
+            if match:
+                r = reports[cid]
+                signals.extend(label for flag, label in (
+                    (r.conflicts or r.assigned_conflicts, "Conflicting outcomes"),
+                    (r.failed, "Failure"), (r.skipped, "Skipped"),
+                    (r.missing, "Missing execution"), (r.lost_rows, "Assigned results absent"),
+                    (not r.proposed_to_assigned, "No proposed mapping"),
+                    (r.removed or r.added, "Changed mapping"),
+                    (r.attempt_gaps, "Missing attempts"),
+                    (match.report.check_sources, "Check report sources"),
+                ) if flag)
+            revisit = bool(signals)
+            if not match:
+                if n in comparison.no_ci_planned:
+                    signals.append("No CI planned")
+                elif n in comparison.missing_originals:
+                    signals.append("Missing original CI")
+                else:
+                    signals.append("No proposed report")
+            criterion = criteria.get(cid)
+            if (
+                row.current in ("Different review context", "Context changed")
+                or criterion is None or criterion.text != original.requirement
+                or criterion.required_evidence_level != original.required_level
+            ):
+                action = "Historical assignment"
+            elif revisit and row.current == "Review closed":
+                action = "Revisit recorded acceptance"
+            elif revisit and row.decision is not None:
+                action = "Revisit saved decision"
+            else:
+                action = "Inspect proposed report" if match else "Check assignment"
+            link = AssignmentRerun(
+                sheet_number=n, file_number=match.file_number if match else None,
+                action=action, signals=tuple(signals),
+            )
+            tracked[key, cid] = row.model_copy(update={"rerun": link})
+    return list(tracked.values())
+
+
 def assignment_progress(
     sources: Mapping[str, ReviewState], reviewer: str, issued: bytes, files: Sequence[bytes],
+    *, manifests: Sequence[bytes] = (), reruns: Sequence[bytes] = (),
 ) -> AssignmentProgress:
     if not 1 <= len(sources) <= DISCOVERY_PAGE_SIZE or len(files) > DISCOVERY_PAGE_SIZE:
         raise ValueError("Choose up to ten saved records and ten returns.")
-    originals = WorksheetArchive.read(issued, issued_only=True).sheets
+    if bool(manifests) != bool(reruns):
+        raise ValueError("Choose the original assignment CI files and proposed reruns together.")
+    book = WorksheetArchive.read(issued, issued_only=True)
+    originals = book.sheets
     statuses = {}
     for sheet in originals:
         key = sheet.context.review_id
@@ -208,7 +298,12 @@ def assignment_progress(
             review_id=check.review_id, criterion_id=check.criterion_id, files=check.files,
             response=labels.get(check.status, check.status), current=current, decision=decision,
         ))
+    comparison = None
+    if reruns:
+        comparison = compare_workbook_reruns(book, workbook_inputs(book, manifests), reruns)
+        checks = _track_reruns(book, sources, checks, comparison)
     return AssignmentProgress(
+        reruns=comparison,
         issued_sha256=sha256(issued).hexdigest(), checks=tuple(checks),
         saved_fingerprints={k: JsonReviewStore.state_fingerprint(sources[k]) for k in statuses},
     )
