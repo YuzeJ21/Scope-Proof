@@ -3410,7 +3410,10 @@ def _parser() -> argparse.ArgumentParser:
     comparison.add_argument("--compare-lines", action="store_true", help="Find possible omissions")
     comparison.add_argument("--idea-request", action="store_true", help="Show a local AI request")
     comparison.add_argument("--idea-reply", metavar="FILE", help="Inspect a local reply or -")
-    preview.add_argument("--against", default="", metavar="ID", help="Listed item for comparison")
+    preview.add_argument(
+        "--against", action="append", default=[], metavar="ID",
+        help="Compare this listed item. Repeat for up to ten active items in the chosen order.",
+    )
     preview.add_argument(
         "--consider-line", type=int, action="append", default=[], metavar="N",
         help="Compare this additional source line. Repeat for up to 20 lines.",

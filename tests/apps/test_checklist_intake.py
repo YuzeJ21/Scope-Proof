@@ -288,3 +288,45 @@ def test_ticket_examples_are_preserved_with_the_visible_list_and_never_executed(
     assert [item.source_span for item in app.session_state["criteria"]] == ["L7", "L8"]
     assert not app.session_state["criteria_confirmed"]
     assert app.button(key="run_analysis").disabled
+
+
+def test_multi_item_reply_keeps_local_questions_and_one_action_per_source_line():
+    import json
+
+    from tests.criteria.test_scope_questions import TICKET as ticket
+
+    app = new_app()
+    app.text_area(key="requirements_input").set_value(ticket).run()
+    app.toggle(key="checklist_mode").set_value(True).run()
+
+    def widget(items, label):
+        return next(item for item in items if item.label == label)
+
+    widget(app.toggle, "Check for overlooked requirements").set_value(True).run()
+    widget(app.multiselect, "Compare against").set_value(["AC-01", "AC-02"]).run()
+    widget(app.multiselect, "Lines for a local assistant").set_value([15]).run()
+    prompt = next(c.value for c in app.code if "suggestions" in c.value)
+    assert "Archive" in prompt and "secret rows" not in prompt and "export rights" not in prompt
+    context = json.loads(prompt.splitlines()[-1])["context"]
+
+    def apply(suggestions):
+        reply = json.dumps({"context": context, "suggestions": suggestions})
+        widget(app.text_area, "Local scope reply").set_value(reply).run()
+        assert not app.exception and not app.session_state["criteria_confirmed"]
+        assert app.button(key="run_analysis").disabled
+        assert not widget(app.multiselect, "Include other source lines").value
+        buttons = [b.label for b in app.button if "from the comparison" in b.label]
+        assert buttons == [f"Include L{n} from the comparison" for n in (2, 10, 15)]
+        assert any("secret rows" in t.value for t in app.code)
+        assert any("what happens at the boundary" in t.value for t in app.caption)
+
+    apply([])
+    apply([{"target": 2, "position": 1, "focus": "condition"}])
+    assert any("prerequisite" in t.value and "Assistant" in t.value for t in app.caption)
+    assert any("outside the request" in t.value for t in app.caption)
+    widget(app.button, "Include L10 from the comparison").click().run()
+    assert widget(app.multiselect, "Include other source lines").value == [10]
+    widget(app.button, "Prepare listed criteria").click().run()
+    assert not app.exception and not app.session_state["criteria_confirmed"]
+    assert [c.source_span for c in app.session_state["criteria"]] == ["L7", "L8", "L10"]
+    assert app.button(key="run_analysis").disabled

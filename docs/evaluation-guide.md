@@ -1678,8 +1678,8 @@ shared words. A tie leaves the whole list in view as the comparison target.
 Review each original line before adding it. The comparison can miss rules.
 
 Run `preview-checklist --compare-lines` with the requirements file for the
-same questions locally. For optional offline AI assistance, select one
-listed item and up to 20 surrounding lines you are comfortable copying.
+same questions locally. For optional offline AI assistance, select up to
+ten listed items and 20 surrounding lines you are comfortable copying.
 Inspect the exact request first. ScopeProof sends nothing. The assistant
 can choose positions and question topics only.
 
@@ -1688,8 +1688,18 @@ scopeproof preview-checklist --requirements ticket.md --against AC-01 --consider
 scopeproof preview-checklist --requirements ticket.md --against AC-01 --consider-line 2 --idea-reply reply.json
 ```
 
-The reply must match the ticket and selections. Use the original source
-line number to include a suggestion, never its position in the request.
+Repeat `--against` on both commands to compare several checklist items at
+once. In a multi-item reply, `target` is the item's position in your selection
+and `position` is the surrounding line's position in the request. Both start
+at one. The same line can raise questions for several items. A change in
+target order requires a fresh request.
+
+The reply preview preserves assistant choices in `questions`. Read
+`line_review` for local questions alongside them, including any cues outside
+the request. Identical questions for the same item appear once. The additional
+rows use line numbers and IDs to avoid copying unselected wording. An empty
+reply cannot rule out an omission. Use the original source line number to
+include a suggestion, never its position in the request.
 
 For the same draft offline, inspect `other_lines` in the preview. Substitute
 the displayed `source_text_sha256` and the line numbers you choose.

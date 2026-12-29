@@ -25,9 +25,11 @@ def render_scope_questions(preview: ChecklistPreview) -> None:
                 "ScopeProof sends nothing. Select only wording safe to copy to an offline "
                 "assistant. Inspect the request for sensitive text before copying."
             )
-            against = st.selectbox(
-                "Compare against", list(listed), key=f"scope_target_{key}",
+            against = st.multiselect(
+                "Compare against", list(listed), default=list(listed)[:1],
+                key=f"scope_targets_{key}", max_selections=10,
                 format_func=lambda cid: f"{cid} · {listed[cid].text}",
+                help="Choose up to ten listed items. Only selected wording enters the request.",
             )
             selected = st.multiselect(
                 "Lines for a local assistant", list(lines), key=f"scope_input_{key}",
@@ -36,6 +38,10 @@ def render_scope_questions(preview: ChecklistPreview) -> None:
             if selected:
                 try:
                     request = scope_request(preview, against, selected)
+                    if len(against) > 1:
+                        st.text(" · ".join(
+                            f"Target {i} → {cid}" for i, cid in enumerate(against, 1)
+                        ))
                     st.code(request.prompt(), language=None, wrap_lines=True)
                     raw = st.text_area(
                         "Local scope reply", key=f"scope_reply_{request.context}", max_chars=8193,
@@ -46,9 +52,13 @@ def render_scope_questions(preview: ChecklistPreview) -> None:
                         )
                 except ValueError as error:
                     st.warning(str(error))
-    rows = report.questions
-    basis = "Assistant choices" if report.basis == "assistant" else "Local wording cues"
-    st.caption(f"{basis} · {len(rows)} lines to compare. Additions remain unconfirmed.")
+    rows = report.rows()
+    if report.basis == "assistant":
+        st.caption(
+            f"{len(report.questions)} assistant suggestions · Local questions remain visible. "
+            "A line without a suggestion can still contain a requirement."
+        )
+    st.caption(f"{len(rows)} lines to compare. Additions remain unconfirmed.")
     pin = source_text_sha256(report.model_dump_json())
     start = 0
     if len(rows) > 5:
@@ -58,14 +68,26 @@ def render_scope_questions(preview: ChecklistPreview) -> None:
         )
     picker = f"ticket_lines_{key}"
     chosen = st.session_state.get(picker, [])
-    for question in rows[start:start + 5]:
-        line, item = question.line, question.related
-        target = (
-            f"{item.source_span} · {item.criterion_id} · {item.text}"
-            if item else "Compare with the whole checklist"
-        )
-        st.code(f"{line.label()}\n{target}", language=None, wrap_lines=True)
-        st.caption(question.question)
+    labels = {"wording": "Local wording", "assistant": "Assistant", "both": "Local and assistant"}
+    for row in rows[start:start + 5]:
+        line = lines[row.number]
+        targets = []
+        for prompt in row.prompts:
+            item = listed.get(prompt.related_id)
+            label = (
+                f"{item.source_span} · {item.criterion_id} · {item.text}"
+                if item else "Compare with the whole checklist"
+            )
+            if label not in targets:
+                targets.append(label)
+        st.code("\n".join([line.label(), *targets]), language=None, wrap_lines=True)
+        if report.basis == "assistant" and not row.requested:
+            st.caption("Local comparison only · Line outside the request")
+        elif row.requested and all(p.basis == "wording" for p in row.prompts):
+            st.caption("Requested line · No assistant suggestion. Check the original wording.")
+        for prompt in row.prompts:
+            target = prompt.related_id or "Whole checklist"
+            st.caption(f"{labels[prompt.basis]} · {target} · {prompt.question}")
         if line.number in chosen:
             st.caption(f"L{line.number} selected. Remove it below in Include other source lines.")
         elif st.button(

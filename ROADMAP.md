@@ -251,7 +251,9 @@ partial work and the original CI context.
 Review the source around a PR or issue checklist before confirmation. Select
 additional lines with their source positions in the workbench or CLI.
 Compare likely omissions with checklist wording or use an optional offline
-assistant to choose questions about specific source lines. Only an explicit
+assistant to choose questions about specific source lines. Compare multiple
+selected checklist items together. Keep local cues visible even when the
+assistant overlooks a line or asks a different question. Only an explicit
 selection adds original wording to the draft.
 
 Preview additions and moves in a revised checklist. Preserve reviewer edits,
