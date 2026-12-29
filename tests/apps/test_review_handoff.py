@@ -2298,3 +2298,71 @@ def test_resumed_return_conflict_review_preserves_earlier_fields_and_expires(mon
     with pytest.raises(DeferredExportUnavailable):
         download()
     assert all(store.load(k) == s for k, s in states.items())
+
+
+def _cross_build_inspection(*, accepted):
+    from scopeproof_core.reviews.lifecycle import append_resolution
+    from scopeproof_core.schemas.models import HumanDecision, ResolutionEvent
+    from tests.storage.test_ci_queue import cited_run
+
+    store = JsonReviewStore(default_local_review_directory())
+    prior, current = saved_builds(store)
+    prior = append_resolution(prior, ResolutionEvent(
+        criterion_id="AC-02", decision=HumanDecision.ACCEPTED, comment="Earlier review",
+    ))
+    prior = append_resolution(prior, ResolutionEvent(final_acceptance=True))
+    store.save(prior)
+    active, peer = (prior, current) if accepted else (current, prior)
+    url = "https://ci.example.org/run/100"
+    here = cited_run(active, url)
+    there = cited_run(peer, url, "failed").replace(b"private_job", b"peer_only_job")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(
+        [active.review.review_id, peer.review.review_id],
+    ).run()
+    app.toggle(key="batch_ci_review").set_value(True).run()
+    app.file_uploader(key="triage_ci_inputs").set_value([
+        ("first.json", here, "application/json"), ("other.json", there, "application/json"),
+    ]).run()
+    assert not app.exception
+    next(b for b in app.button if b.label == "Inspect review 1 · AC-01").click().run()
+    assert not app.exception
+    assert app.session_state["handoff_inspection"].manifests == (here,)
+    return app, store, active, peer
+
+
+def test_cross_build_warning_survives_active_decision_and_expires_on_peer_change():
+    from scopeproof_core.schemas.models import HumanDecision
+
+    app, store, active, peer = _cross_build_inspection(accepted=False)
+    key = active.review.review_id
+    app.selectbox(key="resolution_decision").set_value(HumanDecision.CHANGE_REQUIRED).run()
+    app.text_area(key="resolution_note").set_value("Investigate conflicting reports").run()
+    assert any("Inbox comparison" in w.value and "AC-01" in w.value
+               and "opposing" in w.value.lower() for w in app.warning)
+    assert store.load(key) == active and store.load(peer.review.review_id) == peer
+    app.button(key="save_resolution").click().run()
+    assert not app.exception and any("Inbox comparison" in w.value for w in app.warning)
+    after = store.load(key)
+    assert "peer_only_job" not in after.model_dump_json()
+    assert not after.review.final_acceptance
+    peer.review.tool_version = peer.bundle.review.tool_version = "peer-changed"
+    store.save(peer)
+    app.run()
+    assert any("Inbox comparison expired" in w.value for w in app.warning)
+    assert not any("Inbox comparison ·" in w.value for w in app.warning)
+    assert store.load(key) == after
+
+
+def test_revoke_note_keeps_original_shared_source_warning_without_peer_reports():
+    app, store, active, peer = _cross_build_inspection(accepted=True)
+    app.button(key="add_final_acceptance_note").click().run()
+    app.text_area(key="final_acceptance_note").set_value("Check which commit actually ran.").run()
+    assert not app.exception
+    assert any("Inbox comparison ·" in w.value and "AC-01" in w.value for w in app.warning)
+    assert not any("peer_only_job" in t.value for t in app.text)
+    next(b for b in app.button if b.label == "Use different CI inputs").click().run()
+    assert not app.exception and not any("Inbox comparison ·" in w.value for w in app.warning)
+    assert app.text_area(key="final_acceptance_note").value == "Check which commit actually ran."
+    assert store.load(active.review.review_id) == active and active.review.final_acceptance
+    assert store.load(peer.review.review_id) == peer

@@ -311,6 +311,10 @@ view. Each citation uses its own input and mappings. **Inspect shared CI
 citation** opens only the chosen review and its reports. An opposing result
 means the same test identifier has a pass on one build and a failure on
 another. A shared link alone cannot establish what ran or which result to trust.
+A reminder follows the selected review into its criterion and final decision
+notes. It refers to the original inbox comparison. Later reruns need a fresh
+comparison. If a related saved review changes, the reminder expires without
+discarding your draft. Peer reports stay out of this review and its exports.
 
 The CLI lists follow-ups without copying notes, test names or URLs.
 Supply earlier then current for a pair. Selected records without reports

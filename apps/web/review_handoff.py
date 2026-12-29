@@ -22,6 +22,7 @@ from scopeproof_core.github.public_sources import check_issue_source, inspect_pu
 from scopeproof_core.presentation import FINAL_ACCEPTANCE_BLOCKER_GUIDANCE
 from scopeproof_core.reviews.ci_continuation import MAX_CI_CONTINUATION_BYTES
 from scopeproof_core.reviews.ci_history import saved_actions_runs
+from scopeproof_core.reviews.ci_shared_sources import SourceUse
 from scopeproof_core.reviews.ci_status import load_ci_status_manifest
 from scopeproof_core.reviews.saved_comparison import SavedComparisonSelection
 from scopeproof_core.schemas.models import ReviewState
@@ -122,6 +123,69 @@ class CIInspection:
     lookup_id: str = ""
     listing: RunPreview | None = field(default=None, repr=False)
     opened_fingerprint: str = ""
+    shared_rows: tuple[SourceUse, ...] = ()
+    peers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    comparison_expired: bool = False
+
+    @classmethod
+    def from_queue(
+        cls, queue: CIQueue, rid: str, reviewer: str, cid: str | None, files: list[bytes],
+        *, lookup_id: str = "", listing: RunPreview | None = None,
+    ) -> "CIInspection":
+        """Keep the selected citations and peer record pins. Drop every other report."""
+        entry = next(item for item in queue.reviews if item.review_id == rid)
+        if entry.inputs != tuple(sha256(f).hexdigest() for f in files):
+            raise ValueError("Reopen the original CI inputs before inspecting this check.")
+        active = []
+        related = set()
+        for group in queue.shared_sources:
+            uses = [use for use in group.uses if use.review_id == rid]
+            if uses:
+                active.extend(uses)
+                related.update(use.review_id for use in group.uses if use.review_id != rid)
+        return cls(
+            entry.fingerprint, reviewer, cid, tuple(files), lookup_id=lookup_id, listing=listing,
+            shared_rows=tuple(active),
+            peers=tuple(
+                (r.review_id, r.fingerprint) for r in queue.reviews if r.review_id in related
+            ),
+        )
+
+    def revalidate_comparison(self, store: JsonReviewStore) -> "CIInspection":
+        if not self.peers:
+            return self
+        expected = dict(self.peers)
+        try:
+            with locked_handoff_sources(store, tuple(expected), expected=expected) as (_, peers):
+                if all(source_authority_guard().allows(state) for state in peers.values()):
+                    return self
+        except (OSError, ValueError):
+            pass
+        # Do not discard the local draft or bring back an old comparison after a restore.
+        return replace(self, shared_rows=(), peers=(), comparison_expired=True)
+
+    def reminder(self, cid: str | None = None) -> str:
+        if self.comparison_expired:
+            return (
+                "Inbox comparison expired. A related review changed or became unavailable. "
+                "Compare the builds again before relying on these results."
+            )
+        uses = [u for u in self.shared_rows if cid is None or cid in u.criterion_ids]
+        if not uses:
+            return ""
+        affected = sorted({ac for u in uses for ac in u.criterion_ids if cid is None or ac == cid})
+        opposing = sorted({
+            ac for u in uses for ac in u.opposed_criteria if cid is None or ac == cid
+        })
+        rows = ", ".join(f"{u.role} row {u.report_row}" for u in uses[:4])
+        if len(uses) > 4:
+            rows += f" and {len(uses) - 4} more"
+        result = "Opposing results for " + ", ".join(opposing) + ". " if opposing else ""
+        return (
+            f"Inbox comparison · {', '.join(affected)} · {result}Another build cited the "
+            f"same CI source as {rows}. Recheck the tested commit and mapping. "
+            "This warning describes the original inbox files only. Compare new reruns separately."
+        )
 
 
 def detach_ci_inspection() -> None:
@@ -340,8 +404,8 @@ def _matched_ci(
 
 
 def _check_attempts(
-    sources: dict[str, ReviewState], files: dict[str, list[bytes]], numbers: dict[str, int],
-    reviewer: str, token: str, expected: dict[str, str],
+    queue: CIQueue, sources: dict[str, ReviewState], files: dict[str, list[bytes]],
+    numbers: dict[str, int], reviewer: str, token: str, expected: dict[str, str],
 ) -> InboxTarget | None:
     eligible = [
         key for key, inputs in files.items() if can_discover(sources[key].review)
@@ -398,8 +462,8 @@ def _check_attempts(
         ):
             cid = next((c for run in later for c in run.reported_criteria), None)
             return InboxTarget(
-                key, cid, inspection=CIInspection(
-                    expected[key], reviewer, cid, tuple(files[key]),
+                key, cid, inspection=CIInspection.from_queue(
+                    queue, key, reviewer, cid, files[key],
                     lookup_id=report.checked_at.isoformat(), listing=row.preview,
                 ),
             )
@@ -408,7 +472,7 @@ def _check_attempts(
 
 def _shared_ci_citations(
     queue: CIQueue, sources: dict[str, ReviewState], reports: dict[str, list[bytes]],
-    expected: dict[str, str], reviewer: str, token: str,
+    reviewer: str, token: str,
 ) -> InboxTarget | None:
     if not queue.shared_sources:
         return None
@@ -456,7 +520,7 @@ def _shared_ci_citations(
     if st.button("Inspect shared CI citation", key=f"inspect_{key}_{offset}_{target}"):
         rid, cid = targets[target]
         return InboxTarget(
-            rid, cid, inspection=CIInspection(expected[rid], reviewer, cid, tuple(reports[rid])),
+            rid, cid, inspection=CIInspection.from_queue(queue, rid, reviewer, cid, reports[rid]),
         )
     return None
 
@@ -505,11 +569,11 @@ def _triage_ci(
                 cid = sources[key].bundle.criteria[0].criterion_id
                 return InboxTarget(
                     key, cid,
-                    inspection=CIInspection(expected[key], reviewer, cid, tuple(files[key])),
+                    inspection=CIInspection.from_queue(queue, key, reviewer, cid, files[key]),
                 )
-    if request := _shared_ci_citations(queue, sources, files, expected, reviewer, f"queue_{token}"):
+    if request := _shared_ci_citations(queue, sources, files, reviewer, f"queue_{token}"):
         return request
-    if request := _check_attempts(sources, files, numbers, reviewer, token, expected):
+    if request := _check_attempts(queue, sources, files, numbers, reviewer, token, expected):
         return request
     if not queue.items:
         st.info("No criterion follow-ups flagged. Review report provenance and final notes.")
@@ -537,7 +601,7 @@ def _triage_ci(
             ):
                 return InboxTarget(
                     key, cid,
-                    inspection=CIInspection(expected[key], reviewer, cid, tuple(files[key])),
+                    inspection=CIInspection.from_queue(queue, key, reviewer, cid, files[key]),
                 )
     options = queue.worksheet_options()
     count = sum(len(ids) for ids in options.values())
@@ -1094,7 +1158,7 @@ def _shared_issues(
         return None
     pin = sha256(repr((raw, reviewer)).encode()).hexdigest()
     if comparison.ci and (request := _shared_ci_citations(
-        comparison.ci, sources, reports, expected, reviewer, f"issue_{pin}",
+        comparison.ci, sources, reports, reviewer, f"issue_{pin}",
     )):
         return request
 
@@ -1124,8 +1188,8 @@ def _shared_issues(
     )
     if st.button("Open issue check", key=f"open_issue_{selection}_{target}"):
         rid, cid = choices[target]
-        inspection = CIInspection(
-            expected[rid], reviewer, cid, tuple(reports[rid]),
+        inspection = CIInspection.from_queue(
+            comparison.ci, rid, reviewer, cid, reports[rid],
         ) if rid in reports else None
         return InboxTarget(rid, cid, inspection=inspection)
     if blocked:

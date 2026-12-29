@@ -5072,6 +5072,15 @@ else:
         ):
             detach_ci_inspection()
             inspection = None
+        if inspection and inspection.peers:
+            inspection = inspection.revalidate_comparison(review_store)
+            st.session_state["handoff_inspection"] = inspection
+        shared_ci_notice = inspection.reminder() if inspection else ""
+        if inspection and not final_acceptance_recorded and (
+            reminder := inspection.reminder(selected_id)
+        ):
+            with decision_brief_slot:
+                st.warning(reminder)
         st.markdown("### Verification")
         ci_view = render_criterion_ci_status(
             bundle, before_note=before_note, inbox_return=inbox_return, inspection=inspection,
@@ -5239,6 +5248,8 @@ else:
         new_reference_warning = False
         junit_follow_up = None
         with acceptance_ci_notice.container():
+            if shared_ci_notice:
+                st.warning(shared_ci_notice)
             if not review_truth_conflict and not acceptance_note_conflict:
                 for caution in current_recheck_warnings(review_state):
                     st.warning(caution)
@@ -5314,7 +5325,7 @@ else:
         guidance = gate_guidance(
             bundle.gate,
             include_final_acceptance=not (
-                review_truth_conflict or queue_count or ci_advisory
+                review_truth_conflict or queue_count or ci_advisory or shared_ci_notice
                 or paused_notice or expired_draft or junit_follow_up
             ),
         )
@@ -5333,6 +5344,8 @@ else:
             st.markdown(
                 "[Review the earlier CI warning beside your note](#final-review-acceptance)."
             )
+        elif shared_ci_notice:
+            st.markdown("[Check the inbox comparison before deciding](#final-review-acceptance).")
         elif ci_advisory:
             st.markdown(f"{CI_REVIEW_LINK} · {ci_advisory}")
         elif junit_follow_up or queue_count:
