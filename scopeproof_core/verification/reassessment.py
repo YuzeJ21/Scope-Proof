@@ -33,6 +33,24 @@ class RecheckRow(BaseModel):
     disposition: Literal["Open check", "Inspect separately", "Absent from current requirements"]
 
 
+class WordingLead(BaseModel, frozen=True, strict=True, extra="forbid"):
+    """A changed or absent baseline ID whose literal wording occurs under other IDs."""
+
+    baseline_id: str
+    decision: HumanDecision
+    id_reused: bool
+    target_ids: tuple[str, ...] = Field(min_length=1)
+    open_ids: tuple[str, ...]
+
+    def summary(self) -> str:
+        label = self.decision.value.replace("_", " ")
+        status = "ID reused" if self.id_reused else "ID absent"
+        return (
+            f"Same wording · Baseline {self.baseline_id} ({label}, {status}) · "
+            f"Target {', '.join(self.target_ids)}"
+        )
+
+
 class RecheckBrief(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -47,6 +65,7 @@ class RecheckBrief(BaseModel):
     changes: tuple[RecheckRow, ...]
     open_checks: tuple[str, ...]
     other_open_checks: tuple[str, ...]
+    wording_leads: tuple[WordingLead, ...] = Field(default=(), exclude_if=lambda v: not v)
 
 
 def matches_current_context(comparison: ReviewComparison, bundle: ReviewBundle) -> bool:
@@ -193,6 +212,28 @@ def _definition_changes(
     return changes
 
 
+def _wording_leads(
+    comparison: RecordedCriteriaDiff, previous: dict[str, HumanDecision], open_ids: set[str],
+) -> tuple[WordingLead, ...]:
+    """Return exact text matches only. A shared sentence cannot establish continuity."""
+    by_text = defaultdict(list)
+    by_id = {}
+    for row in comparison.current.criteria:
+        by_text[row.text].append(row.criterion_id)
+        by_id[row.criterion_id] = row.text
+    leads = []
+    for row in comparison.previous.criteria:
+        cid = row.criterion_id
+        if cid not in previous or not row.text.strip() or by_id.get(cid) == row.text:
+            continue
+        if matches := by_text.get(row.text):
+            leads.append(WordingLead(
+                baseline_id=cid, decision=previous[cid], id_reused=cid in by_id,
+                target_ids=tuple(matches), open_ids=tuple(k for k in matches if k in open_ids),
+            ))
+    return tuple(leads)
+
+
 def recheck_brief(
     current: ReviewBundle, comparison: ReviewComparison | RecordedCriteriaDiff,
     *, earlier_decisions: dict[str, HumanDecision] | None = None,
@@ -251,6 +292,10 @@ def recheck_brief(
         guidance=guidance, changes=tuple(rows),
         open_checks=tuple(row.criterion_id for row in rows if row.criterion_id in plans),
         other_open_checks=tuple(cid for cid in plans if not changes.get(cid)),
+        wording_leads=(
+            _wording_leads(comparison, previous_decisions, set(plans))
+            if isinstance(comparison, RecordedCriteriaDiff) else ()
+        ),
     )
 
 

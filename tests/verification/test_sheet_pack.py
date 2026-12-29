@@ -294,3 +294,64 @@ def test_reject_stale_reviewer_selection_or_closed_record_without_partial_archiv
     with pytest.raises(SystemExit):
         main(plan_args(store, [first, closed]))
     assert not output.exists()
+
+
+def moved_requirement(store):
+    from tests.storage.test_requirement_trace import trace_selection
+
+    _, old, state, _ = trace_selection(store, current_decision=None)
+    return {old.review.review_id: old, state.review.review_id: state}
+
+
+def test_plan_moved_wording_only_by_explicit_target_and_rebuild_receipt(tmp_path, capsys):
+    from scopeproof_core.verification.sheet_pack import restore_sheet_plan
+
+    store = JsonReviewStore(tmp_path / "saved")
+    records = moved_requirement(store)
+    args = ["handoff", *records, "--storage-dir", str(store.directory)]
+    assert main([*args, "--reassess"]) == 0
+    summary = capsys.readouterr().out
+    pair, = json.loads(summary)["comparisons"]
+    lead, = pair["wording_leads"]
+    assert lead == dict(
+        baseline_id="AC-01", decision="accepted_exception", id_reused=True,
+        target_ids=["AC-02"], open_ids=["AC-02"],
+    )
+    args.extend(["--plan-checks", "--reviewer", "QA", "--from-reassessment", *records])
+    assert main(args) == 0
+    default = json.loads(capsys.readouterr().out)
+    assert default["sheets"][0]["criteria"] == ["AC-01"]
+    args.extend(["--choose", "changed", "AC-02"])
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    for secret in ("Invoice totals", "Private author", "Private reviewer", "Private rationale"):
+        assert secret not in summary + raw
+    plan = restore_sheet_plan(records, "QA", raw.encode())
+    issued, = plan.sheets
+    assert issued.criteria == ("AC-02",)
+    row, = issued.reassessment.changes
+    assert row.previous_decision is None and row.current_decision is None
+    assert any("AC-01" in s and "accepted exception" in s for s in row.reasons)
+    check, = issued.sheet.checks
+    assert not any(check.observation.model_dump().values())
+    with pytest.raises(ValueError):
+        restore_sheet_plan(records, "QA", raw.replace("accepted exception", "accepted").encode())
+    assert all(store.load(k) == state for k, state in records.items())
+
+
+def test_duplicate_wording_leads_keep_decided_checks_separate(tmp_path):
+    from scopeproof_core.verification.reassessment import compare_for_rechecks
+    from scopeproof_core.verification.sheet_pack import sheet_plan
+    from tests.storage.test_requirement_trace import trace_selection
+
+    store = JsonReviewStore(tmp_path)
+    _, baseline, current, _ = trace_selection(store, duplicate=True)
+    records = {"baseline": baseline, "changed": current}
+    brief = compare_for_rechecks(baseline.bundle, current.bundle)
+    lead, = brief.wording_leads
+    assert lead.target_ids == ("AC-02", "AC-03") and lead.open_ids == ("AC-03",)
+    pairs = [("baseline", "changed")]
+    with pytest.raises(ValueError):
+        sheet_plan(records, "QA", [("changed", "AC-02")], reassessments=pairs)
+    result = sheet_plan(records, "QA", [("changed", "AC-03")], reassessments=pairs)
+    assert result.sheets[0].criteria == ("AC-03",)

@@ -426,6 +426,19 @@ def _recheck(
         row.criterion_id: row for row in brief.changes
         if row.previous_decision is not None and row.criterion_id in brief.open_checks
     }
+    # Preserve earlier receipts and default selections. Matching words under a new
+    # ID can add a blank check only when the reviewer explicitly selects that ID.
+    decisions = {r.criterion_id: r.decision for r in after.bundle.resolutions}
+    for cid in requested:
+        if cid in eligible:
+            continue
+        reasons = tuple(lead.summary() for lead in brief.wording_leads if cid in lead.open_ids)
+        if reasons:
+            eligible[cid] = RecheckRow(
+                criterion_id=cid, reasons=(*reasons, "Confirm the target independently"),
+                previous_decision=None, current_decision=decisions.get(cid),
+                disposition="Open check",
+            )
     if not eligible or set(requested) - eligible.keys():
         raise ValueError("Choose open checks tied to affected decisions on this baseline.")
     chosen = requested or list(eligible)

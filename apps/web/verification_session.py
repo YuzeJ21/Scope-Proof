@@ -78,6 +78,8 @@ def _offer_rechecks(
             f"{brief.previous_head}"
         )
         st.caption(brief.guidance)
+        for lead in brief.wording_leads:
+            st.text(lead.summary())
         if not brief.changes:
             st.caption("No changed requirements identified in this comparison.")
         for row in brief.changes:

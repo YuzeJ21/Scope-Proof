@@ -342,7 +342,12 @@ baseline and target, check the reasons and narrow the proposed open checks.
 Each target gets a separate blank worksheet. Keep the plan with the baseline
 IDs and reasons for checking returns. In the CLI, repeat
 `--from-reassessment BASELINE TARGET` with `--plan-checks --reviewer QA`.
-Use `--choose TARGET AC_ID` for each check to narrow the selection.
+Use `--choose TARGET AC_ID` for each check to narrow the selection. If a
+baseline ID disappeared or now means something else, **Inspect matching
+wording** opens its exact text under a different ID. Check the required
+evidence level on both sides. Additional matches are optional. Select a
+target ID explicitly to include it in a worksheet. The plan records why
+it was selected and leaves the new observation blank.
 
 To add an optional question before downloading a ZIP, select **Consider
 local AI questions** and choose a worksheet. Review its wording before

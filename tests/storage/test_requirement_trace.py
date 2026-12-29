@@ -13,7 +13,7 @@ from tests.reviews.test_comparison import bundle_with, evidence
 from tests.verification.test_plan import _refresh
 
 
-def trace_selection(store):
+def trace_selection(store, *, duplicate=False, current_decision="AC-02"):
     def build(key, definitions, decided=None):
         head = key[0] * 40
         bundle = bundle_with(*(
@@ -43,7 +43,9 @@ def trace_selection(store):
     return (
         build("anchor", {"AC-01": wording}),
         build("baseline", {"AC-01": wording}, "AC-01"),
-        build("changed", {"AC-01": other, "AC-02": wording}, "AC-02"),
+        build("changed", {
+            "AC-01": other, "AC-02": wording, **({"AC-03": wording} if duplicate else {}),
+        }, current_decision),
         build("different", {"AC-03": other}),
     )
 

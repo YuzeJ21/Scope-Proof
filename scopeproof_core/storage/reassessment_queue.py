@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from scopeproof_core.schemas.models import LocalReviewId, ReviewState
 from scopeproof_core.storage.json_store import JsonReviewStore
@@ -13,7 +13,7 @@ from scopeproof_core.storage.review_handoff import (
     ReportIssue,
     ReviewHandoff,
 )
-from scopeproof_core.verification.reassessment import RecheckRow, compare_for_rechecks
+from scopeproof_core.verification.reassessment import RecheckRow, WordingLead, compare_for_rechecks
 
 
 class _Row(BaseModel):
@@ -30,6 +30,7 @@ class DecisionPair(_Row):
     affected: tuple[RecheckRow, ...] = ()
     open_checks: tuple[str, ...] = ()
     target_reports: dict[str, tuple[ReportIssue, ...]]
+    wording_leads: tuple[WordingLead, ...] = Field(default=(), exclude_if=lambda v: not v)
 
 
 class DecisionQueue(_Row):
@@ -79,7 +80,7 @@ def _compare(
         target_accepted=target.recorded_final_acceptance,
         scope=brief.scope, guidance=brief.guidance, affected=affected,
         open_checks=() if target.recorded_final_acceptance else brief.open_checks,
-        target_reports=reports,
+        target_reports=reports, wording_leads=brief.wording_leads,
     )
 
 

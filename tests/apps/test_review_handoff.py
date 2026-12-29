@@ -2131,3 +2131,34 @@ def test_inspect_shared_ci_source_across_builds_and_replace_reports():
     next(b for b in app.button if b.label == "Inspect shared CI citation").click().run()
     assert not app.exception and app.session_state["reopened_review_id"] == "b"
     assert all(store.load(k) == v for k, v in records.items())
+
+
+def test_find_and_assign_moved_requirement_without_inheriting_decision(monkeypatch, capsys):
+    from scopeproof_core.cli import main
+    from tests.verification.test_sheet_pack import moved_requirement
+
+    store = JsonReviewStore(default_local_review_directory())
+    records = moved_requirement(store)
+    receipts = _capture_downloads(monkeypatch, "Download reassessment plan")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(records)).run()
+    app.toggle(key="handoff_reassess").set_value(True).run()
+    assert any("AC-01" in t.value and "AC-02" in t.value and "Same wording" in t.value
+               for t in app.text)
+    app.toggle(key="reassessment_pack").set_value(True).run()
+    next(m for m in app.multiselect if m.label == "Comparisons to assign").set_value([0]).run()
+    checks = next(m for m in app.multiselect if m.label == "Recheck in changed")
+    assert checks.value == ["AC-01"] and checks.options == ["AC-01", "AC-02"]
+    checks.set_value(["AC-02"]).run()
+    app.text_input(key="reassessment_reviewer").set_value("QA").run()
+    consent = next(c for c in app.checkbox if c.label.startswith("Include the selected wording"))
+    consent.check().run()
+    assert not app.exception
+    assert main([
+        "handoff", *records, "--storage-dir", str(store.directory), "--plan-checks",
+        "--reviewer", "QA", "--from-reassessment", *records, "--choose", "changed", "AC-02",
+    ]) == 0
+    assert json.loads(receipts[-1]()) == json.loads(capsys.readouterr().out)
+    next(b for b in app.button if b.label == "Inspect matching wording").click().run()
+    assert not app.exception and app.session_state["reopened_review_id"] == "changed"
+    assert all(store.load(k) == state for k, state in records.items())

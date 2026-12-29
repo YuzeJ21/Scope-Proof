@@ -1540,7 +1540,9 @@ def _reassessment_pack(
     labels = []
     for pair in queue.comparisons:
         checks = [row for row in pair.affected if row.criterion_id in pair.open_checks]
-        if not checks or pair.target_accepted or pair.scope == "unavailable":
+        if pair.target_accepted or pair.scope == "unavailable":
+            continue
+        if not checks and not any(lead.open_ids for lead in pair.wording_leads):
             continue
         target = sources[pair.target].review
         options.append((pair, checks))
@@ -1574,11 +1576,33 @@ def _reassessment_pack(
             st.text(f"{key} · {state.review.head_sha} · Revision {state.criteria_revision.number}")
         for row in rows:
             st.text(" · ".join((row.criterion_id, *row.reasons)))
-        ids = [row.criterion_id for row in rows]
+        proposed = [row.criterion_id for row in rows]
+        ids = list(proposed)
+        if pair.wording_leads:
+            st.caption(
+                "Check the definitions before selecting a different ID. Matching words alone "
+                "do not transfer evidence or decisions."
+            )
+            for lead in pair.wording_leads:
+                st.text(lead.summary())
+                ids.extend(lead.open_ids)
+            ids = list(dict.fromkeys(ids))
+            with st.expander("Compare confirmed wording and required evidence"):
+                for label, rid, selected_ids in (
+                    ("Baseline", pair.baseline, {m.baseline_id for m in pair.wording_leads}),
+                    ("Target", pair.target, set(ids)),
+                ):
+                    for criterion in sources[rid].bundle.criteria:
+                        if criterion.criterion_id in selected_ids:
+                            st.text(
+                                f"{label} · {criterion.criterion_id} · "
+                                f"{criterion.required_evidence_level.value} · {criterion.text}"
+                            )
         if len(ids) > MAX_CHECKS:
             st.warning(f"Choose up to {MAX_CHECKS} of the {len(ids)} affected checks.")
         chosen = st.multiselect(
-            f"Recheck in {pair.target}", ids, default=ids if len(ids) <= MAX_CHECKS else [],
+            f"Recheck in {pair.target}", ids,
+            default=proposed if len(proposed) <= MAX_CHECKS else [],
             max_selections=MAX_CHECKS, key=f"recheck_rows_{pin}_{i}",
             help="Clear all checks to omit this comparison.",
         )
@@ -1662,6 +1686,10 @@ def _reassess(
         st.text(" · ".join((row.criterion_id, label, row.disposition, *row.reasons)))
         for report in pair.target_reports.get(row.criterion_id, ()):
             st.text(f"Target · {_report(report)} · {report.artifact_sha256}")
+    if pair.wording_leads:
+        st.caption("Matching wording is a lead only. Check each target definition separately.")
+        for lead in pair.wording_leads:
+            st.text(lead.summary())
     if 0 < len(pair.open_checks) <= MAX_CHECKS:
         st.caption("Fresh checks on the target · " + ", ".join(pair.open_checks))
         if st.button("Start fresh checks on target", key=f"queue_start_{pin}_{selected}"):
@@ -1682,6 +1710,15 @@ def _reassess(
     )
     if st.button("Inspect baseline decision", key=f"queue_before_{pin}_{selected}_{cid}"):
         return InboxTarget(pair.baseline, cid)
+    for lead in pair.wording_leads:
+        if lead.baseline_id != cid:
+            continue
+        match = st.selectbox(
+            "Target with the same wording", list(lead.target_ids),
+            index=None if len(lead.target_ids) > 1 else 0, key=f"moved_{pin}_{selected}_{cid}",
+        )
+        if match and st.button("Inspect matching wording", key=f"match_{pin}_{selected}_{match}"):
+            return InboxTarget(pair.target, match)
     if any(item.criterion_id == cid for item in target.criteria) and st.button(
         "Inspect target requirement", key=f"queue_after_{pin}_{selected}_{cid}",
     ):
@@ -1771,6 +1808,8 @@ def _plan_selected_builds(
             f"Target {target_id} revision {brief.current_revision}"
         )
     st.caption(brief.guidance)
+    for lead in brief.wording_leads:
+        st.text(lead.summary())
     before = {c.criterion_id: c for c in baseline.criteria}
     after = {c.criterion_id: c for c in current.criteria}
     for row in brief.changes:
