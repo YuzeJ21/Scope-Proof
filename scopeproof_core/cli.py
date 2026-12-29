@@ -205,6 +205,7 @@ from scopeproof_core.verification.decision_questions import (
     challenge_text,
 )
 from scopeproof_core.verification.handoff_returns import compare_returns, reconcile_returns
+from scopeproof_core.verification.interaction_guide import InteractionGuide
 from scopeproof_core.verification.interactions import (
     QUESTIONS,
     Pair,
@@ -672,20 +673,24 @@ def _session_ci(
 
 def _plan_session(
     bundle: ReviewBundle, args: argparse.Namespace, digests: tuple[str, ...], reply: str | None,
+    *, interaction: InteractionGuide | None = None,
 ) -> str:
-    plain = export_session(bundle, args.reviewer, args.criterion, planned_ci=digests)
+    selected = interaction.checks if interaction else args.criterion
+    plain = export_session(
+        bundle, args.reviewer, selected, planned_ci=digests, interaction=interaction,
+    )
     if not args.idea_request and reply is None:
         return plain
     request = SessionIdeaRequest.from_sheet(read_sheet(plain.encode()))
     if reply is None:
         return request.prompt()
     suggestions = request.read(reply)
-    choices = {args.criterion[n - 1]: idea for n, idea in suggestions.items()}
+    choices = {selected[n - 1]: idea for n, idea in suggestions.items()}
     if not args.use_question:
         plans = verification_plans(bundle)
         return "\n\n".join((
             "Local preview. No check ran. Each extra question is optional.",
-            *(compare_question(plans[cid], choices.get(cid)) for cid in args.criterion),
+            *(compare_question(plans[cid], choices.get(cid)) for cid in selected),
             "Keep the original selection. Add --use-question AC-XX for each question "
             f"you want and --expected-reply-sha256 {sha256(reply.encode()).hexdigest()}",
         ))
@@ -693,7 +698,7 @@ def _plan_session(
     if len(chosen) != len(args.use_question) or chosen - choices.keys():
         raise ValueError("Choose each question once from the numbered preview.")
     return export_session(
-        bundle, args.reviewer, args.criterion, planned_ci=digests,
+        bundle, args.reviewer, selected, planned_ci=digests, interaction=interaction,
         extras={cid: choices[cid] for cid in args.use_question},
     )
 
@@ -776,7 +781,6 @@ def _verification_session(args: argparse.Namespace) -> int:
     pairs = bool(args.pair_request or args.pair or args.pair_reply is not None)
     if pairs and (
         not args.criterion or len(args.criterion) < 2 or (args.pair and len(args.criterion) != 2)
-        or args.use_question or args.recovery_plan
         or ((args.scenario or args.preview_scenarios) and args.use_pair is None)
     ):
         raise ValueError("Select two checks for a manual pair or at least two for suggestions.")
@@ -784,6 +788,10 @@ def _verification_session(args: argparse.Namespace) -> int:
         args.use_pair is not None and not (args.pair or args.pair_reply is not None)
     ):
         raise ValueError("Use --use-pair and --pair-sha256 with a manual pair or reply.")
+    if pairs and args.use_pair is None and (
+        args.idea_request or args.idea_reply is not None or args.recovery_plan
+    ):
+        raise ValueError("Choose a pair with --use-pair and --pair-sha256 first.")
     pair_reply = (
         _read_idea_reply(args.pair_reply, None) if args.pair_reply is not None else None
     )
@@ -843,15 +851,7 @@ def _verification_session(args: argparse.Namespace) -> int:
                     output = menu.model_dump_json(indent=2)
                 else:
                     chosen = menu.select(args.use_pair, args.pair_sha256)
-                    output = export_session(
-                        state.bundle, args.reviewer, chosen.checks, planned_ci=digests,
-                        interaction=chosen,
-                    )
-        elif args.recovery_plan:
-            sheet = export_session(state.bundle, args.reviewer, args.criterion, planned_ci=digests)
-            output = recovery_checklist(
-                read_sheet(sheet.encode()), sources, reports.current, reports.disagreements,
-            ).model_dump_json(indent=2)
+                    output = _plan_session(state.bundle, args, digests, reply, interaction=chosen)
         elif args.related:
             plans = verification_plans(state.bundle)
             output = related_checks(plans, reports.current).model_dump_json(indent=2)
@@ -878,6 +878,10 @@ def _verification_session(args: argparse.Namespace) -> int:
                 else summary.export_remaining(args.remaining) if args.remaining is not None
                 else summary.model_dump_json(indent=2)
             )
+        if args.recovery_plan:
+            output = recovery_checklist(
+                read_sheet(output.encode()), sources, reports.current, reports.disagreements,
+            ).model_dump_json(indent=2)
         if args.preview_scenarios or args.scenario:
             blank = read_sheet(output.encode())
             menu = ScenarioMenu.for_sheet(blank)
@@ -2645,12 +2649,13 @@ def _parser() -> argparse.ArgumentParser:
     session_ci.add_argument("--manifest", metavar="FILE", help="Current CI input")
     session_ci.add_argument("--saved-comparison", metavar="FILE", help="Saved CI comparison")
     session.add_argument("--previous-manifest", metavar="FILE", help="Original CI input")
-    ideas = session.add_mutually_exclusive_group()
-    ideas.add_argument("--pair", choices=QUESTIONS, help="Compare two open checks in order")
-    ideas.add_argument("--pair-request", action="store_true", help="Preview a pairing request")
-    ideas.add_argument("--pair-reply", metavar="FILE", help="Review proposed pairs locally")
+    pairs = session.add_mutually_exclusive_group()
+    pairs.add_argument("--pair", choices=QUESTIONS, help="Compare two open checks in order")
+    pairs.add_argument("--pair-request", action="store_true", help="Preview a pairing request")
+    pairs.add_argument("--pair-reply", metavar="FILE", help="Review proposed pairs locally")
     session.add_argument("--use-pair", type=int, help="Export two blank checks from pair N")
     session.add_argument("--pair-sha256", help="Fingerprint from the interaction preview")
+    ideas = session.add_mutually_exclusive_group()
     ideas.add_argument("--idea-request", action="store_true", help="Preview a local AI request")
     ideas.add_argument("--idea-reply", metavar="FILE", help="Inspect suggested questions locally")
     session.add_argument("--expected-reply-sha256", help="Fingerprint from the question preview")

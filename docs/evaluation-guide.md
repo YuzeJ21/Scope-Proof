@@ -741,8 +741,14 @@ In `verification-session`, add `--pair order` to two selected checks for a
 manual preview. Alternatively, use `--pair-request` with two or more checks,
 then replace that flag with `--pair-reply FILE`. Repeat the preview command
 with `--use-pair 1 --pair-sha256 PREVIEW_SHA256` to export two blank checks.
-Keep the same reviewer, original selection and CI inputs. To add specific
-cases, keep those pair arguments when previewing and choosing scenarios.
+Keep the same reviewer, original selection and CI inputs. With the selected
+pair arguments, use `--recovery-plan` to inspect gaps for just those two
+checks. For optional questions, add `--idea-request` instead. The request
+numbers the two checks in the chosen order, even if the original list had
+more entries. Replace it with `--idea-reply FILE` to preview the suggestions.
+Keep `--use-question ID` and `--expected-reply-sha256 HASH` with the reply
+and pair arguments when previewing and choosing scenarios. Changing the
+order or interaction requires a fresh question request.
 
 Choose up to 50 open requirements. Optionally turn on **Plan these checks
 with a local AI assistant**. Review the selected wording before copying the

@@ -152,3 +152,69 @@ def test_no_untrusted_text_or_stale_selections_in_pair_guide():
     for other in (request(reviewer="Other"), request(("AC-01", "AC-02")), request(ci=("e"*64,))):
         with pytest.raises(ValueError):
             other.read(raw)
+
+
+def test_questions_follow_the_chosen_pair_instead_of_the_original_selection(tmp_path, capsys):
+    from tests.verification.test_session_ideas import fixture_reply
+
+    state, _, _, manifest, _ = ci_comparison_inputs()
+    store = JsonReviewStore(tmp_path / "saved")
+    path = store.save(state)
+    before = path.read_bytes()
+    ci = tmp_path / "results.json"
+    ci.write_bytes(manifest)
+    cmd = [
+        "verification-session", state.review.review_id, "--storage-dir", str(store.directory),
+        "--reviewer", "Private QA", "--criterion", "AC-01", "--criterion", "AC-02",
+        "--criterion", "AC-03", "--manifest", str(ci),
+    ]
+    assert main([*cmd, "--pair-request"]) == 0
+    request = json.loads(capsys.readouterr().out.splitlines()[-1])
+    pairs = tmp_path / "pairs.json"
+    pairs.write_text(pairing(request))
+    preview = [*cmd, "--pair-reply", str(pairs)]
+    with pytest.raises(SystemExit):
+        main([*preview, "--idea-request"])
+    capsys.readouterr()
+
+    def select():
+        assert main(preview) == 0
+        pin = json.loads(capsys.readouterr().out)["preview_sha256"]
+        return [*preview, "--use-pair", "1", "--pair-sha256", pin]
+
+    chosen = select()
+    assert main([*chosen, "--recovery-plan"]) == 0
+    recovery = json.loads(capsys.readouterr().out)
+    assert recovery["selected"] == ["AC-03", "AC-01"]
+    assert recovery["manifest_sha256"] == [sha256(manifest).hexdigest()]
+    assert "AC-02" not in str(recovery)
+    assert main([*chosen, "--idea-request"]) == 0
+    prompt = capsys.readouterr().out
+    assert all(value not in prompt for value in ("Private QA", "AC-03", "category_filter"))
+    question = json.loads(prompt.splitlines()[-1])
+    assert question["requirements"] == [request["requirements"][i] for i in (2, 0)]
+    reply = tmp_path / "reply.json"
+    reply.write_text(fixture_reply(question))
+    include = [
+        "--idea-reply", str(reply), "--expected-reply-sha256",
+        sha256(reply.read_bytes()).hexdigest(), "--use-question",
+    ]
+    with pytest.raises(SystemExit):
+        main([*chosen, *include, "AC-02"])
+    capsys.readouterr()
+    assert main([*chosen, *include, "AC-03"]) == 0
+    issued = read_sheet(capsys.readouterr().out.encode())
+    assert issued.planned_ci == (sha256(manifest).hexdigest(),)
+    first, second = issued.checks
+    assert first.criterion_id == "AC-03" and first.extra.focus == "empty"
+    assert second.criterion_id == "AC-01" and not second.extra
+    assert first.interaction == second.interaction and first.interaction.focus == "order"
+    for change in ({"focus": "exception"}, {"first": 1, "second": 3}):
+        edited = json.loads(pairing(request))
+        edited["pairs"][0].update(change)
+        pairs.write_text(json.dumps(edited))
+        changed = select()
+        with pytest.raises(SystemExit):
+            main([*changed, *include, "AC-01"])
+        capsys.readouterr()
+    assert path.read_bytes() == before

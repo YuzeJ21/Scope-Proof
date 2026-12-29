@@ -100,7 +100,9 @@ def test_selected_rule_cases_travel_through_capture_and_return_without_filling_r
     assert not app.session_state["review_state"].review.final_acceptance
 
 
-def test_cli_and_workbench_issue_identical_pair_with_boundary_cases(monkeypatch, capsys):
+def test_cli_and_workbench_issue_identical_pair_with_boundary_cases(monkeypatch, capsys, tmp_path):
+    from hashlib import sha256
+
     from scopeproof_core.cli import main
     from tests.verification.test_session_replan import scenario_build
 
@@ -116,11 +118,29 @@ def test_cli_and_workbench_issue_identical_pair_with_boundary_cases(monkeypatch,
     assert main(args) == 0
     pair = json.loads(capsys.readouterr().out)
     args += ["--use-pair", "1", "--pair-sha256", pair["preview_sha256"]]
+    assert main([*args, "--idea-request"]) == 0
+    prompt = capsys.readouterr().out.rstrip()
+    request = json.loads(prompt.splitlines()[-1])
+    raw = json.dumps({
+        "context": request["context"],
+        "suggestions": [{"check": 2, "quote": "Never include inactive rows.",
+                         "focus": "permission"}],
+    })
+    reply = tmp_path / "ideas.json"
+    reply.write_text(raw)
+    args += ["--idea-reply", str(reply)]
+    assert main(args) == 0
+    digest = sha256(raw.encode()).hexdigest()
+    assert digest in capsys.readouterr().out
+    args += ["--use-question", "AC-02", "--expected-reply-sha256", digest]
     assert main([*args, "--preview-scenarios"]) == 0
     pin = json.loads(capsys.readouterr().out)["preview_sha256"]
     assert main([*args, "--scenarios-sha256", pin, "--scenario", "AC-01.1"]) == 0
     issued = capsys.readouterr().out
     assert "Check AC-01 then AC-02" in issued and "Count 11" in issued
+    one, two = json.loads(issued)["checks"]
+    assert "extra" not in one and two["extra"]["focus"] == "permission"
+    assert all(not any(c["observation"].values()) for c in (one, two))
 
     downloads = _capture_downloads(monkeypatch, "Download verification session")
     app = _reopen(new_app(), state.review.review_id)
@@ -131,6 +151,10 @@ def test_cli_and_workbench_issue_identical_pair_with_boundary_cases(monkeypatch,
     next(t for t in app.toggle if t.label == "Explore interactions").set_value(True).run()
     next(s for s in app.selectbox if s.label == "Interaction to explore").set_value("order").run()
     next(c for c in app.checkbox if c.label.startswith("Use only this pair")).check().run()
+    next(t for t in app.toggle if t.label.startswith("Plan these checks")).set_value(True).run()
+    assert any(c.value == prompt for c in app.code)
+    _field(app, "Session suggestions (JSON)").set_value(raw).run()
+    next(w for w in app.checkbox if w.label == "Include this question for AC-02").check().run()
     next(t for t in app.toggle if t.label == "Add scenario guides").set_value(True).run()
     next(m for m in app.multiselect if m.label == "Cases to include").set_value(["AC-01.1"]).run()
     assert not app.exception
