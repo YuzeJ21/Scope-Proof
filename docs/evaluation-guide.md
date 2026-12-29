@@ -2598,6 +2598,20 @@ The second command also checks the original XML hashes, restores order and
 recomputes the entire receipt. Use `--output rebuilt.zip` instead of
 `--check reports.zip` if the old ZIP is unavailable.
 
+If you received only the ZIP and receipt, supply **Receipt for received ZIP**
+when searching one worksheet or the whole workbook. A mismatch stops that
+search and leaves observations untouched. **Download received ZIP comparison**
+produces the same JSON as this offline check.
+
+```sh
+scopeproof inspect-junit-pack reports.zip --receipt receipt.json
+```
+
+The comparison checks the ZIP and ordered member digests, counts, duplicate
+reports and opposing results. It cannot check original XML, ID mode or who
+prepared the files. Both files could have changed together. Verify the source
+and tested commit separately before using a report.
+
 Without a receipt, `--check` compares prepared bytes in input order.
 Changed diagnostics can produce identical prepared reports. Use the same
 ID mode when restoring. Review retained names before sharing or add

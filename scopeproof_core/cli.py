@@ -220,6 +220,7 @@ from scopeproof_core.verification.issue_assignments import compare_issued, plan_
 from scopeproof_core.verification.junit_pack import (
     MAX_PACK_RECEIPT_BYTES,
     check_report_count,
+    inspect_received_pack,
     pack_junit_reports,
     restore_junit_pack,
 )
@@ -2423,6 +2424,17 @@ def _inspect_ci_artifact(args: argparse.Namespace) -> int:
     return 0
 
 
+def _inspect_junit_pack(args: argparse.Namespace) -> int:
+    raw = _read_bounded_regular_file(
+        Path(args.receipt), max_bytes=MAX_PACK_RECEIPT_BYTES, label="JUnit pack receipt",
+    )
+    archive = ReportArchive.read(_read_bounded_regular_file(
+        Path(args.archive), max_bytes=MAX_CI_ARTIFACT_BYTES, label="Received report ZIP",
+    ))
+    print(inspect_received_pack(archive, raw).model_dump_json(indent=2))
+    return 0
+
+
 def _pack_junit_reports(args: argparse.Namespace) -> int:
     check_report_count(len(args.reports))
     destination = Path(args.output if args.output is not None else args.check)
@@ -3633,6 +3645,12 @@ def _parser() -> argparse.ArgumentParser:
         help="Find the original XML and check any ZIP hash in a local JUnit receipt",
     )
     inspect_archive.set_defaults(handler=_inspect_ci_artifact)
+    delivered = commands.add_parser(
+        "inspect-junit-pack", help="Compare a received ZIP and pack receipt without original XML",
+    )
+    delivered.add_argument("archive", metavar="REPORTS.zip")
+    delivered.add_argument("--receipt", metavar="FILE", required=True)
+    delivered.set_defaults(handler=_inspect_junit_pack)
     pack = commands.add_parser(
         "pack-junit-reports",
         help="Prepare or reproduce a small report-only ZIP from separate JUnit XML files",

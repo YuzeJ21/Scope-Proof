@@ -692,3 +692,45 @@ def test_pack_receipt_rejects_changed_counts_and_wrong_modes_without_writing(tmp
             main(use)
         output = capsys.readouterr()
         assert not output.out and "Private edit" not in output.err and not dest.exists()
+
+
+@pytest.mark.parametrize("opaque", [False, True])
+def test_inspect_received_pack_without_the_original_xml(tmp_path, capsys, opaque):
+    from scopeproof_core.verification.junit_pack import pack_junit_reports
+
+    left = _RAW.replace(b'name="rows"', b'name="rows" assertions="0"')
+    other = left.replace(b"<failure>private</failure>", b"")
+    pack = pack_junit_reports([left, other, left], opaque_ids=opaque)
+    path, receipt = tmp_path / "received.zip", tmp_path / "receipt.json"
+    path.write_bytes(pack.payload)
+    receipt.write_text(pack.model_dump_json())
+    args = ["inspect-junit-pack", str(path), "--receipt", str(receipt)]
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    report = json.loads(raw)
+    assert report["archive_sha256"] == sha256(pack.payload).hexdigest()
+    assert report["receipt_sha256"] == sha256(receipt.read_bytes()).hexdigest()
+    assert report["repeated_tests"] == 4 and report["conflicting_tests"] == 1
+    assert report["members"][2]["same_bytes_as"] == 1
+    assert report["members"][0]["zero_assertion_passes"] == 1
+    assert not report["originals_checked"] and not report["id_mode_checked"]
+    assert not any(s in raw for s in (sha256(left).hexdigest(), "backend", "private", "csv"))
+    data = json.loads(receipt.read_bytes())
+    first, *rest = data["members"]
+    for modified in (
+        dict(data, guidance="Private new guidance"), dict(data, repeated_tests=2),
+        dict(data, conflicting_tests=0), dict(data, archive_sha256="1" * 64),
+        dict(data, members=rest), dict(data, members=[dict(first, passed=100), *rest]),
+        dict(data, members=[dict(first, report_sha256="b" * 64), *rest]),
+        dict(data, members=[dict(first, zero_assertion_passes=0), *rest]),
+    ):
+        receipt.write_text(json.dumps(modified))
+        with pytest.raises(SystemExit):
+            main(args)
+        output = capsys.readouterr()
+        assert not output.out and "Private new guidance" not in output.err
+    receipt.write_text(pack.model_dump_json())
+    path.write_bytes(pack.payload[:-1])
+    with pytest.raises(SystemExit):
+        main(args)
+    assert not capsys.readouterr().out

@@ -835,3 +835,47 @@ def test_search_loose_reports_across_assignments_and_keep_conflicts_out_of_retur
     first, other = WorksheetArchive.read(downloads[-1](), returns_only=True).sheets
     assert first.checks[0].observation.scenario == "Keep this draft"
     assert not any(other.checks[0].observation.model_dump().values())
+
+
+def test_received_pack_comparison_expires_and_never_fills_a_draft(monkeypatch, tmp_path, capsys):
+    from scopeproof_core.cli import main
+    from scopeproof_core.verification.junit_pack import pack_junit_reports
+    from tests.verification.test_candidate_reports import mixed_workbook
+
+    book, files, _ = mixed_workbook()
+    xml = b'<testsuite name="private"><testcase name="shared"/></testsuite>'
+    failed = xml.replace(b'/>', b'><failure>Private failure</failure></testcase>')
+    pack = pack_junit_reports([xml, failed])
+    downloads = _capture_downloads(monkeypatch, "Download received ZIP comparison")
+    app = new_app()
+    _open(app, book)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    _field(app, "What did you check?").set_value("Keep this draft").run()
+    next(u for u in app.file_uploader if u.label == "Original CI files for this ZIP").set_value([
+        ("m.json", b, "application/json") for b in files
+    ]).run()
+    upload = next(
+        u for u in app.file_uploader if u.label == "Search a report ZIP across worksheets"
+    )
+    upload.set_value(("received.zip", pack.payload, "application/zip")).run()
+    assert not downloads
+    picker = next(u for u in app.file_uploader if u.label == "Receipt for received ZIP")
+    receipt = pack.model_dump_json().encode()
+    picker.set_value(("receipt.json", receipt, "application/json")).run()
+    assert not app.exception and any("opposing results" in w.value for w in app.warning)
+    assert any("Several worksheets" in w.value for w in app.warning)
+    path, pin = tmp_path / "received.zip", tmp_path / "pin.json"
+    path.write_bytes(pack.payload)
+    pin.write_bytes(receipt)
+    read = downloads[-1]
+    assert main(["inspect-junit-pack", str(path), "--receipt", str(pin)]) == 0
+    assert read() == capsys.readouterr().out
+    damaged = receipt.replace(b'"conflicting_tests":1', b'"conflicting_tests":0')
+    app.file_uploader(key=picker.key).set_value(("changed.json", damaged, "application/json")).run()
+    assert not app.exception and any("receipt differs" in w.value for w in app.warning)
+    assert not any("Several worksheets" in w.value for w in app.warning)
+    with pytest.raises(DeferredExportUnavailable):
+        read()
+    assert _field(app, "What did you check?").value == "Keep this draft"
+    assert not _field(app, "What did you observe?").value
