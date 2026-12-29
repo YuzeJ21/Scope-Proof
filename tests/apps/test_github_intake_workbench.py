@@ -1271,3 +1271,53 @@ def test_staged_section_opens_preview_once_and_never_prepares_an_ambiguous_list(
     assert not app.toggle(key="checklist_mode").value
     assert app.text_area(key="requirements_input").value == body
     assert not app.session_state["criteria"] and app.button(key="run_analysis").disabled
+
+
+def test_keep_reviewer_edits_and_include_a_new_rule_outside_an_unchanged_checklist():
+    from scopeproof_core.schemas.models import EvidenceLevel
+    from tests.apps.test_streamlit_app import new_app
+
+    app = new_app()
+    snapshot = public_snapshot().model_copy(update={"description": PR_TEXT})
+    app.session_state["snapshot"] = snapshot
+    app.run()
+    next(b for b in app.button if b.label == PR_DRAFT).click().run()
+    app.button(key=f"prepare_list_{source_text_sha256(PR_TEXT)}").click().run()
+    app.selectbox(key="criterion_level_AC-02").set_value(EvidenceLevel.E3)
+    app.text_input(key="criterion_text_AC-01").set_value("Keep active filters").run()
+    app.text_input(key="criteria_source_confirmer").set_value("Fixture reviewer").run()
+    app.button(key="confirm_criteria").click().run()
+    assert app.session_state["criteria_confirmed"]
+    updated = PR_TEXT + "\n## Access\nExport totals only if approved."
+
+    def refresh(body):
+        app.session_state["snapshot"] = snapshot.model_copy(update={"description": body})
+        app.run()
+        assert not app.exception and app.button(key="run_analysis").disabled
+        return next(
+            m for m in app.multiselect if m.label == "Include surrounding lines from update"
+        )
+
+    picker = refresh(updated)
+    assert not picker.value
+    table, = [t.value for t in app.dataframe if "Surrounding wording" in t.value]
+    assert list(table["Surrounding wording"]) == ["Export totals only if approved."]
+    assert list(table["Compare with"]) == ["AC-02"]
+    picker.set_value([7]).run()
+    assert not any(b.label.startswith("Update description and keep") for b in app.button)
+    next(b for b in app.button if b.label == "Stage reconciled checklist").click()
+    changed = updated.replace("approved", "authorized")
+    picker = refresh(changed)
+    assert not picker.value and app.text_area(key="requirements_input").value == PR_TEXT
+    picker.set_value([7]).run()
+    next(b for b in app.button if b.label == "Stage reconciled checklist").click().run()
+    assert not app.exception and app.button(key="run_analysis").disabled
+    assert not app.session_state["criteria_source_provenance"]
+    assert not app.session_state["criteria_confirmed"] and not app.session_state["resolutions"]
+    first, second, extra = app.session_state["criteria"]
+    assert first.text == "Keep active filters"
+    assert second.required_evidence_level == EvidenceLevel.E3
+    assert (extra.criterion_id, extra.text, extra.source_span) == (
+        "AC-03", "Export totals only if authorized.", "L7",
+    )
+    assert app.text_area(key="requirements_input").value == changed

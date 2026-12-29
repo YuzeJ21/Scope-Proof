@@ -1767,6 +1767,12 @@ checkbox marks. Open **What replacement will discard** to copy the current
 wording, priorities, required evidence levels and unsubmitted add or split
 inputs before starting over. Further edits clear replacement consent.
 
+**Changes outside the checklist** groups exact lines by section and shows
+where their counts changed, even if the checklist stayed the same. Read each
+side of a rewrite separately. A suggested ID refers to the proposed draft.
+Use **Include surrounding lines from update** to add a new condition without
+discarding your edits. Review the resulting IDs before staging.
+
 For PR and linked issue checklists, **Update description and keep criterion edits**
 is available when the original items still match in order and each prepared
 criterion still points to its original line. Review the surrounding changes
@@ -1800,7 +1806,11 @@ scopeproof reconcile-checklist --requirements ticket.md --criteria draft.json \
   --updated revised.md --apply PREVIEW_SHA256 --output revised.json
 ```
 
-Use `--include-line 6` on both commands to add line 6 of the updated ticket.
+In `surrounding_changes`, use the line numbers to inspect the two source files.
+The preview omits the unselected text. If `surrounding_incomplete` is true,
+compare the full sources manually because the preview cannot account for
+all surrounding lines. Use `--include-line 6` on both commands to add line 6
+of the updated ticket.
 If the preview lists unmatched rows, add `--retire AC-02` to the apply
 command for an unmatched AC-02. Repeat once per unmatched ID. You can
 leave the original draft in place by skipping the apply command.

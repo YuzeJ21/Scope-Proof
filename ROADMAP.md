@@ -256,6 +256,10 @@ selected checklist items together. Keep local cues visible even when the
 assistant overlooks a line or asks a different question. Only an explicit
 selection adds original wording to the draft.
 
+Compare changes outside the list by section, even when all checklist items
+stay the same. Review the affected wording and add new conditions to the
+updated draft without discarding edits or reusing the earlier confirmation.
+
 Preview additions and moves in a revised checklist. Preserve reviewer edits,
 IDs and required evidence levels for unique matches in the workbench or CLI.
 When an item disappears or changes, review the earlier edits, explicitly

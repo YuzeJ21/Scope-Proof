@@ -163,3 +163,53 @@ def test_reconciliation_refuses_ambiguous_or_incomplete_matches():
     rows[0].source_span = None
     with pytest.raises(ValueError):
         reconcile_checklist(EARLIER, UPDATED, rows)
+
+
+def test_review_surrounding_constraints_separately_from_list_edits(tmp_path, capsys):
+    before, after, edits, result = [tmp_path / n for n in ("old", "new", "draft", "out")]
+    before.write_text(EARLIER)
+    updated = EARLIER.replace("Admins only", "Show totals only if approved.")
+    after.write_text(updated)
+    edits.write_text(NormalizedCriteriaDocument(
+        schema_version=1, source_text_sha256=source_text_sha256(EARLIER), criteria=draft()[:2],
+    ).model_dump_json())
+    args = ["reconcile-checklist", "--requirements", str(before), "--updated", str(after),
+            "--criteria", str(edits)]
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    assert "Admins only" not in raw and "only if approved" not in raw
+    preview = json.loads(raw)
+    assert len(preview["rows"]) == 2 and not preview["confirmed"]
+    old, new = preview["surrounding_changes"]
+    assert old["earlier_lines"] == [5] and not old["updated_lines"]
+    assert new["updated_lines"] == [5] and not new["earlier_lines"]
+    assert new["related_id"] == "AC-02" and "prerequisite" in new["question"]
+    choose = [*args, "--include-line", "5"]
+    with pytest.raises(SystemExit):
+        main([*choose, "--apply", preview["preview_sha256"], "--output", str(result)])
+    assert not result.exists()
+    assert main(choose) == 0
+    pin = json.loads(capsys.readouterr().out)["preview_sha256"]
+    assert main([*choose, "--apply", pin, "--output", str(result)]) == 0
+    assert not json.loads(capsys.readouterr().out)["confirmed"]
+    rows = NormalizedCriteriaDocument.model_validate_json(result.read_bytes()).criteria_for_source(
+        updated,
+    )
+    assert rows[0].text == "Keep active filters" and rows[1].required_evidence_level == "E3"
+    assert (rows[2].source_span, rows[2].text) == ("L5", "Show totals only if approved.")
+
+
+def test_scope_changes_preserve_ambiguity_and_warn_on_incomplete_lists():
+    from scopeproof_core.criteria.reconciliation import preview_reconciliation
+
+    old = EARLIER + "\nNo copying"
+    revised = UPDATED + "\nNo copying\nNo copying\nShow totals within 5 seconds."
+    plan = preview_reconciliation(old, revised, draft()[:2])
+    repeat, limit = plan.surrounding_changes
+    assert repeat.earlier_lines == (6,) and repeat.updated_lines == (7, 8)
+    assert limit.updated_lines == (9,) and limit.related_id == "AC-02"
+    assert "limit" in limit.question
+    moved = preview_reconciliation(old, UPDATED + "\nNo copying", draft()[:2])
+    assert not moved.surrounding_changes
+    partial = preview_reconciliation(old, revised + "\nMore" * 200, draft()[:2])
+    assert partial.surrounding_incomplete and not partial.surrounding_changes

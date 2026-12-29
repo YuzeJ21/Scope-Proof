@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, computed_field
 
 from scopeproof_core.criteria.checklist import ChecklistPreview, OtherLine, preview_checklist
+from scopeproof_core.criteria.scope_questions import compare_lines
 from scopeproof_core.schemas.models import Criterion, normalized_criteria_sha256, source_text_sha256
 
 
@@ -16,6 +17,15 @@ class ChecklistMatch(BaseModel, strict=True, extra="forbid", frozen=True):
     earlier_span: str | None
     source_wording: str
     criterion: Criterion
+
+
+class SurroundingChange(BaseModel, strict=True, extra="forbid", frozen=True):
+    """Exact wording in the same section. Do not copy unselected text to a CLI receipt."""
+
+    earlier_lines: tuple[Annotated[int, Field(gt=0)], ...] = Field(max_length=200)
+    updated_lines: tuple[Annotated[int, Field(gt=0)], ...] = Field(max_length=200)
+    related_id: str | None = Field(pattern=r"^AC-\d{2,}$")
+    question: str | None = Field(max_length=256)
 
 
 class ChecklistReconciliation(BaseModel, strict=True, extra="forbid", frozen=True):
@@ -26,6 +36,10 @@ class ChecklistReconciliation(BaseModel, strict=True, extra="forbid", frozen=Tru
     rows: tuple[ChecklistMatch, ...] = Field(min_length=1, max_length=100)
 
     unmatched: tuple[ChecklistMatch, ...] = Field(default=(), max_length=100)
+    surrounding_changes: tuple[SurroundingChange, ...] = Field(
+        default=(), max_length=400, exclude_if=lambda v: not v,
+    )
+    surrounding_incomplete: bool = Field(default=False, exclude_if=lambda v: not v)
 
     def prepare(self, retire: list[str]) -> list[Criterion]:
         expected = {r.criterion.criterion_id for r in self.unmatched}
@@ -65,6 +79,38 @@ def _other_key(row: OtherLine) -> tuple[str, str]:
     return _key(row.section), _key(row.text)
 
 
+def _surrounding_changes(
+    earlier: ChecklistPreview, current: ChecklistPreview, matches: list[ChecklistMatch],
+) -> tuple[SurroundingChange, ...]:
+    def positions(preview: ChecklistPreview) -> dict[tuple[str, str], list[int]]:
+        groups: dict[tuple[str, str], list[int]] = {}
+        for line in preview.other_lines:
+            groups.setdefault((line.section, line.text), []).append(line.number)
+        return groups
+
+    if earlier.beyond_preview or current.beyond_preview:
+        return ()
+    before, after = positions(earlier), positions(current)
+    if before.keys() == after.keys() and all(len(before[k]) == len(after[k]) for k in before):
+        return ()
+    # Checklist positions can change. Translate a local cue using its current source
+    # span so the comparison names the proposed ID, never a temporary list position.
+    ids = {m.criterion.source_span: m.criterion.criterion_id for m in matches}
+    cues = {q.line.number: q for q in compare_lines(current).questions}
+    changes = []
+    for key in before | after:
+        old, new = before.get(key, ()), after.get(key, ())
+        if len(old) == len(new):
+            continue
+        cue = cues.get(new[0]) if new else None
+        changes.append(SurroundingChange(
+            earlier_lines=tuple(old), updated_lines=tuple(new),
+            related_id=ids.get(cue.related.source_span) if cue and cue.related else None,
+            question=cue.question if cue else None,
+        ))
+    return tuple(changes)
+
+
 def reconcile_checklist(
     draft: str, updated: str, criteria: list[Criterion],
 ) -> ChecklistReconciliation:
@@ -78,7 +124,16 @@ def preview_reconciliation(
     draft: str, updated: str, criteria: list[Criterion], *, include_lines: list[int] | None = None,
 ) -> ChecklistReconciliation:
     """Never pair a rewrite to an old edit by position, similarity or reused ID."""
-    earlier, current = preview_checklist(draft), preview_checklist(updated)
+    return reconcile_previews(
+        preview_checklist(draft), preview_checklist(updated), criteria, include_lines=include_lines,
+    )
+
+
+def reconcile_previews(
+    earlier: ChecklistPreview, current: ChecklistPreview, criteria: list[Criterion], *,
+    include_lines: list[int] | None = None,
+) -> ChecklistReconciliation:
+    """Use the same two source previews for comparison, selection and draft preparation."""
     if not complete_anchors(earlier, criteria):
         raise ValueError("Match each original checklist item to one prepared criterion in order.")
     for source in (earlier, current):
@@ -142,4 +197,6 @@ def preview_reconciliation(
         earlier_sha256=earlier.source_text_sha256, updated_sha256=current.source_text_sha256,
         earlier_criteria_sha256=normalized_criteria_sha256(criteria), rows=tuple(matches),
         unmatched=unmatched,
+        surrounding_changes=_surrounding_changes(earlier, current, matches),
+        surrounding_incomplete=bool(earlier.beyond_preview or current.beyond_preview),
     )

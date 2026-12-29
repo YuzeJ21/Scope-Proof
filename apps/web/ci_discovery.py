@@ -16,13 +16,14 @@ from apps.web.ci_note import invalidate_note_evidence
 from apps.web.deferred_exports import DeferredExportUnavailable
 from apps.web.source_attachment import block_source_context, observe_repository_visibility
 from scopeproof_core.criteria.checklist import (
+    ChecklistPreview,
     checklist_changes,
     has_acceptance_heading,
     preview_checklist,
     restage_checklist,
 )
 from scopeproof_core.criteria.confirmation import pr_description_changed, pr_description_revision
-from scopeproof_core.criteria.reconciliation import preview_reconciliation
+from scopeproof_core.criteria.reconciliation import ChecklistReconciliation, reconcile_previews
 from scopeproof_core.github.client import GitHubIngestionError, PrivateOrInaccessibleRepository
 from scopeproof_core.github.discovery import (
     AttemptPreview,
@@ -422,12 +423,57 @@ def keep_saved_issue_wording(update: DescriptionDraft, draft: str, key: str) -> 
     )
 
 
+def _show_surrounding_changes(
+    plan: ChecklistReconciliation, draft: ChecklistPreview, updated: ChecklistPreview,
+) -> None:
+    if plan.surrounding_incomplete:
+        st.warning(
+            "Some surrounding lines exceed the preview limits. Compare both full sources "
+            "before deciding which requirements to keep."
+        )
+        return
+    if not plan.surrounding_changes:
+        return
+    previous = {r.number: r for r in draft.other_lines}
+    current = {r.number: r for r in updated.other_lines}
+    st.markdown("**Changes outside the checklist**")
+    st.caption(
+        "Compare exact wording within the same section. Rewrites appear separately. "
+        "A question suggests a comparison only. Choose updated lines explicitly below."
+    )
+    rows = []
+    for change in plan.surrounding_changes:
+        old, new = change.earlier_lines, change.updated_lines
+        line = current[new[0]] if new else previous[old[0]]
+        rows.append({
+            "Updated lines": ", ".join(f"L{n}" for n in new) or "—",
+            "Earlier lines": ", ".join(f"L{n}" for n in old) or "—",
+            "Section": line.section,
+            "Surrounding wording": line.text,
+            "Compare with": change.related_id or "—",
+            "Question": change.question or "—",
+        })
+    st.dataframe(rows, hide_index=True)
+
+
 def _review_reconciliation(
     draft: str, updated: str, criteria: list[Criterion], key: str,
 ) -> list[Criterion] | None:
     pending = ("new_criterion_text", "split_criterion_text")
-    if not criteria or any(st.session_state.get(k) for k in pending):
+    if not criteria:
         return None
+
+    def keep_edits(rows: list[Criterion]) -> list[Criterion] | None:
+        st.caption(
+            "The checklist wording and order match. Review the surrounding changes. "
+            "You can keep your edits, update the source lines and confirm again."
+        )
+        if st.button("Update description and keep criterion edits", key=f"keep_{key}"):
+            return rows
+        return None
+
+    unchanged = None
+    selected = []
     try:
         live = []
         for item in criteria:
@@ -439,10 +485,16 @@ def _review_reconciliation(
                 **item.model_dump(), "text": text, "priority": priority,
                 "required_evidence_level": level,
             }))
-        plan = preview_reconciliation(draft, updated, live)
+        unchanged = restage_checklist(draft, updated, live)
+        if any(st.session_state.get(k) for k in pending):
+            st.caption("Finish the pending addition or split before adding surrounding lines.")
+            return keep_edits(unchanged) if unchanged else None
+        before, after = preview_checklist(draft), preview_checklist(updated)
+        plan = reconcile_previews(before, after, live)
+        _show_surrounding_changes(plan, before, after)
         retained = {r.criterion.source_span for r in plan.rows}
         options = {
-            line.number: line for line in preview_checklist(updated).other_lines
+            line.number: line for line in after.other_lines
             if f"L{line.number}" not in retained
         }
         if options and len(plan.rows) < 100:
@@ -452,10 +504,16 @@ def _review_reconciliation(
                 key=f"reconcile_extras_{key}_{plan.preview_sha256}",
             )
             if selected:
-                plan = preview_reconciliation(draft, updated, live, include_lines=selected)
+                plan = reconcile_previews(before, after, live, include_lines=selected)
     except ValueError as exc:
-        st.caption(f"Cannot carry over checklist edits. {exc}")
-        return None
+        if not unchanged or selected:
+            st.caption(f"Cannot carry over checklist edits. {exc}")
+            return None
+        # Identical lists with duplicates still support the original positional update.
+        st.caption(f"Cannot add surrounding lines here. {exc}")
+        return keep_edits(unchanged)
+    if unchanged and not selected:
+        return keep_edits(unchanged)
     kept = len(criteria) - len(plan.unmatched)
     additions = len(plan.rows) - kept
     st.markdown("**Review the proposed checklist**")
@@ -544,17 +602,10 @@ def review_description_update(
             st.code("\n".join(changes), language="diff", wrap_lines=True)
         else:
             st.caption("Compare the full description in the preview with your draft below.")
-        if draft == st.session_state["source_text"]:
-            kept = restage_checklist(draft, update.body, criteria)
-            if kept:
-                st.caption(
-                    "The checklist wording and order match. Review the surrounding changes. "
-                    "You can keep your edits, update the source lines and confirm again."
-                )
-                if st.button("Update description and keep criterion edits", key=f"keep_{key}"):
-                    return kept
-            elif reconciled := _review_reconciliation(draft, update.body, criteria, key):
-                return reconciled
+        if draft == st.session_state["source_text"] and (
+            reconciled := _review_reconciliation(draft, update.body, criteria, key)
+        ):
+            return reconciled
         _show_discarded_criteria(criteria)
         consent = st.checkbox(
             "Replace my requirements with this description and discard criterion edits",
