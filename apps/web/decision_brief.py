@@ -16,6 +16,7 @@ from scopeproof_core.reviews.ci_continuation import MAX_CI_CONTINUATION_BYTES
 from scopeproof_core.reviews.decision_inputs import (
     MAX_DECISION_FILES,
     RequirementAtDecision,
+    earlier_checks,
     locate_decision_inputs,
     traceable_ids,
 )
@@ -198,6 +199,51 @@ def _show_decision_trace(trace: RequirementAtDecision) -> None:
         st.text("\n".join(lines) or f"{report.role.title()} · No mapped tests")
 
 
+def _compare_earlier_ids(
+    state: ReviewState, key: str, cid: str,
+) -> tuple[tuple[int, str], ...]:
+    choices = {item.label(): item for item in earlier_checks(state, cid)}
+    if not choices:
+        return ()
+    matches = [label for label, item in choices.items() if "text" not in item.changed_fields]
+    if matches:
+        st.caption(
+            f"{len(matches)} earlier checks use the same wording under another ID. "
+            "Choose one to inspect the earlier decision."
+        )
+    picked = st.multiselect(
+        "Compare earlier requirement IDs", list(choices), key=f"previous_ids_{key}_{cid}",
+        help="Choose one other ID per revision. Matching wording cannot establish continuity. "
+        "Both decision histories stay separate.",
+    )
+    rows = [choices[label] for label in picked]
+    if len({row.revision for row in rows}) != len(rows):
+        raise ValueError("Choose at most one earlier ID per revision.")
+    if rows:
+        active = {c.criterion_id: c for c in state.criteria_revision.criteria}
+        level = active[cid].required_evidence_level.value
+        st.text(f"Current · {cid} · {level} · {active[cid].text}")
+        prior = {
+            b.criteria_revision_number: b for b in state.analysis_history
+            if b.review.review_id == state.review.review_id and b.review.can_analyze
+        }
+        for row in rows:
+            old = next(
+                c for c in prior[row.revision].criteria if c.criterion_id == row.criterion_id
+            )
+            st.text(
+                f"Revision {row.revision} · {old.criterion_id} · "
+                f"{old.required_evidence_level.value} · {old.text}"
+            )
+            if old.criterion_id in active:
+                st.text(f"Current use of {old.criterion_id} · {active[old.criterion_id].text}")
+        st.caption(
+            "The second trace shows the selected earlier check against the current wording. "
+            "Its reports, exceptions and decisions apply only to its original revision."
+        )
+    return tuple((item.revision, item.criterion_id) for item in rows)
+
+
 def _locate_files(
     state: ReviewState, key: str, prepare: Callable[..., Callable[[], str]], review_expired: Event,
 ) -> None:
@@ -226,8 +272,14 @@ def _locate_files(
         "restart in each file. Missing files or unresolved links hide the affected report rows.",
     )
     try:
+        checks = _compare_earlier_ids(state, key, cid) if cid else ()
+    except ValueError:
+        st.warning("Choose at most one earlier ID per revision.")
+        return
+    try:
         result = locate_decision_inputs(
             state, tuple(f.getvalue() for f in uploads), criterion_id=cid,
+            revision_checks=checks,
         )
         raw = result.export()
     except ValueError:
@@ -274,6 +326,9 @@ def _locate_files(
             ))
         if row.trace:
             _show_decision_trace(row.trace)
+        if row.compared:
+            st.caption(f"Selected historical comparison with current {cid}")
+            _show_decision_trace(row.compared)
         for warning in row.warnings:
             st.warning(warning)
     lease = st.session_state["decision_inputs_lease"] = Event()

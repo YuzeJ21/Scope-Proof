@@ -533,6 +533,8 @@ Inspect missing roles, changed links and conflicting results independently
 for each recorded event, including superseded and revoked decisions.
 Trace one requirement ID through the same files. Compare its definition
 and prior decision at each final action alongside numbered report rows.
+When the wording moved, inspect a different earlier ID at each retained
+revision. Keep the same-ID history visible and any old exception separate.
 For a known retained revision, `check-ci-note` can compare the original
 CI inputs with a specific historical decision using the same fingerprint.
 In offline HTML, current decisions link directly to their recorded events. HTML and Markdown compare each decision

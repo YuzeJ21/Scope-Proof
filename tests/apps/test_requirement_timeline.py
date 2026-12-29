@@ -223,3 +223,48 @@ def test_trace_switches_from_file_index_to_decision_positions_without_reupload(
     ]) == 0
     assert downloads[-1]() == capsys.readouterr().out
     assert record.read_bytes() == before
+
+
+def test_compare_retained_id_without_replacing_the_active_decision(tmp_path, monkeypatch, capsys):
+    from scopeproof_core.cli import main
+    from tests.reviews.test_decision_inputs import moved_decision
+
+    record, state, _, _, saved = moved_decision(tmp_path)
+    monkeypatch.setenv(WORKBENCH_STORAGE_ENV, str(record.parent))
+    before = record.read_bytes()
+    downloads = _capture_downloads(monkeypatch, "Download decision file index")
+    app = _reopen(new_app(), state.review.review_id)
+    next(t for t in app.toggle if t.label == "Locate files cited by final decisions").set_value(
+        True,
+    ).run()
+    upload = next(w for w in app.file_uploader if w.label == "Decision CI files")
+    upload.set_value([("pair.json", saved, "application/json")]).run()
+    pick = next(s for s in app.selectbox if s.label == "Trace a requirement across decisions")
+    pick.set_value("AC-03").run()
+    assert not app.exception
+    original = downloads[-1]
+    compare = next(m for m in app.multiselect if m.label == "Compare earlier requirement IDs")
+    assert not compare.value and "Same wording" in compare.options[0]
+    compare.select(compare.options[0]).run()
+    assert not app.exception
+    assert any("Event 1 · accepted exception" in t.value for t in app.text)
+    assert any("Current #1 · Conflict" in t.value for t in app.text)
+    assert any("Event 4 · change required" in t.value for t in app.text)
+    assert any("AC-01" in t.value and "Export CSV" in t.value for t in app.text)
+    assert not any("private_test" in t.value for t in app.text)
+    with pytest.raises(DeferredExportUnavailable):
+        original()
+    pair = tmp_path / "pair.json"
+    pair.write_bytes(saved)
+    assert main([
+        "locate-decision-ci", record.stem, str(pair), "--criterion", "AC-03",
+        "--revision-check", "1", "AC-01", "--storage-dir", str(record.parent),
+    ]) == 0
+    compared = downloads[-1]
+    assert compared() == capsys.readouterr().out
+    pick = next(s for s in app.selectbox if s.label == "Trace a requirement across decisions")
+    pick.set_value("AC-01").run()
+    with pytest.raises(DeferredExportUnavailable):
+        compared()
+    assert "previous_checks" not in downloads[-1]()
+    assert record.read_bytes() == before

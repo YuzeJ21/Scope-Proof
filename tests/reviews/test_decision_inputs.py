@@ -139,3 +139,85 @@ def test_trace_requires_complete_inputs_and_resolved_link_citations(tmp_path):
         locate_decision_inputs(state, (raw,), criterion_id="AC-99")
     mismatch = locate_decision_inputs(state, (raw + b" ",), criterion_id="AC-01")
     assert not mismatch.events[0].trace.reports
+
+
+def moved_decision(tmp_path):
+    from scopeproof_core.reviews.lifecycle import attach_analysis, confirm_criteria, revise_criteria
+    from scopeproof_core.schemas.models import HumanDecision
+    from tests.saved_comparison_fixture import _constructed_state
+
+    _, record, previous, current = _decision_inputs(tmp_path, revoke=True)
+    store = JsonReviewStore(record.parent)
+    state = store.load(record.stem)
+    shifted = state.bundle.criteria[0].model_copy(update={"criterion_id": "AC-03"})
+    active = _constructed_state(
+        record.stem, state.review.head_sha, added_path=True, requirement_text="Export PDF",
+        additional_criteria=(shifted,),
+    ).bundle
+    state = revise_criteria(state, active.criteria, active.source_text)
+    source = active.review.criteria_source_provenance.model_copy(
+        update={"confirmed_at": state.criteria_revision.created_at},
+    )
+    state = confirm_criteria(state, source)
+    active.review = state.review.model_copy(deep=True)
+    state = attach_analysis(state, active)
+    state = append_resolution(state, ResolutionEvent(
+        criterion_id="AC-03", decision=HumanDecision.CHANGE_REQUIRED, comment="Private update",
+    ))
+    state = append_resolution(state, ResolutionEvent(final_acceptance=False))
+    store.save(state)
+    saved = export_ci_continuation(compare_ci_status(
+        state.analysis_history[0], previous.read_bytes(), current.read_bytes(),
+    )).encode()
+    return record, state, previous, current, saved
+
+
+def test_follow_a_renumbered_requirement_alongside_the_reused_id(tmp_path, capsys):
+    record, state, a, b, saved = moved_decision(tmp_path)
+    original = record.read_bytes()
+    reports = (b.read_bytes(), a.read_bytes())
+    old_index = locate_decision_inputs(state, reports, criterion_id="AC-03")
+    assert old_index.events[0].trace.definition == "absent_in_revision"
+    assert old_index.events[0].trace.decision is None
+    args = ["locate-decision-ci", record.stem, str(b), str(a), "--storage-dir", str(record.parent)]
+    command = [*args, "--criterion", "AC-03"]
+    assert main([*command, "--previous-options"]) == 0
+    options = DecisionInputs.model_validate_json(capsys.readouterr().out)
+    match, = options.previous_checks
+    assert match.criterion_id == "AC-01" and match.revision == 1
+    assert match.changed_fields == ("criterion_id",) and not match.selected
+    assert not any(e.compared for e in options.events)
+    select = ["--revision-check", "1", "AC-01"]
+    assert main([*command, *select]) == 0
+    text = capsys.readouterr().out
+    assert not any(s in text.lower() for s in ("private", "export csv", "export pdf", "https:"))
+    result = DecisionInputs.model_validate_json(text)
+    assert result.format == "scopeproof-decision-inputs-v3" and result.previous_checks[0].selected
+    assert [e.trace for e in result.events] == [e.trace for e in old_index.events]
+    old, revoked, active = result.events
+    assert old.compared.criterion_id == "AC-01" and old.compared.decision_event == 1
+    assert old.compared.decision == "accepted_exception"
+    assert old.compared.changed_fields == ("criterion_id",)
+    assert all(r.disputed == (1,) for r in old.compared.reports)
+    previous, current = old.compared.reports
+    assert previous.tests[0].failed == current.tests[0].passed == (1,)
+    assert revoked.action == "revocation" and not revoked.compared.reports
+    assert active.compared is None and active.trace.decision == "change_required"
+    assert active.trace.decision_event == 4
+    for files, expected in [((saved,), old.compared.reports), ((reports[0],), ())]:
+        check = locate_decision_inputs(
+            state, files, criterion_id="AC-03", revision_checks=((1, "AC-01"),),
+        )
+        assert check.events[0].compared.reports == expected
+    for bad in ([*args, *select], [*command, *select, *select],
+                [*command, "--revision-check", "2", "AC-01"],
+                [*command, "--revision-check", "1", "AC-03"],
+                [*command, *select, "--expected-state-fingerprint", "f" * 64]):
+        with pytest.raises(SystemExit):
+            main(bad)
+        assert not capsys.readouterr().out
+    forged = json.loads(text)
+    forged["events"][2]["compared"] = forged["events"][0]["compared"]
+    with pytest.raises(ValueError):
+        DecisionInputs.model_validate_json(json.dumps(forged))
+    assert record.read_bytes() == original

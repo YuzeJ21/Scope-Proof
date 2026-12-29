@@ -1542,7 +1542,15 @@ def _locate_decision_ci(args: argparse.Namespace) -> int:
         if state.review.review_id != args.review_id:
             raise ValueError("Choose the original saved review.")
         _require_saved_fingerprint(state, args.expected_state_fingerprint)
-        result = locate_decision_inputs(state, files, criterion_id=args.criterion)
+        checks = []
+        for revision, cid in args.revision_check or ():
+            if not re.fullmatch(r"0|[1-9][0-9]{0,9}", revision):
+                raise ValueError("Choose a recorded revision number.")
+            checks.append((int(revision), cid))
+        result = locate_decision_inputs(
+            state, files, criterion_id=args.criterion, previous_options=args.previous_options,
+            revision_checks=tuple(checks),
+        )
         _print_check(result.export().rstrip("\n"))
     return 0
 
@@ -3295,6 +3303,14 @@ def _parser() -> argparse.ArgumentParser:
     locate.add_argument("inputs", nargs="+", metavar="FILE", help="Up to ten files in any order")
     locate.add_argument("--storage-dir", default=".scopeproof/reviews")
     locate.add_argument("--criterion", help="Trace one criterion at each final event")
+    locate.add_argument(
+        "--previous-options", action="store_true",
+        help="List other IDs at earlier final decisions relative to the current --criterion.",
+    )
+    locate.add_argument(
+        "--revision-check", nargs=2, metavar=("REVISION", "ID"), action="append",
+        help="Compare another recorded ID alongside --criterion, once per retained revision.",
+    )
     _add_fingerprint_argument(locate)
     locate.set_defaults(handler=_locate_decision_ci)
 

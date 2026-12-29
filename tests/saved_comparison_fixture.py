@@ -46,6 +46,7 @@ def _constructed_state(
     requirement_text: str = "Export CSV",
     required_level: EvidenceLevel = EvidenceLevel.E2,
     repository: str = "acme/widget",
+    additional_criteria: tuple[Criterion, ...] = (),
 ) -> ReviewState:
     files = [
         ChangedFile(
@@ -96,8 +97,8 @@ def _constructed_state(
     bundle = build_review(snapshot, {
         "fixture": "constructed-durable-saved-comparison-v1",
         "deliberately_constructed_demo": True,
-        "source_text": requirement_text,
-        "criteria": [criterion.model_dump(mode="json")],
+        "source_text": "\n".join([requirement_text, *(c.text for c in additional_criteria)]),
+        "criteria": [c.model_dump(mode="json") for c in (criterion, *additional_criteria)],
         "criteria_confirmed": True,
         "resolutions": [],
     })

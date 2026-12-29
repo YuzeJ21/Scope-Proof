@@ -3293,6 +3293,23 @@ results and explicit skips. Numbers restart in each file. A matching ID
 cannot establish the same requirement or test across revisions. When cited
 inputs or original mapping sources are missing, the trace withholds results.
 
+If the wording moved, select the current ID, then **Compare earlier
+requirement IDs**. Inspect the old and current wording and required levels.
+Choose at most one other ID per retained revision. The same wording can
+occur more than once. No suggested match is selected automatically.
+
+```sh
+scopeproof locate-decision-ci REVIEW_ID pair.json --criterion AC-03 --previous-options
+scopeproof locate-decision-ci REVIEW_ID pair.json --criterion AC-03 --revision-check 1 AC-01
+```
+
+These options produce a version 3 index. Read `previous_checks` for the
+available IDs and fields that differ from the current check. Repeat
+`--revision-check` for other retained revisions. Each original ID trace
+stays in `trace`. The additional `compared` trace shows only the selected
+revision’s own event order, decision and cited rows. An old exception or
+result cannot resolve the current check.
+
 To compare snapshots, select **All events** in **Resolution history** and
 choose **Download decision history JSON** at each point. Alternatively save
 the unfiltered output of `scopeproof decision-history REVIEW_ID`. These files
