@@ -52,6 +52,7 @@ from scopeproof_core.gates.evaluator import evaluate_gate
 from scopeproof_core.github.attempt_check import inspect_selected_attempts
 from scopeproof_core.github.client import GitHubClient, GitHubIngestionError, parse_pr_url
 from scopeproof_core.github.public_sources import check_issue_source, inspect_public_sources
+from scopeproof_core.github.run_artifacts import inspect_run_artifacts
 from scopeproof_core.importers.ci_artifact import (
     MAX_CI_ARTIFACT_BYTES,
     MAX_JUNIT_RECEIPT_BYTES,
@@ -1492,6 +1493,8 @@ def _compare_handoffs(args: argparse.Namespace) -> int:
 
 
 def _handoff(args: argparse.Namespace) -> int:
+    if args.candidate_zip is not None and not args.check_run:
+        raise ValueError("Use --candidate-zip with --check-run to match local report bytes.")
     if args.plan_side and not args.rule_pair:
         raise ValueError("Choose both sentences with --rule-pair before selecting a side.")
     suggest_rules = args.rule_request or args.rule_reply is not None
@@ -1619,12 +1622,15 @@ def _handoff(args: argparse.Namespace) -> int:
     planning_uploads: dict[str, list[bytes]] = {}
     if args.plan_ci:
         if (
-            not (args.plan_checks or args.triage_ci or args.check_attempts or args.shared_issues)
+            not any((
+                args.plan_checks, args.triage_ci, args.check_attempts, args.check_run,
+                args.shared_issues,
+            ))
             or len(args.plan_ci) > 2 * DISCOVERY_PAGE_SIZE
         ):
             raise ValueError(
-                "Use --plan-ci with --plan-checks, --triage-ci, --shared-issues "
-                "or --check-attempts."
+                "Use --plan-ci with --plan-checks, --triage-ci, --shared-issues, "
+                "--check-run or --check-attempts."
             )
         for key, name in args.plan_ci:
             files = planning_uploads.setdefault(key, [])
@@ -1672,10 +1678,21 @@ def _handoff(args: argparse.Namespace) -> int:
         Path(prior_file), max_bytes=MAX_HANDOFF_BYTES, label="Review handoff",
     ) if prior_file is not None else None
     store = JsonReviewStore(Path(args.storage_dir))
-    if args.check_public or args.check_issue_source is not None or args.check_attempts:
+    if (
+        args.check_public or args.check_issue_source is not None
+        or args.check_attempts or args.check_run
+    ):
         with locked_handoff_sources(store, args.review_ids) as (packet, sources):
             expected = {r.review_id: r.state_fingerprint for r in packet.records}
-        if args.check_attempts:
+        if args.check_run:
+            candidate = _read_bounded_regular_file(
+                Path(args.candidate_zip), max_bytes=MAX_CI_ARTIFACT_BYTES, label="Candidate ZIP",
+            ) if args.candidate_zip is not None else None
+            report = inspect_run_artifacts(
+                sources, planned_ci_files(sources, planning_uploads), *args.check_run,
+                candidate_zip=candidate,
+            )
+        elif args.check_attempts:
             report = inspect_selected_attempts(sources, planned_ci_files(sources, planning_uploads))
         elif args.check_public:
             report = inspect_public_sources(sources)
@@ -3141,6 +3158,14 @@ def _parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--return-sheet", action="append", metavar="FILE",
         help="Inspect separate returned JSON sheets or a single ScopeProof return ZIP.",
+    )
+    mode.add_argument(
+        "--check-run", nargs=2, metavar=("REVIEW_ID", "RUN_ID"),
+        help="Check one numbered run from current --plan-ci inputs and its first 20 artifacts",
+    )
+    handoff.add_argument(
+        "--candidate-zip", metavar="FILE",
+        help="Compare report ZIP bytes locally with live artifacts from --check-run",
     )
     mode.add_argument(
         "--check-attempts", action="store_true",

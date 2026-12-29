@@ -2527,3 +2527,87 @@ def test_assignment_progress_snapshot_matches_cli_expires_and_opens_only_local_c
     with pytest.raises(DeferredExportUnavailable):
         latest()
     assert {p: p.read_bytes() for p in original} == original
+
+
+def test_open_exact_run_after_checking_a_local_zip_without_uploading_it():
+    from unittest.mock import patch
+
+    from scopeproof_core.github.run_artifacts import inspect_run_artifacts
+    from tests.github.test_selected_attempts import accepted_input, run_reader
+    from tests.verification.test_candidate_reports import candidates
+
+    state, raw = accepted_input()
+    path = JsonReviewStore(default_local_review_directory()).save(state)
+    before = path.read_bytes()
+    data = candidates(raw)
+    calls = []
+    transport = run_reader(state, data, calls)
+
+    def check(*args, **kwargs):
+        return inspect_run_artifacts(*args, **kwargs, transport=transport)
+
+    app = load_details(new_app())
+    with (
+        patch("apps.web.review_handoff.inspect_run_artifacts", side_effect=check),
+        patch("apps.web.ci_discovery.discover_runs") as automatic,
+    ):
+        _check_attempts(app, {"public-a": raw})
+        assert not calls
+        next(b for b in app.button if b.label == "Check cited run and artifacts").click().run()
+        assert not app.exception and len(calls) == 4
+        assert any("Run 77" in t.value and "AC-01" in t.value for t in app.text)
+        picker = next(f for f in app.file_uploader if f.label == "Compare a local artifact ZIP")
+        picker.set_value(("local.zip", data, "application/zip")).run()
+        assert not app.exception and len(calls) == 4
+        assert any("Matching live artifact IDs · 321" in t.value for t in app.text)
+        assert any("ZIP and original file disagree" in w.value for w in app.warning)
+        assert not any("PRIVATE logs" in str(d.value) for d in app.dataframe)
+        app.text_input(key="triage_reviewer").set_value("Another reviewer").run()
+        assert not any("Matching live artifact" in t.value for t in app.text)
+        assert not any(b.label == "Open cited run in review" for b in app.button)
+        next(b for b in app.button if b.label == "Check cited run and artifacts").click().run()
+        next(b for b in app.button if b.label == "Open cited run in review").click().run()
+        assert not app.exception and len(calls) == 8
+        assert app.session_state["handoff_inspection"].manifests == (raw,)
+        assert app.session_state["review_state"] == state
+        assert app.selectbox(key="selected_criterion").value == "AC-01"
+        assert any(b.label == "Inspect later attempt 2 · Run 77" for b in app.button)
+        assert not any(w.label.startswith("I confirm the tested") for w in app.checkbox)
+        automatic.assert_not_called()
+        assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_targeted_run_prefers_the_missing_attempt_and_rechecks_the_pr(changed):
+    from unittest.mock import patch
+
+    from scopeproof_core.github.run_artifacts import inspect_run_artifacts
+    from tests.github.test_selected_attempts import accepted_input, run_reader
+
+    state, raw = accepted_input()
+    manifest = json.loads(raw)
+    initial = manifest["runs"][0]
+    manifest["runs"].append(dict(
+        initial, run_id="later", source_url=initial["source_url"][:-1] + "3",
+    ))
+    raw = json.dumps(manifest).encode()
+    path = JsonReviewStore(default_local_review_directory()).save(state)
+    original = path.read_bytes()
+    calls = []
+    transport = run_reader(state, b"fixture", calls, changed=changed)
+    app = load_details(new_app())
+    with patch("apps.web.review_handoff.inspect_run_artifacts", side_effect=lambda *a, **kw:
+               inspect_run_artifacts(*a, **kw, transport=transport)):
+        _check_attempts(app, {"public-a": raw})
+        next(b for b in app.button if b.label == "Check cited run and artifacts").click().run()
+        assert not app.exception and len(calls) == 4
+        if changed:
+            assert not app.session_state["source_authority_guard"].allows(state)
+            assert not any(b.label == "Open cited run in review" for b in app.button)
+        else:
+            assert any("Missing attempt 2" in w.value for w in app.warning)
+            next(b for b in app.button if b.label == "Open cited run in review").click().run()
+            assert not app.exception and len(calls) == 4
+            assert any(b.label == "Inspect missing attempt 2 · Run 77" for b in app.button)
+            assert not any(b.label == "Inspect later attempt 4 · Run 77" for b in app.button)
+        assert path.read_bytes() == original

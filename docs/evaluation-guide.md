@@ -312,6 +312,20 @@ the checked listing. Verify the job, tested commit and actual results before
 revisiting acceptance. Run the same check from the CLI by replacing
 `--triage-ci` with `--check-attempts` in the command below.
 
+To check one run directly, select **Cited Actions run** and choose **Check
+cited run and artifacts**. This works outside the first page of runs. Check
+the saved and latest attempt numbers, missing intervals and up to 20
+run-wide artifacts. Compare a local report ZIP with the listed sizes and
+SHA-256 digests. A live match lets you inspect mapped test positions and
+disagreements locally. Names can suggest an attempt or commit but cannot
+establish what ran. **Open cited run in review** starts with a missing
+attempt when one exists. Only the selected CI inputs carry forward.
+
+In the CLI, replace `--triage-ci` below with `--check-run REVIEW_A RUN_ID`.
+Optionally add `--candidate-zip reports.zip`. GitHub receives only a public
+PR lookup and requests for that numbered run and its artifact metadata.
+The ZIP, test names, reviewer notes and local identifiers stay local.
+
 Choose **Recover attempts from this inbox report** in the opened review to
 add a rerun, recover a missing attempt or supply a parallel job. The current
 input becomes the baseline. Recovery is unavailable if that would lose

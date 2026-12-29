@@ -9,6 +9,7 @@ import streamlit as st
 
 from apps.web.deferred_exports import DeferredExportUnavailable, _leased_download
 from apps.web.replan_wording import offer_wording_leads
+from apps.web.report_candidates import render_scan
 from apps.web.requirement_links import render_test_links
 from apps.web.session_capture import render_rerun_details, render_shared_ci_rows
 from apps.web.source_attachment import block_source_context, source_authority_guard
@@ -21,6 +22,8 @@ from scopeproof_core.github.discovery import (
     saved_issue_number,
 )
 from scopeproof_core.github.public_sources import check_issue_source, inspect_public_sources
+from scopeproof_core.github.run_artifacts import CitedArtifacts, inspect_run_artifacts
+from scopeproof_core.importers.ci_artifact import MAX_CI_ARTIFACT_BYTES
 from scopeproof_core.presentation import FINAL_ACCEPTANCE_BLOCKER_GUIDANCE
 from scopeproof_core.reviews.ci_continuation import MAX_CI_CONTINUATION_BYTES
 from scopeproof_core.reviews.ci_history import saved_actions_runs
@@ -193,6 +196,7 @@ class CIInspection:
 
 
 def detach_ci_inspection() -> None:
+    st.session_state.pop("inbox_run_artifacts", None)
     st.session_state.pop("inbox_actions_check", None)
     st.session_state.pop("handoff_inspection", None)
 
@@ -409,16 +413,137 @@ def _matched_ci(
     return ordered
 
 
+def _inspect_run_archive(
+    report: CitedArtifacts, files: list[bytes], widget: str,
+) -> str | None:
+    run = report.run
+    criteria = ", ".join(run.reported_criteria) or "No mapped result on this run"
+    st.text(
+        f"Run {run.run_id} · Saved through {run.saved_attempt} · "
+        f"Listed through {run.listed_attempt} · {criteria}"
+    )
+    st.caption(f"Checked {report.checked_at.isoformat(timespec='seconds')} · {report.guidance}")
+    st.text(f"PR head · {report.head_sha}")
+    if report.test_merge_sha:
+        st.text(f"Possible test merge · {report.test_merge_sha}")
+    for gap in report.missing:
+        st.warning(gap.describe())
+    if report.partial:
+        st.warning(f"Partial listing · {len(report.artifacts)} of {report.total_artifacts} files.")
+    if report.artifacts:
+        st.dataframe([{
+            "Artifact ID": str(a.artifact_id), "Bytes": a.size_bytes,
+            "Expired": a.expired, "Over ZIP limit": a.exceeds_zip_limit,
+            "Attempt hint": "Conflicting" if a.conflicting_hint else str(a.attempt_hint or ""),
+            "Names head": a.mentions_head, "Names merge": a.mentions_merge,
+            "Has SHA-256": bool(a.sha256),
+        } for a in report.artifacts], hide_index=True)
+    else:
+        st.info("No artifacts on this page. Check the original run and job logs.")
+    focus = next(iter(run.reported_criteria), None)
+    if not any(
+        a.sha256 and not a.expired and not a.exceeds_zip_limit for a in report.artifacts
+    ):
+        st.caption("No live digest within the ZIP size limit on this page.")
+        return focus
+    upload = st.file_uploader(
+        "Compare a local artifact ZIP", type=["zip"], key=f"checked_zip_{widget}",
+        max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20,
+        help="Optional local inspection. No file or digest is sent to GitHub.",
+    )
+    if upload is None:
+        return focus
+    try:
+        match = report.compare(files, upload.getvalue()).candidate
+    except ValueError:
+        st.warning("Choose a valid, bounded report ZIP and the original CI inputs.")
+        return focus
+    if match.expired_ids:
+        st.caption("Expired digest matches · " + ", ".join(map(str, match.expired_ids)))
+    if match.size_conflicts:
+        st.warning("Size conflicts · " + ", ".join(map(str, match.size_conflicts)))
+    if not match.matching_ids:
+        st.warning("No live size and SHA-256 match on this page. No test positions linked.")
+        return focus
+    st.text("Matching live artifact IDs · " + ", ".join(map(str, match.matching_ids)))
+    if len(match.matching_ids) > 1:
+        st.warning("Multiple artifacts have identical bytes. Check the source of each copy.")
+    if match.scan and focus:
+        return render_scan(match.scan, focus=focus, key=f"run_scan_{widget}")
+    return focus
+
+
+def _cited_run(
+    queue: CIQueue, sources: dict[str, ReviewState], files: dict[str, list[bytes]],
+    numbers: dict[str, int], reviewer: str, token: str, expected: dict[str, str],
+    choices: dict[tuple[str, str], str], previews: dict[str, RunPreview],
+) -> InboxTarget | None:
+    st.caption(
+        "Check one numbered run directly, even outside the first page. This sends the "
+        "public repository, PR number and cited run number to GitHub. Only the first "
+        "20 artifact records are requested. Local reports stay here."
+    )
+    selected = st.selectbox(
+        "Cited Actions run", list(choices), format_func=choices.get, key=f"cite_{token}",
+        on_change=lambda: st.session_state.pop("inbox_run_artifacts", None),
+    )
+    key, run_id = selected
+    state = sources[key]
+    binding = (token, expected, selected)
+    current, report = st.session_state.get("inbox_run_artifacts", (None, None))
+    if current != binding:
+        report = None
+    if st.button("Check cited run and artifacts", key=f"lookup_{token}_{numbers[key]}_{run_id}"):
+        prior = report.listing if report else previews.get(key)
+        st.session_state.pop("inbox_run_artifacts", None)
+        try:
+            result = inspect_run_artifacts(sources, files, key, run_id, prior=prior)
+        except (ChangedPullRequest, PrivateOrInaccessibleRepository) as error:
+            if isinstance(error, ChangedPullRequest) or error.observed_non_public:
+                detach_ci_inspection()
+                _flag_source(state, "The PR source changed or became non-public.")
+                st.rerun()
+            st.warning("The public PR or run could not be read. Check its availability.")
+            return None
+        except (GitHubIngestionError, ValueError):
+            st.warning("Could not match the run and artifacts. Recheck the PR and its CI inputs.")
+            return None
+        st.session_state["inbox_run_artifacts"] = (binding, result)
+        # Reopen the saved selection after the network read before showing any metadata.
+        st.rerun()
+    if report is None:
+        return None
+    stamp = f"{run_id}_{report.checked_at.isoformat()}"
+    st.link_button(
+        "Open cited run on GitHub",
+        f"https://github.com/{state.review.repository}/actions/runs/{run_id}",
+    )
+    cid = _inspect_run_archive(report, files[key], f"{token}_{stamp}")
+    if st.button("Open cited run in review", key=f"open_cited_{token}_{stamp}"):
+        return InboxTarget(
+            key, cid, inspection=CIInspection.from_queue(
+                queue, key, reviewer, cid, files[key], lookup_id=stamp, listing=report.listing,
+            ),
+        )
+    return None
+
+
 def _check_attempts(
     queue: CIQueue, sources: dict[str, ReviewState], files: dict[str, list[bytes]],
     numbers: dict[str, int], reviewer: str, token: str, expected: dict[str, str],
 ) -> InboxTarget | None:
-    eligible = [
-        key for key, inputs in files.items() if can_discover(sources[key].review)
-        and saved_actions_runs(load_ci_status_manifest(inputs[-1]), sources[key].review.head_sha)
-    ]
-    if not eligible:
+    choices = {}
+    for key, inputs in files.items():
+        review = sources[key].review
+        if can_discover(review):
+            for saved in saved_actions_runs(load_ci_status_manifest(inputs[-1]), review.head_sha):
+                checks = ", ".join(saved.reported_criteria) or "No mapped result"
+                choices[key, saved.run_id] = (
+                    f"Review {numbers[key]} · Run {saved.run_id} · {checks}"
+                )
+    if not choices:
         return None
+    eligible = dict.fromkeys(key for key, _ in choices)
     st.caption(
         "Optional public lookup for reviews " + ", ".join(str(numbers[k]) for k in eligible)
         + ". Request PR metadata and up to 20 runs per reviewed head. Only the public "
@@ -438,7 +563,13 @@ def _check_attempts(
         # The lookup runs outside the store lock. Revalidate the selection before navigation.
         st.rerun()
     binding, fingerprints, report = st.session_state.get("inbox_actions_check", (None, None, None))
-    if binding != token or fingerprints != expected:
+    valid = binding == token and fingerprints == expected and report is not None
+    previews = {r.review_id: r.preview for r in report.reviews if r.preview} if valid else {}
+    if request := _cited_run(
+        queue, sources, files, numbers, reviewer, token, expected, choices, previews,
+    ):
+        return request
+    if not valid:
         return None
     st.caption(f"Checked {report.checked_at.isoformat(timespec='seconds')} · {report.guidance}")
     for row in report.reviews:

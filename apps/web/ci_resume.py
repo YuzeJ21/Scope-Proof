@@ -35,7 +35,7 @@ from scopeproof_core.github.discovery import RunPreview
 from scopeproof_core.importers.ci_attempt import ParsedCIAttempt
 from scopeproof_core.reviews.ci_comparison import CIStatusComparison
 from scopeproof_core.reviews.ci_continuation import MAX_CI_CONTINUATION_BYTES, load_ci_continuation
-from scopeproof_core.reviews.ci_history import attempt_history_gaps
+from scopeproof_core.reviews.ci_history import attempt_history_gaps, missing_actions_attempts
 from scopeproof_core.reviews.ci_preparation import (
     append_blocker,
     append_ci_attempt,
@@ -422,7 +422,15 @@ def render_manifest_rerun(
         st.session_state.pop("github_preview_error", None)
         st.session_state.pop("github_attempt", None)
         st.session_state.pop("ci_archive_confirmation", None)
-        st.session_state["github_runs"] = (key, inbox_listing)
+        target = key
+        if inbox_listing.cited_run_id and any(
+            gap.run_id == str(inbox_listing.cited_run_id)
+            for gap in missing_actions_attempts(saved, bundle.review.head_sha)
+        ):
+            # Seed this navigation once. A later toggle or failed refresh stays authoritative.
+            st.session_state[key + "_fill"] = True
+            target += "_missing"
+        st.session_state["github_runs"] = (target, inbox_listing)
     links = render_link_sources(bundle, payload, key=key)
     if isinstance(links, PendingSources):
         view = CIStatusView.from_manifest(bundle, saved, statuses, digest).awaiting_sources(links)

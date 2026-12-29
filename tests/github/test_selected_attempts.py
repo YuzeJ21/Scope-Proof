@@ -123,3 +123,119 @@ def test_attempt_check_excludes_mismatched_links_and_changed_prs():
             assert row.runs[0].status == status
             if options.get("unlinked"):
                 assert row.runs[0].listed_attempt is None
+
+
+def run_reader(state, payload, calls, *, changed=False, conflict=False, expired=False):
+    from hashlib import sha256
+
+    def handle(request):
+        assert request.method == "GET" and "authorization" not in request.headers
+        assert request.url.host == "api.github.com" and not request.content
+        calls.append(request.url.path.split("/project/")[-1])
+        if request.url.path.endswith("/pulls/1"):
+            head = "e" * 40 if changed and len(calls) == 4 else None
+            return httpx.Response(200, json=metadata(state, head=head))
+        if request.url.path.endswith("/actions/runs/77"):
+            return httpx.Response(200, json=dict(
+                RUN, name="PRIVATE workflow", run_attempt=4, head_sha=state.review.head_sha,
+                repository=metadata(state)["base"]["repo"], pull_requests=[{"number": 1}],
+            ))
+        assert request.url.path.endswith("/actions/runs/77/artifacts")
+        assert request.url.params["per_page"] == "20"
+        artifact = {
+            "id": 321, "name": "junit-77-attempt-2", "size_in_bytes": len(payload),
+            "expired": expired, "digest": "sha256:" + sha256(payload).hexdigest(),
+            "workflow_run": {"id": 78 if conflict else 77, "head_sha": state.review.head_sha},
+        }
+        return httpx.Response(200, json={"total_count": 24, "artifacts": [
+            artifact, dict(artifact, name="PRIVATE logs", id=322, expired=True),
+            dict(artifact, name="PRIVATE unknown", id=323, digest=None),
+        ]})
+
+    return httpx.MockTransport(handle)
+
+
+def test_check_cited_run_and_inspect_matching_archive_without_a_run_page(tmp_path, capsys):
+    from scopeproof_core.github.run_artifacts import inspect_run_artifacts
+    from tests.verification.test_candidate_reports import candidates
+
+    state, raw = accepted_input()
+    manifest = json.loads(raw)
+    manifest["runs"].append(dict(
+        manifest["runs"][0], run_id="retry",
+        source_url=manifest["runs"][0]["source_url"][:-1] + "3",
+    ))
+    source = tmp_path / "original.json"
+    source.write_text(json.dumps(manifest))
+    payload = candidates(raw)
+    local = tmp_path / "private.zip"
+    local.write_bytes(payload)
+    store = JsonReviewStore(tmp_path)
+    before = store.save(state)
+    saved = before.read_bytes()
+    calls = []
+    transport = run_reader(state, payload, calls)
+    args = ["handoff", "public-a", "--storage-dir", str(tmp_path),
+            "--plan-ci", "public-a", str(source), "--check-run", "public-a", "77",
+            "--candidate-zip", str(local)]
+    with patch("scopeproof_core.cli.inspect_run_artifacts", side_effect=lambda *a, **kw:
+               inspect_run_artifacts(*a, **kw, transport=transport)):
+        assert main(args) == 0
+        text = capsys.readouterr().out
+        assert all(s not in text for s in (
+            "PRIVATE", "private", "category_filter", "success", "https://", "junit-77",
+        ))
+        report = json.loads(text)
+        assert report["run"]["reported_criteria"] == ["AC-01"]
+        assert report["run"]["listed_attempt"] == 4 and report["run"]["saved_attempt"] == 3
+        assert report["missing"][0]["first"] == report["missing"][0]["last"] == 2
+        assert report["partial"] and report["artifacts"][0]["attempt_hint"] == 2
+        assert report["candidate"]["matching_ids"] == [321]
+        hits, = report["candidate"]["scan"]["checks"]
+        assert hits["current"]["opposes_original"] == [1]
+        assert len(calls) == 4 and calls[1].endswith("actions/runs/77")
+        assert report["final_acceptance"] and before.read_bytes() == saved
+        local.write_bytes(b"invalid ZIP")
+        with pytest.raises(SystemExit):
+            main(args)
+        assert len(calls) == 4
+
+
+def test_check_run_refuses_unbound_or_conflicting_sources_and_bytes():
+    from scopeproof_core.github.client import GitHubIngestionError
+    from scopeproof_core.github.discovery import ChangedPullRequest, discover_runs
+    from scopeproof_core.github.run_artifacts import inspect_run_artifacts
+    from tests.verification.test_candidate_reports import candidates
+
+    state, raw = accepted_input()
+    data = candidates(raw)
+    sources = {"public-a": state}
+    files = {"public-a": [raw]}
+    calls = []
+    for key, run in (("other", "77"), ("public-a", "78"), ("public-a", "../77")):
+        with pytest.raises(ValueError):
+            inspect_run_artifacts(
+                sources, files, key, run, transport=run_reader(state, data, calls),
+            )
+    filtered = discover_runs(state.review, transport=reader(state, [], unlinked=True))
+    with pytest.raises(ValueError, match="excluded"):
+        inspect_run_artifacts(
+            sources, files, "public-a", "77", prior=filtered,
+            transport=run_reader(state, data, calls),
+        )
+    assert not calls
+    for opts, exc in (({"changed": True}, ChangedPullRequest),
+                      ({"conflict": True}, GitHubIngestionError)):
+        with pytest.raises(exc):
+            inspect_run_artifacts(
+                sources, files, "public-a", "77", transport=run_reader(state, data, [], **opts),
+            )
+    for payload, expired in ((data, True), (b"other archive", False)):
+        report = inspect_run_artifacts(
+            sources, files, "public-a", "77",
+            transport=run_reader(state, payload, [], expired=expired),
+        )
+        result = report.compare(files["public-a"], data).candidate
+        assert not result.matching_ids and result.scan is None
+        with pytest.raises(ValueError):
+            report.compare([raw + b" "], data)

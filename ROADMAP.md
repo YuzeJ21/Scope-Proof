@@ -133,6 +133,9 @@ tests that passed in the assignment and now fail.
 Check the selected public PRs once on request. For numbered Actions runs,
 look for later attempts even when the supplied reports passed. Inspect the
 listed attempts on the affected review and confirm the actual reports.
+Look up a cited run outside the first page. Compare a local report ZIP
+against live artifact digests and sizes, inspect contradictory results
+and open the missing attempt before the later rerun.
 Revisit recorded decisions
 after head, base or tracked PR description changes. Keep unavailable
 metadata, untracked issue text and CI separate from this comparison.
