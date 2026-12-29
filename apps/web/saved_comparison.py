@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
 import streamlit as st
 
+from apps.web.criteria_comparison import DefinitionBaseline
 from apps.web.deferred_exports import SavedComparisonExportLease, deferred_saved_requirements_export
 from apps.web.scope_file_preview import (
     ScopeFileSelection,
@@ -25,17 +29,21 @@ from scopeproof_core.reviews.saved_comparison import (
     SavedComparisonIncompatible,
     SavedComparisonSelection,
     locked_saved_comparison,
-    locked_saved_requirements_comparison,
+    locked_saved_definitions,
     prepare_saved_comparison,
     prepare_saved_requirements_comparison,
 )
-from scopeproof_core.schemas.models import ReviewState
+from scopeproof_core.schemas.models import ReviewBundle, ReviewInputOrigin, ReviewState
 from scopeproof_core.storage.discovery import (
     SavedReviewDiscoveryEntry,
     format_saved_review_label,
     load_discovered_review,
 )
 from scopeproof_core.storage.json_store import JsonReviewStore
+from scopeproof_core.verification.reassessment import definition_decisions
+
+if TYPE_CHECKING:
+    from apps.web.review_handoff import RecheckLaunch
 
 _COMPARISON_REFUSAL_GUIDANCE = {
     ComparisonRejectionReason.DIFFERENT_REPOSITORY: (
@@ -63,6 +71,79 @@ _COMPARISON_REFUSAL_GUIDANCE = {
 }
 
 
+@dataclass(frozen=True)
+class RefreshSource:
+    review_id: str
+    fingerprint: str
+    new_head: str
+    new_base: str
+
+    def changed_definitions(
+        self, previous: ReviewBundle, current: ReviewState, error: ValueError,
+    ) -> SavedComparisonSelection | None:
+        if (
+            not isinstance(error, ComparisonIncompatible)
+            or error.reason not in {
+                ComparisonRejectionReason.DIFFERENT_CRITERIA,
+                ComparisonRejectionReason.DIFFERENT_CRITERIA_SOURCE,
+            }
+            or previous.review.review_id != self.review_id
+            or current.review.review_id == self.review_id
+            or current.review.head_sha != self.new_head or current.review.base_sha != self.new_base
+            or any(
+                review.input_origin != ReviewInputOrigin.LIVE_PUBLIC_GITHUB
+                or not review.criteria_confirmed or not review.criteria_source_provenance
+                for review in (previous.review, current.review)
+            )
+        ):
+            return None
+        return SavedComparisonSelection(
+            baseline_review_id=self.review_id, baseline_fingerprint=self.fingerprint,
+            current_review_id=current.review.review_id,
+            current_fingerprint=JsonReviewStore.state_fingerprint(current),
+        )
+
+
+def offer_refreshed_requirements(
+    store: JsonReviewStore, current: ReviewState, *, available: bool,
+) -> None:
+    """A PR refresh can change both definitions and head. Compare only saved definitions."""
+    pair = st.session_state.get("refreshed_requirements_pair")
+    if pair is None or st.session_state.get("saved_comparison_baseline") is not None:
+        return
+    if (
+        current.review.review_id != pair.current_review_id
+        or store.state_fingerprint(current) != pair.current_fingerprint
+    ):
+        st.session_state.pop("refreshed_requirements_pair", None)
+        return
+    if not available or scope_draft_pending():
+        return
+    st.caption(
+        "Requirements or their source changed since you reopened this PR. Compare saved "
+        "definitions and plan fresh checks. Earlier decisions stay with the earlier review. "
+        "No evidence or observations carry over."
+    )
+    if not st.button(
+        "Reassess changed requirements",
+        key=f"refresh_checks_{pair.baseline_fingerprint}_{pair.current_fingerprint}",
+    ):
+        return
+    try:
+        selection = prepare_saved_requirements_comparison(
+            store, current, pair.baseline_review_id,
+            expected_baseline_fingerprint=pair.baseline_fingerprint,
+        )
+    except (OSError, ValueError):
+        st.session_state.pop("refreshed_requirements_pair", None)
+        st.warning("The saved records changed or became unavailable. Reopen them before comparing.")
+        return
+    from apps.web.review_handoff import RecheckLaunch
+
+    st.session_state["handoff_launch"] = RecheckLaunch(selection, requirements_only=True)
+    st.rerun()
+
+
 def clear_saved_comparison_selection(*, clear_choice: bool = True) -> None:
     """Invalidate callbacks without accessing Streamlit state from download workers."""
     for lease_key in ("saved_comparison_export_lease", "saved_requirements_export_lease"):
@@ -78,6 +159,7 @@ def clear_saved_comparison_selection(*, clear_choice: bool = True) -> None:
 
 
 def _baseline_changed() -> None:
+    st.session_state.pop("refreshed_requirements_pair", None)
     _analysis_changed()
     st.session_state["saved_comparison_analysis"] = None
     st.session_state["saved_comparison_analysis_context"] = None
@@ -236,7 +318,8 @@ def render_saved_comparison_selector(
     saved_review_ids: list[str],
     current_is_saved: bool,
     discovery_entries: dict[str, SavedReviewDiscoveryEntry] | None = None,
-) -> tuple[ReviewComparison | None, SavedComparisonSelection | None, RecordedCriteriaDiff | None]:
+    launch: RecheckLaunch | None = None,
+) -> tuple[ReviewComparison | None, SavedComparisonSelection | None, DefinitionBaseline | None]:
     """Read selected saved truth on each rerun; return no stale or unapplied comparison."""
     if "saved_comparison_export_lease" not in st.session_state:
         st.session_state["saved_comparison_export_lease"] = SavedComparisonExportLease()
@@ -266,12 +349,33 @@ def render_saved_comparison_selector(
         ))
         for review_id in sorted(saved_review_ids) if review_id != current.review.review_id
     }
+    # A deliberately reopened record can fall outside the current discovery page after
+    # the new review is saved. Keep only this requested pair available across reruns.
+    refreshed = st.session_state.get("refreshed_requirements_pair")
+    requested_pair = launch.selection if launch else st.session_state.get(
+        "saved_requirements_selection",
+    )
+    if refreshed is not None and requested_pair == refreshed and context == (
+        refreshed.current_review_id, refreshed.current_fingerprint,
+    ):
+        prior = refreshed.baseline_review_id
+        sources.setdefault(f"saved:{prior}", (prior, None, f"Before PR refresh · {prior}"))
     for index, historical in enumerate(current.analysis_history):
         sources[f"history:{index}"] = (
             current.review.review_id, index,
             f"History {index + 1} · criteria revision {historical.criteria_revision_number} "
             f"· head {historical.review.head_sha}",
         )
+    if launch is not None:
+        requested = launch.selection
+        baseline_key = f"saved:{requested.baseline_review_id}"
+        if eligible and baseline_key in sources and context == (
+            requested.current_review_id, requested.current_fingerprint,
+        ):
+            st.session_state["saved_comparison_baseline"] = baseline_key
+        else:
+            launch = None
+            st.warning("The handoff target is no longer current. Reload the saved records.")
     candidate = st.session_state.get("saved_comparison_baseline")
     if candidate is not None and candidate not in sources:
         clear_saved_comparison_selection()
@@ -330,6 +434,22 @@ def render_saved_comparison_selector(
             )
         elif baseline_id is not None:
             expected_baseline_fingerprint = store.state_fingerprint(current)
+        if launch is not None:
+            # The selector may have cleared a stale source or changed its analysis.
+            # Both records are checked again under lock before any comparison is used.
+            requested = launch.selection
+            if (
+                has_analysis and history_index is None
+                and baseline_id == requested.baseline_review_id
+                and expected_baseline_fingerprint == requested.baseline_fingerprint
+            ):
+                key = (
+                    "saved_requirements_selection" if launch.requirements_only
+                    else "saved_comparison_selection"
+                )
+                st.session_state[key] = requested
+            else:
+                st.warning("The handoff baseline is no longer current. Reload the saved records.")
         if st.button(
             "Compare selected saved analysis", key="compare_saved_analysis",
             disabled=not eligible or not has_analysis,
@@ -380,8 +500,9 @@ def render_saved_comparison_selector(
         requirements_selection = st.session_state.get("saved_requirements_selection")
         if requirements_selection is not None and eligible:
             try:
-                with locked_saved_requirements_comparison(store, requirements_selection) as diff:
+                with locked_saved_definitions(store, requirements_selection) as (diff, earlier):
                     assert current.bundle is not None
+                    labels = definition_decisions(earlier)
                     _render_saved_requirements(
                         diff, requirements_selection,
                         decided={item.criterion_id for item in current.bundle.resolutions},
@@ -397,7 +518,9 @@ def render_saved_comparison_selector(
                         mime="text/markdown",
                         key="download_saved_requirements_markdown", on_click="ignore",
                     )
-                requirements = diff
+                requirements = DefinitionBaseline(
+                    diff, labels, requirements_selection.baseline_fingerprint,
+                )
             except (OSError, ValueError):
                 clear_saved_comparison_selection(clear_choice=False)
                 st.warning("Saved requirements changed or became unavailable. Select again.")

@@ -26,7 +26,11 @@ from scopeproof_core.reviews.ci_preparation import (
     compare_supplied_links,
     saved_github_attempt,
 )
-from scopeproof_core.reviews.ci_report_check import check_ci_report, report_targets
+from scopeproof_core.reviews.ci_report_check import (
+    check_ci_report,
+    report_expectations,
+    report_targets,
+)
 from scopeproof_core.reviews.ci_status import (
     MAX_CI_STATUS_BYTES,
     MappingAudit,
@@ -146,6 +150,23 @@ def _prior_xml_digest(key: str, run_id: str) -> str | None:
     ).strip() or None
 
 
+def _show_matching_paths(raw: bytes, digest: str, *, original_xml: bool) -> None:
+    try:
+        matching = inspect_ci_artifact(
+            raw, expected_original_xml_sha256=digest if original_xml else None,
+            expected_report_sha256=None if original_xml else digest,
+        )
+    except ValueError as error:
+        st.caption(str(error))
+    else:
+        kind = "XML" if original_xml else "report"
+        st.caption(
+            f"These paths match the prior {kind} digest. Check which file the job produced "
+            "and choose the intended member."
+        )
+        st.text("\n".join(matching.members))
+
+
 def _check_reports(
     bundle: ReviewBundle, current: bytes, prefix: str, comparison: CIStatusComparison | None,
 ) -> ReattachedLinks | PendingSources:
@@ -245,7 +266,8 @@ def _check_reports(
         ):
             receipt = st.text_area(
                 f"Preparation receipt for {run.run_id} (JSON)", key=key + "_receipt",
-                placeholder="Paste only the JSON from prepare-junit-report --show-fingerprints",
+                placeholder="Paste the JSON from the workbench receipt or "
+                            "prepare-junit-report --show-fingerprints",
                 max_chars=MAX_JUNIT_RECEIPT_BYTES + 1, on_change=invalidate_note_evidence,
             )
         keep_original = (opaque_run and receipt is None) or bool(
@@ -283,6 +305,24 @@ def _check_reports(
                     on_change=invalidate_note_evidence, placeholder="Choose the original report",
                 )
                 if member is None:
+                    if any(value is not None and not value.strip() for value in (receipt, summary)):
+                        continue
+                    if receipt or summary or prior_xml or expected:
+                        # Prefer the original XML when known. An earlier HTML
+                        # report hash may describe a prepared file instead.
+                        pins = report_expectations(
+                            run, repository=bundle.review.repository, in_archive=True,
+                            expected_sha256=expected or None, expected_archive_sha256=prior_zip,
+                            expected_original_xml_sha256=prior_xml, job_summary=summary,
+                            preparation_receipt=receipt.encode() if receipt else None,
+                            rebuild_report=receipt is None and bool(prior_xml or summary),
+                        )
+                        if pins.archive_sha256 and pins.archive_sha256 != archive.archive_sha256:
+                            raise ValueError("This ZIP differs from the supplied archive SHA-256.")
+                        if lookup := pins.original_xml_sha256 or pins.report_sha256:
+                            _show_matching_paths(
+                                raw, lookup, original_xml=pins.original_xml_sha256 is not None,
+                            )
                     continue
             rebuild = False
             if receipt is not None:
@@ -343,19 +383,15 @@ def _check_reports(
         else:
             st.warning(result.summary)
             lookup = result.expected_original_xml_sha256
-            if summary and not result.original_xml_sha256:
+            if not result.original_xml_sha256:
                 lookup = result.expected_sha256
             if (
                 zipped and lookup and "ZIP" not in result.hash_mismatches
                 and lookup != (result.original_xml_sha256 or result.sha256)
             ):
-                try:
-                    matching = inspect_ci_artifact(raw, expected_original_xml_sha256=lookup)
-                except ValueError as error:
-                    st.caption(str(error))
-                else:
-                    st.caption("These paths match the prior XML digest. Check the intended member.")
-                    st.text("\n".join(matching.members))
+                _show_matching_paths(
+                    raw, lookup, original_xml=bool(summary or result.original_xml_sha256),
+                )
             ids = {cid for row in result.differences for cid in row.positions}
             mismatches.append(SourceMismatch(
                 run=f"Previous input · {run.run_id}" if select_previous else run.run_id,

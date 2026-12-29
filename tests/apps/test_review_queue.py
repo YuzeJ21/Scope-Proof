@@ -76,9 +76,16 @@ def test_queue_keeps_a_recorded_blocker_once_and_focus_preserves_decision_links(
     assert any("Change required" in c.value for c in card.caption)
     assert any("Blocking" in c.value for c in card.caption)
     assert not any("Awaiting decision" in c.value for c in card.caption)
+    assert any("[Inspect AC-01](#recheck-ac-01)" in m.value for m in app.markdown)
+    assert "#### Recheck AC-01" in [m.value for m in card.markdown]
+    assert "Decision rechecks" in app.radio(key="review_queue_focus").options
     app.radio(key="review_queue_focus").set_value("Evidence gaps").run()
     assert ids() == ["AC-02", "AC-03", "AC-04", "AC-01"]
     assert "[Review AC-02](#review-ac-02)" in [m.value for m in app.markdown]
+    app.radio(key="review_queue_focus").set_value("Decision rechecks").run()
+    assert ids() == ["AC-01", "AC-02", "AC-03", "AC-04"]
+    assert [m.value for m in app.markdown].count("[Recheck AC-01](#recheck-ac-01)") == 1
+    assert app.session_state["review_state"].model_dump_json() == before
     app.selectbox(key="selected_criterion").set_value("AC-03").run()
     app.button(key="recheck_queue_AC-01").click().run()
     assert not app.exception

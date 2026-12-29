@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from base64 import b64decode, b64encode
+from collections.abc import Mapping
 from hashlib import sha256
 from typing import Annotated, Literal
 
@@ -15,6 +16,7 @@ from scopeproof_core.schemas.models import (
     GITHUB_REPOSITORY_PATTERN,
     LocalReviewId,
     ReviewBundle,
+    ReviewState,
     normalized_criteria_sha256,
 )
 
@@ -101,17 +103,36 @@ def export_ci_continuation(comparison: CIStatusComparison) -> str:
     return serialized
 
 
-def load_ci_continuation(bundle: ReviewBundle, payload: bytes) -> CIStatusComparison:
-    """Revalidate an explicit file against a supplied review and both original manifests."""
+def parse_ci_continuation(payload: bytes) -> _CIContinuation:
+    """Read the bounded envelope. Callers must still match context and decode both inputs."""
     if len(payload) > MAX_CI_CONTINUATION_BYTES:
         raise ValueError("CI continuation exceeds its maximum size")
     try:
         fields = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_fields)
     except (UnicodeError, json.JSONDecodeError, RecursionError):
         raise ValueError("CI continuation must be valid UTF-8 JSON") from None
-    continuation = _CIContinuation.model_validate(fields)
+    return _CIContinuation.model_validate(fields)
+
+
+def _restore(bundle: ReviewBundle, continuation: _CIContinuation) -> CIStatusComparison:
     if continuation.review != _CIReviewContext.from_bundle(bundle):
         raise ValueError("CI continuation does not match the selected review and criteria revision")
     return compare_ci_status(
         bundle, continuation.previous.decode(), continuation.current.decode(),
     )
+
+
+def load_ci_continuation(bundle: ReviewBundle, payload: bytes) -> CIStatusComparison:
+    """Revalidate an explicit file against a supplied review and both original manifests."""
+    return _restore(bundle, parse_ci_continuation(payload))
+
+
+def selected_ci_continuation(
+    sources: Mapping[str, ReviewState], payload: bytes,
+) -> CIStatusComparison:
+    """Look up the embedded ID only within the already selected records."""
+    continuation = parse_ci_continuation(payload)
+    state = sources.get(continuation.review.review_id)
+    if not state or not state.bundle:
+        raise ValueError("Select the original saved review for this comparison.")
+    return _restore(state.bundle, continuation)

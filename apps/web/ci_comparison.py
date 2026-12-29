@@ -65,6 +65,7 @@ from scopeproof_core.reviews.ci_status import (
     outcome_gaps,
 )
 from scopeproof_core.schemas.models import HumanDecision, ReviewBundle
+from scopeproof_core.verification.recovery import RecoverySource
 
 _NO_ARCHIVES = CheckedArchives()
 _LEASE_KEY = "ci_comparison_download_expired"
@@ -115,6 +116,9 @@ class CIStatusView:
     pending_sources: PendingSources | None = None
     uploaded_cases: tuple[UploadedCase, ...] = ()
     recheck_targets: frozenset[str] = frozenset()
+    recovery_sources: tuple[RecoverySource, ...] = ()
+    recovery_pin: str = ""
+    recovery_blocker: str = ""
 
     @property
     def local_reviews(self) -> tuple[RequirementReview, ...]:
@@ -162,6 +166,7 @@ class CIStatusView:
             ),),
             archive_warnings=archives.warnings,
             history=AttemptHistory.for_manifest(manifest, bundle.review.head_sha),
+            recovery_sources=(RecoverySource.capture(manifest, digest, bundle.review.head_sha),),
             outcome_warnings=outcome_gaps(
                 bundle.review.head_sha, manifest, pending_rerun=pending_rerun,
             ),
@@ -401,7 +406,7 @@ def _result_label(test: CITestStatus | None, other_skips: tuple[str, ...]) -> st
 
 def _inspect_test_review(
     bundle: ReviewBundle, reviews: tuple[RequirementReview, ...], selected: str,
-    test: str, uploaded_cases: tuple[UploadedCase, ...],
+    test: str, uploaded_cases: tuple[UploadedCase, ...], *, trace_key: str,
 ) -> None:
     """Show the selected requirement without changing the active criterion or decision."""
     criterion = next(c for c in bundle.criteria if c.criterion_id == selected)
@@ -410,7 +415,9 @@ def _inspect_test_review(
     st.text(f"{selected} · {criterion.text}")
     st.text(f"Recorded decision · {review.decision} · Gate · {review.gate_effect}")
     render_local_decisions(bundle, selected)
-    inspect_test_source(bundle, [test], uploaded=uploaded_cases)
+    inspect_test_source(
+        bundle, [test], uploaded=uploaded_cases, trace_key=f"{trace_key}_{selected}",
+    )
     st.text(review.evidence)
     for gap in finding.missing_evidence:
         st.text(f"Missing evidence · {gap}")
@@ -436,8 +443,7 @@ def _inspect_test_review(
 
 def _inspect_conflict(
     comparison: CIStatusComparison, conflicts: tuple[ConflictingObservation, ...],
-    reviews: tuple[RequirementReview, ...], uploaded_cases: tuple[UploadedCase, ...],
-    last: str,
+    view: CIStatusView, last: str,
 ) -> None:
     """Inspect saved evidence in place without switching or editing an active decision form."""
     bundle = comparison.bundle
@@ -453,19 +459,27 @@ def _inspect_conflict(
                 f"{side} · {item.run_id} · {CI_STATUS_LABELS[item.outcome]} · "
                 f"{', '.join(item.criterion_ids)}"
             )
-        _inspect_test_review(bundle, reviews, selected, test, uploaded_cases)
+        _inspect_test_review(
+            bundle, view.local_reviews, selected, test, view.uploaded_cases,
+            trace_key=f"dispute_{_trace_input_key(comparison, view, last)}",
+        )
 
 
-def _inspect_missing_retest(
-    comparison: CIStatusComparison, view: CIStatusView, last: str,
-) -> None:
+def _trace_input_key(comparison: CIStatusComparison, view: CIStatusView, last: str) -> str:
     bundle = comparison.bundle
     context = (
         bundle.review.review_id, bundle.review.head_sha, bundle.criteria_revision_number,
         comparison.previous_sha256, comparison.current_sha256, view.report_context, last,
         st.session_state.get("decision_reviewer", "Local reviewer").strip(),
     )
-    key = sha256(json.dumps(context).encode()).hexdigest()
+    return sha256(json.dumps(context).encode()).hexdigest()
+
+
+def _inspect_missing_retest(
+    comparison: CIStatusComparison, view: CIStatusView, last: str,
+) -> None:
+    bundle = comparison.bundle
+    key = _trace_input_key(comparison, view, last)
     gaps = {row.test_id: row for row in view.missing_retests}
     with st.expander("Review evidence for an earlier failure"):
         test = st.selectbox(
@@ -506,7 +520,10 @@ def _inspect_missing_retest(
             "These rows cite the earlier failure and any available follow-up for this test. "
             "Check the mapping for each input. A skip cannot establish recovery."
         )
-        _inspect_test_review(bundle, view.local_reviews, selected, test, view.uploaded_cases)
+        _inspect_test_review(
+            bundle, view.local_reviews, selected, test, view.uploaded_cases,
+            trace_key=f"retest_{key}",
+        )
 
 
 def render_ci_result_summary(
@@ -532,6 +549,7 @@ def render_ci_result_summary(
             ),
         ),
         archive_warnings=archives.warnings,
+        recovery_sources=RecoverySource.from_comparison(comparison),
         disagreements=conflicts, uploaded_cases=uploaded_cases,
         recheck_targets=_recheck_targets(comparison.bundle),
         reviews=requirement_reviews(
@@ -636,7 +654,7 @@ def render_ci_result_summary(
             }
             for item in conflicts
         ], hide_index=True)
-        _inspect_conflict(comparison, conflicts, view.local_reviews, uploaded_cases, last)
+        _inspect_conflict(comparison, conflicts, view, last)
     st.markdown("**What to check next**")
     if view.history.guidance:
         st.text(view.history.guidance)

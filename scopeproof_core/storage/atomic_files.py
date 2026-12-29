@@ -860,11 +860,13 @@ def _fsync_directory(directory: Path) -> None:
             os.close(descriptor)
 
 
-def _atomic_create_text_with_receipt_unclaimed(target: Path, text: str) -> CreatedFileReceipt:
-    """Publish UTF-8 text exactly once and return its rollback identity."""
+def _atomic_create_text_with_receipt_unclaimed(
+    target: Path, text: str | bytes,
+) -> CreatedFileReceipt:
+    """Publish text or pre-rendered bytes once and return the rollback identity."""
 
     target = _absolute_path(target)
-    payload = text.encode("utf-8")
+    payload = text.encode("utf-8") if isinstance(text, str) else text
     content_sha256 = sha256(payload).hexdigest()
     if _DESCRIPTOR_BACKEND_SUPPORTED:
         created_directories: list[tuple[Path, tuple[int, int]]] = []
@@ -1110,7 +1112,15 @@ def _atomic_create_text_with_receipt_unclaimed(target: Path, text: str) -> Creat
 
 def atomic_create_text_with_receipt(target: Path, text: str) -> CreatedFileReceipt:
     """Publish UTF-8 text once while excluding updates to the same destination."""
+    return _create_with_receipt(target, text)
 
+
+def atomic_create_bytes(target: Path, payload: bytes) -> Path:
+    """Create a binary export with the same path and overwrite protections as text."""
+    return _create_with_receipt(target, payload).path
+
+
+def _create_with_receipt(target: Path, text: str | bytes) -> CreatedFileReceipt:
     target = _absolute_path(target)
     created_directories: tuple[tuple[Path, tuple[int, int]], ...]
     if _DESCRIPTOR_BACKEND_SUPPORTED:

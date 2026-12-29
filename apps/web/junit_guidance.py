@@ -9,6 +9,7 @@ import streamlit as st
 
 from apps.web.ci_source import (
     SourceMatch,
+    can_inspect_loaded_source,
     inspect_test_source,
     mapping_cautions,
     match_uploaded_cases,
@@ -20,8 +21,10 @@ from apps.web.ci_source import (
 from scopeproof_core.importers.ci_attempt import ParsedCIAttempt, parse_ci_attempt
 from scopeproof_core.importers.junit import ParsedJUnitArtifact
 from scopeproof_core.importers.junit_draft import JUnitMappingDraft
+from scopeproof_core.reviews.junit_lookup import find_titles, junit_name_request
 from scopeproof_core.reviews.junit_suggestions import review_suggestions
-from scopeproof_core.schemas.models import JUnitCaseResult, ReviewBundle
+from scopeproof_core.schemas.models import JUnitCaseResult, ReviewBundle, ReviewState
+from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES
 
 
 def _show_conflicts(
@@ -67,13 +70,96 @@ def _show_conflicts(
         st.dataframe(rows, hide_index=True)
 
 
+def _alternate_titles(
+    state: ReviewState, draft: JUnitMappingDraft, criterion: str, actor: str,
+    parsed: ParsedJUnitArtifact, attempt: ParsedCIAttempt, *, sources: dict[str, SourceMatch],
+) -> list[str] | None:
+    context = sha256(json.dumps((draft.model_dump_json(), criterion, actor)).encode()).hexdigest()
+    if not st.toggle("Explore alternate test names", key=f"title_search_{context}"):
+        return None
+    st.caption(
+        "Search all unstaged case titles by words, including camelCase and snake_case. "
+        "Suite and class labels, bracketed parameters and opaque IDs cannot supply a match. "
+        "This search is independent of the wording filter."
+    )
+    term = reply = None
+    if st.toggle("Ask a local assistant for test names", key=f"ask_titles_{context}"):
+        try:
+            request = junit_name_request(state, draft, criterion, actor)
+        except ValueError:
+            st.info("Use a manual name for this requirement.")
+            return None
+        st.caption(
+            "Inspect this requirement before copying to a trusted local assistant with tools "
+            "disabled. Skip sensitive text. ScopeProof sends nothing. Reports stay out of the "
+            "request. Only the quoted words and proposed names are used for local inspection."
+        )
+        st.code(request.prompt(), language=None, wrap_lines=True)
+        reply = st.text_area(
+            "Test name suggestions", key=f"title_reply_{context}", max_chars=MAX_REPLY_BYTES,
+        )
+    else:
+        term = st.text_input(
+            "Alternate test name", placeholder="idempotency_key", max_chars=80,
+            key=f"title_manual_{context}",
+        )
+    if not term and not reply:
+        return None
+    try:
+        result = find_titles(
+            state, draft, criterion, actor, parsed, attempt, term=term, reply=reply,
+        )
+    except ValueError as error:
+        st.warning(str(error))
+        return None
+    st.caption(result.guidance)
+    tests = dict(zip(
+        (c.test_case_id for suite in parsed.suites for c in suite.test_cases),
+        attempt.outcomes, strict=True,
+    ))
+    choices = {}
+    rows = []
+    for search in result.searches:
+        if search.quote:
+            st.text(f"{search.term} · Confirmed wording · {search.quote}")
+        for match in search.matches:
+            choices[match.case_id] = match.test_name
+            source = sources.get(tests[match.case_id])
+            rows.append({
+                "Alternate name": search.term, "Case ID": match.case_id, "Test": match.test_name,
+                "Wording hint": match.wording_hint or "—", "Original comparison": match.reason,
+                "Check before linking": match.caution or "—",
+                **(source.for_requirement(criterion).columns() if source else {}),
+            })
+    if not rows:
+        st.info("No matching unstaged titles. Check the original report or try another name.")
+        return None
+    st.dataframe(rows, hide_index=True)
+    token = sha256((context + result.model_dump_json()).encode()).hexdigest()
+    case_id = st.selectbox(
+        "Case to inspect", list(choices), index=None,
+        format_func=lambda k: f"{k} · {choices[k]}", key=f"inspect_title_{token}",
+    )
+    if case_id is not None:
+        for row in rows:
+            if row["Case ID"] == case_id:
+                st.text(row["Original comparison"])
+                if row["Check before linking"] != "—":
+                    st.warning(row["Check before linking"])
+                break
+        if st.button("Select this case for review", key=f"select_title_{token}_{case_id}"):
+            return [case_id]
+    return None
+
+
 def render_import_guidance(
-    bundle: ReviewBundle, draft: JUnitMappingDraft,
+    state: ReviewState, draft: JUnitMappingDraft,
     payload: bytes, parsed: ParsedJUnitArtifact, target: str | None, scopes: list[str],
-    *, actor: str,
+    *, actor: str, can_search: bool,
 ) -> list[str] | None:
     """Return case IDs only for a click on the exact unstaged group being shown."""
-    if not bundle.review.can_analyze:
+    bundle = state.bundle
+    if not bundle or not bundle.review.can_analyze:
         return
     compare = st.checkbox(
         "Compare JUnit names with requirements",
@@ -184,6 +270,7 @@ def render_import_guidance(
             "requirement in the tie. Choose the mapping manually."
         )
         st.dataframe(competing, hide_index=True)
+    trace = f"import_{draft.state_fingerprint}_{draft.artifact_sha256}_{focus}_{actor}"
     if inspectable:
         case_id = st.selectbox(
             "Inspect cited source by case ID", list(inspectable), index=None,
@@ -191,7 +278,26 @@ def render_import_guidance(
             placeholder="Choose a case with a matching declaration",
         )
         if case_id is not None:
-            inspect_test_source(bundle, [inspectable[case_id]], uploaded=uploaded)
+            inspect_test_source(
+                bundle, [inspectable[case_id]], uploaded=uploaded, trace_key=trace,
+            )
+    if can_inspect_loaded_source(bundle):
+        names = {c.test_id for c in uploaded if c.title_sha256}
+        uncited = {
+            case.test_case_id: test for case, test in pairs
+            if case.test_case_id not in inspectable and test in names
+        }
+        if uncited and (case_id := st.selectbox(
+            "Inspect uncited case ID", list(uncited), index=None, key=f"uncited_{trace}",
+            help="Check the original report name against the loaded source for this review.",
+        )):
+            inspect_test_source(bundle, [uncited[case_id]], uploaded=uploaded, trace_key=trace)
+    if target and not scopes and can_search:
+        requested = _alternate_titles(
+            state, draft, target, actor, parsed, attempt, sources=sources,
+        )
+        if requested:
+            return requested
     if available and not scopes:
         identity = (draft.model_dump_json(), actor, target, available)
         token = sha256(json.dumps(identity).encode()).hexdigest()

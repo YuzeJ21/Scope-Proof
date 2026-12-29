@@ -1689,6 +1689,65 @@ def test_lost_middle_attempt_flags_its_original_requirement_despite_an_independe
     assert state.bundle.model_dump_json() == unchanged
 
 
+@pytest.mark.parametrize(("prior", "latest"), [("", ""), ("attempts/1/", ""), ("", "attempts/1/")])
+def test_same_job_with_an_unnumbered_link_loses_one_observation(prior, latest):
+    from scopeproof_core.reporting.ci_comparison import decision_ci_positions, requirement_reviews
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation, load_ci_continuation
+    from scopeproof_core.reviews.ci_history import missing_attempt_results
+
+    state, source, *_ = ci_comparison_inputs()
+    _accept_header(state.bundle)
+    original = state.bundle.model_dump_json()
+    independent = source.runs[-1]
+    independent.outcomes = dict.fromkeys(independent.outcomes, "passed")
+    root = "https://github.com/constructed/export/actions/runs/77/"
+    job = independent.model_copy(update={
+        "run_id": "prior-job", "source_url": root + prior + "job/41#step:1",
+        "outcomes": {"csv_header": "passed", "category_filter": "passed"},
+    })
+    partial = job.model_copy(update={
+        "run_id": "replacement", "source_url": root + latest + "job/41#step:2",
+        "outcomes": {"category_filter": "passed"},
+    })
+
+    def payload(*runs):
+        return source.model_copy(update={"runs": [independent, *runs]}).model_dump_json().encode()
+
+    before = payload(job)
+    pair = compare_ci_status(state.bundle, before, payload(partial))
+    saved = export_ci_continuation(pair).encode()
+    restored = load_ci_continuation(state.bundle, saved)
+    rows = {row.criterion_id: row for row in requirement_reviews(restored)}
+    header = rows["AC-03"]
+    assert header.decision == "Accepted" and header.reported_ci == "Passed"
+    assert header.recheck and header.incomplete_history and header.lost_report_rows == (2,)
+    notice = "Run 77 job 41 (prior-job) no longer reports csv_header."
+    assert notice in header.next_action
+    assert not any(rows[cid].incomplete_history for cid in ("AC-01", "AC-02"))
+    trace = decision_ci_positions(restored, "AC-03", decision_event=1, historical=True)
+    assert "Check previous report row #2" in trace and "csv_header" not in trace
+    for grouped in (False, True):
+        html = export_ci_comparison_html(restored, group_by_requirement=grouped)
+        assert notice in html and "All mapped current tests report a pass" not in html
+
+    def losses(*jobs):
+        current = compare_ci_status(state.bundle, before, payload(*jobs)).current_manifest
+        return missing_attempt_results(pair.previous_manifest, current, state.review.head_sha)
+
+    assert not losses(partial.model_copy(update={"outcomes": job.outcomes}))
+    assert not losses(partial.model_copy(update={"source_url": root + latest + "job/42"}))
+    assert not losses(partial.model_copy(update={"head_sha": "c" * 40}))
+    duplicate = partial.model_copy(update={"run_id": "duplicate"})
+    assert not losses(partial, duplicate)
+    sibling = job.model_copy(update={
+        "source_url": root + "attempts/1/job/42", "run_id": "parallel",
+    })
+    lost, = losses(partial, sibling)
+    assert lost.notice == notice and lost.missing_tests == {"csv_header"}
+    assert export_ci_continuation(restored).encode() == saved
+    assert state.bundle.model_dump_json() == original
+
+
 def test_partial_attempt_loss_rechecks_only_the_missing_test_across_jobs():
     from scopeproof_core.reporting.ci_comparison import requirement_reviews
     from scopeproof_core.reviews.ci_continuation import export_ci_continuation, load_ci_continuation

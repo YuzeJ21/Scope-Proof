@@ -40,6 +40,77 @@ def _inspect_names(app):
     return [t.value for t in app.dataframe if "Suggested criterion" in t.value]
 
 
+def test_open_uncited_case_in_matching_source_without_staging():
+    from scopeproof_core.demo import build_review
+    from scopeproof_core.reviews.lifecycle import new_review_state
+    from tests.apps.test_loaded_test_sources import _sources
+
+    _, snapshot = _sources()
+    snapshot.head_sha = "b" * 40
+    state = new_review_state(build_review(snapshot, {
+        "source_text": "Display a friendly receipt",
+        "criteria": [{"criterion_id": "AC-01", "text": "Display a friendly receipt"}],
+    }))
+    app = AppTest.from_function(_render).run()
+    app.session_state.review = app.session_state.review_state = state
+    app.session_state.snapshot = snapshot
+    app.session_state.artifact = (
+        b'<testsuite name="sample"><testcase name="test_hidden[x]"/></testsuite>'
+    )
+    app.run()
+    _inspect_names(app)
+    picker = next(s for s in app.selectbox if s.label == "Inspect uncited case ID")
+    picker.select("suite-0001-case-0001").run()
+    next(t for t in app.toggle if t.label == "Inspect loaded source for this case").set_value(
+        True,
+    ).run()
+    assert not app.exception and any("test.skip" in c.value for c in app.code)
+    assert not app.session_state.junit_mapping_draft.selections
+    assert app.session_state.candidate is None and not app.session_state.junit_mapping_scopes
+
+
+def test_search_alternate_titles_before_choosing_a_single_case():
+    from tests.reviews.test_junit_lookup import lookup_review, report, suggestion
+
+    app = AppTest.from_function(_render).run()
+    app.session_state.review = lookup_review()
+    app.session_state.artifact = report()
+    app.session_state.decision_reviewer = "Private reviewer"
+    app.run()
+    before = app.session_state.review.model_dump_json()
+    app.selectbox(key="junit_mapping_target").select("AC-02").run()
+    _inspect_names(app)
+    next(t for t in app.toggle if t.label == "Explore alternate test names").set_value(True).run()
+    next(t for t in app.toggle if t.label == "Ask a local assistant for test names").set_value(
+        True
+    ).run()
+    prompt = next(c.value for c in app.code if "Suggest up to three" in c.value)
+    raw = suggestion(prompt)
+    next(t for t in app.text_area if t.label == "Test name suggestions").set_value(raw).run()
+    assert not app.exception and app.session_state.candidate is None
+    assert not app.multiselect(key="junit_mapping_scopes").value
+    first, second, last = [f"suite-0001-case-000{i}" for i in (1, 2, 6)]
+    table = next(t.value for t in app.dataframe if "Alternate name" in t.value)
+    assert list(table["Case ID"]) == [first, second, last]
+    next(s for s in app.selectbox if s.label == "Case to inspect").select(second).run()
+    next(b for b in app.button if b.label == "Select this case for review").click().run()
+    assert not app.exception
+    assert app.multiselect(key="junit_mapping_scopes").value == [second]
+    assert app.session_state.candidate is None
+    app.button(key="stage_junit_mapping").click().run()
+    link, = app.session_state.candidate.criterion_mappings
+    assert link.criterion_id == "AC-02" and link.test_case_ids == [second]
+    assert app.session_state.review.model_dump_json() == before
+    app.selectbox(key="junit_mapping_target").select("AC-02").run()
+    next(t for t in app.toggle if t.label == "Explore alternate test names").set_value(True).run()
+    next(t for t in app.toggle if t.label == "Ask a local assistant for test names").set_value(
+        True
+    ).run()
+    next(t for t in app.text_area if t.label == "Test name suggestions").set_value(raw).run()
+    assert any("current request" in w.value for w in app.warning)
+    assert not any("Alternate name" in t.value for t in app.dataframe)
+
+
 def test_import_name_hints_keep_case_positions_and_ignore_outcomes():
     app = AppTest.from_function(_render).run()
     before = app.session_state.review.model_dump_json()
@@ -125,13 +196,15 @@ def test_import_hints_open_only_cited_declarations_without_changing_the_draft(sc
 
 
 @pytest.mark.parametrize("inline", [True, False])
-def test_go_test_inspection_keeps_skip_cautions_outcomes_and_links_separate(inline):
+@pytest.mark.parametrize("receiver", ["t", "check"])
+def test_go_test_inspection_keeps_skip_cautions_outcomes_and_links_separate(inline, receiver):
     from tests.reviews.test_junit_suggestions import declaration_review
     from tests.reviews.test_related_source import changed
 
-    line = 'func TestCategoryFilter(t *testing.T) { t.Skip("category filter") }'
+    header = f"func TestCategoryFilter({receiver} *testing.T) {{"
+    line = header + f' {receiver}.Skip("category filter") }}'
     source = [line] if inline else [
-        "func TestCategoryFilter(t *testing.T) { // category filter", "    t.SkipNow()", "}",
+        header + " // category filter", f"    {receiver}.SkipNow()", "}",
     ]
     state = declaration_review(extra_file=changed("pkg/export_test.go", *source))
     before = state.model_dump_json()
@@ -149,7 +222,8 @@ def test_go_test_inspection_keeps_skip_cautions_outcomes_and_links_separate(inli
     picker = next(c for c in app.selectbox if c.label == "Inspect cited source by case ID")
     picker.select("suite-0001-case-0001").run()
     assert not app.exception
-    marker = "t.Skip" if inline else "t.SkipNow"
+    label = "t" if receiver == "t" else "testing.T"
+    marker = f"{label}.Skip" if inline else f"{label}.SkipNow"
     assert any(f"{marker} can indicate" in item.value for item in app.warning)
     assert any(c.value == source[0] and c.proto.language == "go" for c in app.code)
     assert not app.multiselect(key="junit_mapping_scopes").value

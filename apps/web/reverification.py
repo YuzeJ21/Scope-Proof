@@ -10,12 +10,11 @@ import streamlit as st
 from scopeproof_core.presentation import verification_recheck_action
 from scopeproof_core.reviews.comparison import (
     EvidenceChangeKind,
-    EvidenceReference,
     ReviewComparison,
 )
 from scopeproof_core.reviews.decision_context_comparison import DecisionContextSnapshot
+from scopeproof_core.reviews.inbox import follow_up_reason
 from scopeproof_core.reviews.lifecycle import below_required_manual_verification_ids
-from scopeproof_core.reviews.scope_comparison import FindingConcerns
 from scopeproof_core.schemas.models import (
     Criterion,
     EvidenceLevel,
@@ -23,6 +22,7 @@ from scopeproof_core.schemas.models import (
     HumanResolution,
     ReviewBundle,
 )
+from scopeproof_core.verification.reassessment import matches_current_context
 
 
 def _decision_label(decision: HumanDecision) -> str:
@@ -55,9 +55,7 @@ def _snapshot_lines(
 
 
 def needs_follow_up(record: HumanResolution, *, below_required: bool) -> bool:
-    if record.decision is HumanDecision.MANUALLY_VERIFIED:
-        return not record.runtime_evidence_id or below_required
-    return record.decision in (HumanDecision.CHANGE_REQUIRED, HumanDecision.REJECTED_FINDING)
+    return bool(follow_up_reason(record, below_required=below_required))
 
 
 def next_check(
@@ -86,38 +84,6 @@ def next_check(
     if decision.decision in (HumanDecision.ACCEPTED_EXCEPTION, HumanDecision.NOT_IN_SCOPE):
         return "Check whether the recorded exception still applies."
     return "Check the evidence cited for the current decision."
-
-
-def matches_current_context(comparison: ReviewComparison, bundle: ReviewBundle) -> bool:
-    scope = comparison.file_scope
-    context = comparison.decision_context_comparison
-    acceptance = comparison.final_acceptance_comparison
-    selected = comparison.selected_reference_comparison
-    return (
-        context is not None and acceptance is not None
-        and bundle.review.criteria_source_provenance is not None
-        and comparison.current_head_sha == bundle.review.head_sha
-        and scope is not None and scope.current.base_sha in (None, bundle.review.base_sha)
-        and (
-            scope.current.finding_concerns is None
-            or scope.current.finding_concerns == FindingConcerns.for_bundle(bundle)
-        )
-        and (scope.current.inventory is None) == (bundle.review.changed_file_inventory is None)
-        and {d.path: d.criterion_id for d in scope.current.latest_decisions} == {
-            d.path: d.criterion_id for d in bundle.file_scope_decisions
-        }
-        and scope.current.finding_evidence_ids == {
-            row.criterion_id: sorted(set(row.evidence_ids)) for row in bundle.findings
-        }
-        and {
-            row.current.evidence_id: row.current
-            for row in comparison.evidence_changes if row.current is not None
-        } == {item.evidence_id: EvidenceReference.from_item(item) for item in bundle.evidence}
-        and context.current == DecisionContextSnapshot.from_bundle(bundle)
-        and comparison.matches_current_junit(bundle)
-        and (selected is None or selected.matches_current_selection(bundle))
-        and acceptance.current.recorded_final_acceptance == bundle.review.final_acceptance
-    )
 
 
 def render_reverification_guide(comparison: ReviewComparison, bundle: ReviewBundle) -> None:

@@ -43,6 +43,36 @@ def test_details_are_explicit_and_search_uses_validated_labels_without_writing()
     assert {path.name: path.read_bytes() for path in store.directory.glob("*.json")} == before
 
 
+def test_entered_pr_finds_all_saved_heads_only_on_request_without_fetching_or_opening():
+    from unittest.mock import patch
+
+    app, store = discovery_app()
+    before = {path.name: path.read_bytes() for path in store.directory.glob("*.json")}
+    url = "https://github.com/ACME/Widget/pull/7"
+    app.text_area(key="requirements_input").set_value("Keep my draft").run()
+    with patch("scopeproof_core.github.client.GitHubClient.fetch_pull_request") as fetch:
+        app.text_input(key="pr_url").set_value(url + "?view=details").run()
+        assert app.text_input(key="saved_discovery_query").disabled
+        next(b for b in app.button if b.label.startswith("Find acme/widget #7")).click().run()
+        assert not app.exception
+        assert app.text_input(key="saved_discovery_query").value == url.lower()
+        choices = app.selectbox(key="saved_reopen_review_id")
+        assert len(choices.options) == 2 and choices.value is None
+        assert CURRENT_REVIEW_ID in choices.options[0] and PREVIOUS_REVIEW_ID in choices.options[1]
+        choices.set_value(CURRENT_REVIEW_ID).run()
+        assert app.button(key="reopen_review").disabled
+        app.text_input(key="pr_url").set_value(url + "1").run()
+        next(b for b in app.button if b.label.startswith("Find acme/widget #71")).click().run()
+        assert not app.exception
+        assert not app.selectbox(key="saved_reopen_review_id").options
+        assert app.selectbox(key="saved_reopen_review_id").value is None
+        assert app.button(key="reopen_review").disabled
+        fetch.assert_not_called()
+    assert app.text_area(key="requirements_input").value == "Keep my draft"
+    assert app.session_state["review_state"] is None
+    assert {path.name: path.read_bytes() for path in store.directory.glob("*.json")} == before
+
+
 def test_query_change_clears_reopen_and_delete_confirmation():
     app, _ = discovery_app()
     app = load_details(app)
@@ -157,6 +187,52 @@ def test_changing_reopen_target_clears_delete_confirmation():
     assert not app.exception
     assert not app.checkbox(key="delete_saved_review_confirmed").value
     assert app.button(key="delete_saved_review").disabled
+
+
+def test_collect_pr_matches_across_pages_for_one_guarded_handoff(monkeypatch):
+    import json
+    from unittest.mock import patch
+
+    from apps.web.deferred_exports import DeferredExportUnavailable
+    from tests.apps.test_ci_comparison import _capture_downloads
+    from tests.storage.test_review_inbox import across_pages
+
+    store = JsonReviewStore(default_local_review_directory())
+    across_pages(store)
+    before = {p: p.read_bytes() for p in store.directory.glob("*.json")}
+    downloads = _capture_downloads(monkeypatch, "Download review handoff")
+    app = new_app()
+    with patch("scopeproof_core.github.client.GitHubClient.fetch_pull_request") as fetch:
+        app.text_input(key="pr_url").set_value("https://github.com/acme/widget/pull/7").run()
+        for page, key in ((1, "a-first"), (2, "z-last")):
+            if page == 2:
+                app.number_input(key="saved_discovery_page").set_value(page).run()
+            app.button(key="find_saved_pr_acme/widget_7").click().run()
+            assert app.selectbox(key="saved_reopen_review_id").value is None
+            app.button(key="collect_matches").click().run()
+            assert key in app.multiselect(key="collected_reviews").value
+        assert not downloads
+        app.button(key="load_collected_reviews").click().run()
+        assert not app.exception and app.session_state["review_state"] is None
+        assert len(app.selectbox(key="saved_reopen_review_id").options) == 2
+        app.button(key="handoff_collection").click().run()
+        assert not app.exception
+        assert {r["review_id"] for r in json.loads(downloads[-1]())["records"]} == {
+            "a-first", "z-last",
+        }
+        old = downloads[-1]
+        app.multiselect(key="collected_reviews").set_value(["z-last"]).run()
+        assert app.text_input(key="saved_discovery_query").disabled
+        with pytest.raises(DeferredExportUnavailable):
+            old()
+        app.button(key="load_collected_reviews").click().run()
+        app.selectbox(key="saved_reopen_review_id").set_value("z-last").run()
+        fetch.assert_not_called()
+    assert {p: p.read_bytes() for p in before} == before
+    store.delete("a-first")
+    app.run()
+    assert not app.exception and not app.multiselect(key="collected_reviews").value
+    assert app.selectbox(key="saved_reopen_review_id").value is None
 
 
 def test_page_change_clears_targets_and_requires_explicit_page_reload():

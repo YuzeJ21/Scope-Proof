@@ -1,0 +1,317 @@
+"""Offline check entry needs only the sheet. Return still requires a validated review."""
+
+import json
+
+import pytest
+
+from apps.web.deferred_exports import DeferredExportUnavailable
+from scopeproof_core.storage.json_store import JsonReviewStore, default_local_review_directory
+from scopeproof_core.verification.session import export_session, review_session
+from tests.apps.test_ci_comparison import _capture_downloads
+from tests.apps.test_simulated_ci_manifest_workbench import _reopen
+from tests.apps.test_streamlit_app import new_app, runtime_key
+from tests.ci_comparison_fixture import ci_comparison_inputs
+
+
+def _click(app, label):
+    next(b for b in app.button if b.label == label).click().run()
+    assert not app.exception
+
+
+def _field(app, label):
+    return next(w for w in [*app.text_input, *app.text_area] if w.label == label)
+
+
+def _open(app, raw):
+    _click(app, "Fill a verification file")
+    uploader, = [u for u in app.get("file_uploader") if u.label == "Verification file to fill"]
+    uploader.set_value(("checks.json", raw, "application/json")).run()
+    assert not app.exception
+
+
+def test_navigate_to_shared_reference_across_worksheets_without_losing_drafts():
+    from scopeproof_core.verification.session import read_sheet
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.verification.test_handoff_returns import returned_reviews
+
+    (first, one), (other, two) = returned_reviews()
+    book = WorksheetArchive(sheets=(read_sheet(one), read_sheet(two)))
+    app = new_app()
+    _click(app, "Fill a verification file")
+    picker = next(u for u in app.file_uploader if u.label == "Verification file to fill")
+    picker.set_value(("returns.zip", book.return_zip(), "application/zip")).run()
+    _field(app, "Session reviewer").set_value("Fixture QA").run()
+    _click(app, "Open checks")
+    assert _field(app, "What did you observe?").value == ""
+    _field(app, "What did you check?").set_value("My draft").run()
+    assert any("Shared artifact reference" in w.value for w in app.warning)
+    next(s for s in app.selectbox if s.label == "Jump to a worksheet check").select((1, 0)).run()
+    _click(app, "Open selected check")
+    assert _field(app, "What did you observe?").value == "Private other"
+    _field(app, "Artifact reference").set_value("other-run").run()
+    assert not any("Shared artifact reference" in w.value for w in app.warning)
+    next(s for s in app.selectbox if s.label == "Jump to a worksheet check").select((0, 1)).run()
+    _click(app, "Open selected check")
+    assert _field(app, "What did you check?").value == "My draft"
+    assert not app.session_state["review_state"]
+    assert first.review.review_id != other.review.review_id
+
+
+def test_open_zip_switch_reviews_resume_and_reconcile_one_return(tmp_path, monkeypatch, capsys):
+    from scopeproof_core.cli import main
+    from tests.apps.test_saved_discovery import load_details
+    from tests.verification.test_worksheet_archive import workbook
+
+    store = JsonReviewStore(default_local_review_directory())
+    sources, plan, original = workbook(store)
+    before = {p: p.read_bytes() for p in store.directory.glob("*.json")}
+    downloads = _capture_downloads(monkeypatch, "Download return ZIP")
+
+    def open_zip(data):
+        app = new_app()
+        _click(app, "Fill a verification file")
+        picker = next(u for u in app.file_uploader if u.label == "Verification file to fill")
+        picker.set_value(("batch.zip", data, "application/zip")).run()
+        _field(app, "Session reviewer").set_value("QA").run()
+        _click(app, "Open checks")
+        return app
+
+    app = open_zip(original)
+    _field(app, "What did you check?").set_value("Private first").run()
+    _click(app, "Open worksheet 2")
+    assert not _field(app, "What did you check?").value
+    _field(app, "What did you check?").set_value("Private second").run()
+    _click(app, "Open worksheet 1")
+    assert _field(app, "What did you check?").value == "Private first"
+    _click(app, "Prepare return ZIP")
+    assert not downloads
+    next(c for c in app.checkbox if c.label.startswith("Include all")).check().run()
+    live = downloads[-1]
+    returned = live()
+    _click(app, "Continue editing")
+    with pytest.raises(DeferredExportUnavailable):
+        live()
+    assert not app.session_state["review_state"]
+    resumed = open_zip(returned)
+    assert _field(resumed, "What did you check?").value == "Private first"
+    _click(resumed, "Open worksheet 2")
+    assert _field(resumed, "What did you check?").value == "Private second"
+
+    path = tmp_path / "returns.zip"
+    path.write_bytes(returned)
+    receipt = tmp_path / "plan.json"
+    receipt.write_text(plan.model_dump_json())
+    args = ["handoff", *sources, "--reviewer", "QA", "--storage-dir", str(store.directory),
+            "--return-sheet", str(path)]
+    assert main([*args, "--worksheet-plan", str(receipt)]) == 0
+    summary = capsys.readouterr().out
+    assert "Private" not in summary
+    assert [item["status"] for item in json.loads(summary)["checks"]] == ["Incomplete"] * 2
+    inbox = load_details(new_app())
+    inbox.multiselect(key="handoff_ids").set_value(list(sources)).run()
+    inbox.file_uploader(key="handoff_sheets").set_value([
+        ("return.zip", returned, "application/zip")
+    ]).run()
+    inbox.text_input(key="handoff_reviewer").set_value("QA").run()
+    assert not inbox.exception
+    assert len([b for b in inbox.button if b.label.startswith("Finish return #")]) == 2
+    assert not any("Private" in text.value for text in inbox.text)
+    assert all(p.read_bytes() == raw for p, raw in before.items())
+
+
+def test_use_one_ci_selection_across_checks_and_keep_it_out_of_returns(monkeypatch):
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.verification.test_worksheet_ci import offline_zip
+
+    book, pair, single = offline_zip()
+    downloads = _capture_downloads(monkeypatch, "Download return ZIP")
+    app = new_app()
+    _open(app, book)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    _field(app, "What did you check?").set_value("Keep my first draft").run()
+
+    def upload(*payloads):
+        field = next(u for u in app.file_uploader if u.label == "Original CI files for this ZIP")
+        field.set_value([("report.json", b, "application/json") for b in payloads]).run()
+        assert not app.exception
+
+    upload(single)
+    assert any("Missing CI inputs 1, 2" in c.value for c in app.caption)
+    upload(single, pair)
+    assert any("Conflicting outcomes" in t.value for t in app.text)
+    jump = next(t for t in app.selectbox if t.label == "Jump to a worksheet check")
+    assert any("File 2" in s and "failed" in s for s in jump.options)
+    jump.select(jump.options[2]).run()
+    _click(app, "Open selected check")
+    assert any("Current test 1 · failed" in t.value for t in app.text)
+    assert not any("Conflicting outcomes" in t.value for t in app.text)
+    assert not _field(app, "What did you check?").value
+    _click(app, "Open worksheet 1")
+    assert _field(app, "What did you check?").value == "Keep my first draft"
+    assert any("Conflicting outcomes" in t.value for t in app.text)
+    upload(single, pair + b"bad")
+    assert app.warning and not any("Conflicting outcomes" in t.value for t in app.text)
+    upload(pair, single)
+    _click(app, "Prepare return ZIP")
+    next(w for w in app.checkbox if w.label.startswith("Include all worksheets")).check().run()
+    output = downloads[-1]()
+    assert b"category_filter" not in output and b"private_other_test" not in output
+    first, second = WorksheetArchive.read(output, returns_only=True).sheets
+    assert first.checks[0].observation.scenario == "Keep my first draft"
+    assert not any(second.checks[0].observation.model_dump().values())
+    assert not app.session_state["review_state"]
+
+
+def test_inspect_a_second_candidate_check_without_moving_or_filling_the_draft(monkeypatch):
+    from tests.verification.test_candidate_reports import candidates, triage_reports
+    from tests.verification.test_worksheet_ci import offline_inputs
+
+    downloads = _capture_downloads(monkeypatch, "Download return file")
+    worksheet, files = offline_inputs()
+    app = new_app()
+    _open(app, worksheet)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    _field(app, "What did you check?").set_value("Still on first").run()
+    picker = next(u for u in app.file_uploader if u.label == "Original CI files for this worksheet")
+    picker.set_value([(str(i) + ".json", b, "application/json") for i, b in enumerate(files)]).run()
+
+    def inspect(raw):
+        label = "Find mapped tests in a report ZIP"
+        upload = next(u for u in app.file_uploader if u.label == label)
+        upload.set_value(("results.zip", raw, "application/zip")).run()
+        assert not app.exception
+
+    inspect(triage_reports(files[-1]))
+    grid, = [d.value for d in app.dataframe if "Skip only" in d.value]
+    assert list(grid["Check"]) == ["AC-01", "AC-01", "AC-03", "AC-03"]
+    assert list(grid["Skip only"]) == ["", "", "1", "1"]
+    detail = next(s for s in app.selectbox if s.label == "Inspect ZIP members for")
+    detail.set_value("AC-03").run()
+    frame, = [d.value for d in app.dataframe if "ZIP report" in d.value]
+    assert frame["Current skips"].tolist()[:2] == ["1", "1"]
+    assert _field(app, "What did you check?").value == "Still on first"
+    assert any("Conflicting outcomes" in t.value for t in app.text)
+    inspect(candidates(files[-1]))
+    assert next(s for s in app.selectbox if s.label == "Inspect ZIP members for").value == "AC-01"
+    inspect(b"PKbroken")
+    assert not any("Skip only" in d.value for d in app.dataframe)
+    assert any("Conflicting outcomes" in t.value for t in app.text)
+    _click(app, "Prepare return file")
+    expected = json.loads(worksheet)
+    expected["checks"][0]["observation"]["scenario"] = "Still on first"
+    assert json.loads(downloads[-1]()) == expected
+
+
+def test_inspect_original_ci_offline_without_changing_observations(monkeypatch):
+    from tests.verification.test_worksheet_ci import offline_inputs
+
+    downloads = _capture_downloads(monkeypatch, "Download return file")
+    worksheet, files = offline_inputs()
+    app = new_app()
+    _open(app, worksheet)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    _field(app, "What did you check?").set_value("Keep this draft").run()
+
+    def upload(payloads):
+        label = "Original CI files for this worksheet"
+        field = next(u for u in app.file_uploader if u.label == label)
+        files = [(f"{n}.json", b, "application/json") for n, b in enumerate(payloads)]
+        field.set_value(files).run()
+        assert not app.exception
+
+    upload(files[::-1])
+    from tests.verification.test_candidate_reports import candidates
+
+    search = next(u for u in app.file_uploader if u.label == "Find mapped tests in a report ZIP")
+    search.set_value(("results.zip", candidates(files[-1]), "application/zip")).run()
+    assert not app.exception
+    assert any("Candidate reports disagree" in w.value for w in app.warning)
+    assert any("ZIP report" in d.value for d in app.dataframe)
+    assert any("Conflicting outcomes" in t.value for t in app.text)
+    assert any("Run 77 · Missing 2 through 3" in t.value for t in app.text)
+    assert _field(app, "What did you check?").value == "Keep this draft"
+    assert not _field(app, "What did you observe?").value
+    _click(app, "Next check")
+    # Job 12 of the same run did report a test for AC-03 in the previous file.
+    assert not any("Run 77 · Missing" in t.value or "Job 11" in t.value for t in app.text)
+    assert any("Previous report 3 · Run 77 · Attempt 2 · Job 12" in t.value for t in app.text)
+    assert any("AC-03 · Current test" in t.value for t in app.text)
+    _click(app, "Previous check")
+    upload([files[0], files[1] + b" "])
+    assert not any("Conflicting outcomes" in t.value for t in app.text)
+    assert any("original" in w.value for w in app.warning)
+    assert _field(app, "What did you check?").value == "Keep this draft"
+    _click(app, "Prepare return file")
+    revised = json.loads(worksheet)
+    revised["checks"][0]["observation"]["scenario"] = "Keep this draft"
+    assert json.loads(downloads[-1]()) == revised
+    assert not app.session_state["review_state"]
+
+
+def test_offline_capture_pause_resume_and_reconcile_without_original_review(monkeypatch):
+    downloads = _capture_downloads(monkeypatch, "Download return file")
+    bundle = ci_comparison_inputs()[0].bundle
+    source = export_session(bundle, "QA", ["AC-01", "AC-03"], planned_ci=("1" * 64,))
+    store = JsonReviewStore(default_local_review_directory())
+    app = new_app()
+    _open(app, source.encode())
+    _field(app, "Session reviewer").set_value("Other").run()
+    _click(app, "Open checks")
+    assert any("same reviewer" in w.value for w in app.warning)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    assert any(t.value == bundle.criteria[0].text for t in app.text)
+    _field(app, "What did you check?").set_value("Scenario A").run()
+    _click(app, "Next check")
+    assert _field(app, "What did you check?").value == ""
+    for field, value in [
+        ("What did you check?", "Scenario B"), ("Where did you run it?", "Local fixture"),
+        ("Artifact reference", "run-27"), ("What did you observe?", "No header"),
+    ]:
+        _field(app, field).set_value(value).run()
+    _click(app, "Prepare return file")
+    first = downloads[-1]
+    saved = first().encode()
+    assert json.loads(saved)["context"] == json.loads(source)["context"]
+    assert not app.session_state["review_state"] and store.list_review_ids() == []
+    _click(app, "Continue editing")
+    with pytest.raises(DeferredExportUnavailable):
+        first()
+    app = new_app()
+    _open(app, saved)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    assert _field(app, "What did you check?").value == "Scenario A"
+    _click(app, "Next check")
+    assert _field(app, "What did you observe?").value == "No header"
+    assert store.list_review_ids() == []
+    progress = review_session(bundle, "QA", saved, supplied_ci=("1" * 64,))
+    assert [i.status for i in progress.checks] == ["Incomplete", "Inspect observation"]
+    assert progress.checks[1].draft.scenario == "Scenario B"
+
+
+def test_capture_in_place_can_return_to_the_same_review_without_transferring_files():
+    state = ci_comparison_inputs()[0]
+    path = JsonReviewStore(default_local_review_directory()).save(state)
+    before = path.read_bytes()
+    app = _reopen(new_app(), state.review.review_id)
+    app.checkbox(key="show_verification_session").check().run()
+    cid = app.selectbox(key="selected_criterion").value
+    choices, = (m for m in app.multiselect if m.label == "Checks to take offline")
+    choices.set_value([cid]).run()
+    _click(app, "Fill these checks here")
+    for field, value in [
+        ("What did you check?", "Scenario C"), ("Where did you run it?", "Local fixture"),
+        ("Artifact reference", "run-28"), ("What did you observe?", "One row missing"),
+    ]:
+        _field(app, field).set_value(value).run()
+    _click(app, "Prepare return file")
+    _click(app, "Review these observations")
+    assert _field(app, "Observed result (required)").value == ""
+    _click(app, f"Stage {cid} observation")
+    assert app.text_input(key=runtime_key(app, "runtime_result")).value == "One row missing"
+    assert not app.session_state["review_state"].review.final_acceptance
+    assert path.read_bytes() == before

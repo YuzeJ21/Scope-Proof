@@ -8,12 +8,14 @@ import os
 import re
 import stat
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from scopeproof_core.alpha.models import AlphaFrictionStage, AlphaOutcome, ParticipantRole
 from scopeproof_core.alpha.rehearsal import initialize_alpha_rehearsal
@@ -28,6 +30,7 @@ from scopeproof_core.build_identity import current_core_source_identity
 from scopeproof_core.cli_history import register_history_commands
 from scopeproof_core.cli_junit_audit import register_junit_audit_commands
 from scopeproof_core.cli_transfer import register_transfer_commands
+from scopeproof_core.criteria.checklist import preview_checklist
 from scopeproof_core.criteria.confirmation import (
     build_criteria_source_provenance,
     pr_description_changed,
@@ -39,25 +42,32 @@ from scopeproof_core.criteria.document import (
     MAX_CRITERIA_DOCUMENT_BYTES,
     NormalizedCriteriaDocument,
 )
+from scopeproof_core.criteria.reconciliation import preview_reconciliation
+from scopeproof_core.criteria.scope_questions import compare_lines, scope_request
 from scopeproof_core.criteria.service import parse_criteria
 from scopeproof_core.evals.comparison_runner import run_bundled_comparison_benchmark
 from scopeproof_core.evals.metrics import EvidenceQualityMetrics
 from scopeproof_core.evals.runner import run_bundled_benchmark
 from scopeproof_core.gates.evaluator import evaluate_gate
+from scopeproof_core.github.attempt_check import inspect_selected_attempts
 from scopeproof_core.github.client import GitHubClient, GitHubIngestionError, parse_pr_url
+from scopeproof_core.github.public_sources import check_issue_source, inspect_public_sources
 from scopeproof_core.importers.ci_artifact import (
     MAX_CI_ARTIFACT_BYTES,
     MAX_JUNIT_RECEIPT_BYTES,
+    JUnitPreparationFingerprints,
     inspect_ci_artifact,
     normalize_archive_sha256,
     prepare_junit_with_fingerprints,
 )
+from scopeproof_core.importers.ci_attempt import parse_ci_attempt
 from scopeproof_core.importers.junit import (
     MAX_JUNIT_BYTES,
     JUnitMappingDocument,
     build_junit_evidence_import,
     parse_junit_artifact,
 )
+from scopeproof_core.importers.junit_draft import new_junit_mapping_draft
 from scopeproof_core.reporting.ci_comparison import (
     WorksheetReports,
     WorksheetSourceChecks,
@@ -65,6 +75,7 @@ from scopeproof_core.reporting.ci_comparison import (
     check_manifest_context,
     decision_ci_positions,
     export_ci_comparison_html,
+    manifest_requirement_reviews,
     note_result_warnings,
     requirement_reviews,
     worksheet_ci_rechecks,
@@ -89,7 +100,7 @@ from scopeproof_core.reviews.ci_continuation import (
     export_ci_continuation,
     load_ci_continuation,
 )
-from scopeproof_core.reviews.ci_history import selected_report_manifest
+from scopeproof_core.reviews.ci_history import missing_actions_attempts, selected_report_manifest
 from scopeproof_core.reviews.ci_note import (
     check_decision_history,
     check_decision_note,
@@ -111,6 +122,7 @@ from scopeproof_core.reviews.ci_status import (
     saved_test_positions,
 )
 from scopeproof_core.reviews.comparison import compare_reviews
+from scopeproof_core.reviews.junit_lookup import find_titles, junit_name_request
 from scopeproof_core.reviews.junit_suggestions import assigned_name_cautions
 from scopeproof_core.reviews.lifecycle import (
     acceptance_requires_comment,
@@ -122,6 +134,7 @@ from scopeproof_core.reviews.lifecycle import (
     new_review_state,
 )
 from scopeproof_core.reviews.resolution_history import current_change_observation, recheck_cautions
+from scopeproof_core.reviews.saved_comparison import SavedComparisonSelection
 from scopeproof_core.schemas.models import (
     GITHUB_REPOSITORY_PATTERN,
     ActionValidationRecord,
@@ -146,11 +159,23 @@ from scopeproof_core.schemas.models import (
 )
 from scopeproof_core.schemas.strict_json import require_unique_json_fields
 from scopeproof_core.storage.atomic_files import (
+    atomic_create_bytes,
     atomic_create_text,
     atomic_create_text_with_receipt,
     rollback_created_file,
 )
+from scopeproof_core.storage.ci_queue import ci_queue
+from scopeproof_core.storage.discovery import (
+    DISCOVERY_PAGE_SIZE,
+    discover_saved_review_page,
+    review_inbox,
+)
+from scopeproof_core.storage.evidence_reuse import shared_evidence
 from scopeproof_core.storage.json_store import JsonReviewStore
+from scopeproof_core.storage.reassessment_queue import decision_queue
+from scopeproof_core.storage.requirement_trace import compare_selected_checks, trace_requirement
+from scopeproof_core.storage.review_handoff import MAX_HANDOFF_BYTES, locked_handoff_sources
+from scopeproof_core.verification.assignment_progress import assignment_progress, follow_up_plan
 from scopeproof_core.verification.check_ideas import (
     MAX_REPLY_BYTES,
     SENTENCE_FOCUSES,
@@ -160,12 +185,60 @@ from scopeproof_core.verification.check_ideas import (
     manual_worksheet,
     sentence_choices,
 )
+from scopeproof_core.verification.ci_files import planned_ci_files, restored_ci_files
+from scopeproof_core.verification.decision_brief import decision_brief
+from scopeproof_core.verification.decision_questions import (
+    ASSUMPTIONS,
+    QuestionReports,
+    challenge_text,
+)
+from scopeproof_core.verification.handoff_returns import compare_returns, reconcile_returns
+from scopeproof_core.verification.interactions import (
+    QUESTIONS,
+    Pair,
+    interaction_menu,
+    interaction_request,
+)
 from scopeproof_core.verification.plan import (
     VerificationPlan,
     boundary_choices,
     verification_plan,
+    verification_plans,
 )
+from scopeproof_core.verification.reassessment import compare_for_rechecks
+from scopeproof_core.verification.recovery import RecoverySource, recovery_checklist
+from scopeproof_core.verification.related_checks import related_checks
+from scopeproof_core.verification.repeat_build import baseline_failure
+from scopeproof_core.verification.replan_returns import return_options
+from scopeproof_core.verification.rule_pairs import RuleComparison, RuleSearch, SentencePair
 from scopeproof_core.verification.service import build_findings
+from scopeproof_core.verification.session import (
+    MAX_CHECKS,
+    MAX_SESSION_BYTES,
+    ScenarioMenu,
+    export_session,
+    read_sheet,
+    replan_session,
+    review_session,
+)
+from scopeproof_core.verification.session_ideas import SessionIdeaRequest, compare_question
+from scopeproof_core.verification.sheet_pack import (
+    MAX_PLAN_BYTES,
+    SheetPlan,
+    compare_sheet_plan,
+    rule_sheet_plan,
+    sheet_plan,
+)
+from scopeproof_core.verification.worksheet_archive import (
+    MAX_WORKBOOK_BYTES,
+    WorksheetArchive,
+    returned_files,
+)
+from scopeproof_core.verification.worksheet_ci import (
+    inspect_worksheet_ci,
+    scan_worksheet,
+    workbook_inputs,
+)
 from scopeproof_core.version import __version__
 
 _BINARY = getattr(os, "O_BINARY", 0)
@@ -523,6 +596,284 @@ def _plan_ci(bundle: ReviewBundle, args: argparse.Namespace) -> tuple[tuple[str,
     return (comparison.previous_sha256, comparison.current_sha256), text
 
 
+def _session_ci(
+    bundle: ReviewBundle, args: argparse.Namespace,
+) -> tuple[
+    tuple[str, ...], Callable[[str], str] | None, QuestionReports, tuple[RecoverySource, ...],
+]:
+    """Validate once for the entire selection. Expose report positions, never case names."""
+    if args.previous_manifest and not args.manifest:
+        raise ValueError("--previous-manifest requires --manifest.")
+    if args.saved_comparison:
+        comparison = _saved_comparison(bundle, _read_saved_comparison(args.saved_comparison))
+    elif args.manifest:
+        manifest, payload = _read_ci_snapshot_manifest(Path(args.manifest))
+        if args.previous_manifest:
+            _, previous = _read_ci_snapshot_manifest(Path(args.previous_manifest))
+            comparison = compare_ci_status(bundle, previous, payload)
+        else:
+            comparison = None
+            current = build_ci_status_snapshot(
+                bundle, manifest, manifest_payload=payload, source="local-file",
+            )
+    else:
+        return (), None, QuestionReports(), ()
+
+    if comparison is not None:
+        snapshots = (comparison.previous_snapshot, comparison.current_snapshot)
+        rows = requirement_reviews(comparison)
+        conflicts, changes = comparison.conflicting_observations(), comparison.test_changes()
+    else:
+        snapshots = (current,)
+        rows = manifest_requirement_reviews(
+            bundle, current.manifest, current.criteria, manifest_sha256=current.manifest_sha256,
+        )
+        conflicts, changes = (), ()
+    inputs = tuple((s.manifest_sha256, s.criteria) for s in snapshots)
+    digests = tuple(s.manifest_sha256 for s in snapshots)
+    attempts = WorksheetReports.from_snapshots(*snapshots)
+    by_id = {row.criterion_id: row for row in rows}
+
+    def recheck(cid: str) -> str:
+        row = by_id[cid]
+        details = worksheet_ci_rechecks(
+            cid, inputs, conflicts, changes, attempts=attempts,
+            sources=WorksheetSourceChecks.for_requirement(cid, rows, *digests),
+        )
+        return "\n".join((row.input_transition or row.reported_ci, row.evidence, details))
+
+    sources = ()
+    if getattr(args, "recovery_plan", False):
+        sources = RecoverySource.from_comparison(comparison) if comparison is not None else (
+            RecoverySource.capture(
+                current.manifest, current.manifest_sha256, current.reviewed_head_sha,
+            ),
+        )
+    return digests, recheck, QuestionReports(
+        snapshots[-1].criteria, snapshots[0].criteria if comparison is not None else (), conflicts,
+    ), sources
+
+
+def _plan_session(
+    bundle: ReviewBundle, args: argparse.Namespace, digests: tuple[str, ...], reply: str | None,
+) -> str:
+    plain = export_session(bundle, args.reviewer, args.criterion, planned_ci=digests)
+    if not args.idea_request and reply is None:
+        return plain
+    request = SessionIdeaRequest.from_sheet(read_sheet(plain.encode()))
+    if reply is None:
+        return request.prompt()
+    suggestions = request.read(reply)
+    choices = {args.criterion[n - 1]: idea for n, idea in suggestions.items()}
+    if not args.use_question:
+        plans = verification_plans(bundle)
+        return "\n\n".join((
+            "Local preview. No check ran. Each extra question is optional.",
+            *(compare_question(plans[cid], choices.get(cid)) for cid in args.criterion),
+            "Keep the original selection. Add --use-question AC-XX for each question "
+            f"you want and --expected-reply-sha256 {sha256(reply.encode()).hexdigest()}",
+        ))
+    chosen = set(args.use_question)
+    if len(chosen) != len(args.use_question) or chosen - choices.keys():
+        raise ValueError("Choose each question once from the numbered preview.")
+    return export_session(
+        bundle, args.reviewer, args.criterion, planned_ci=digests,
+        extras={cid: choices[cid] for cid in args.use_question},
+    )
+
+
+def _worksheet_ci(args: argparse.Namespace) -> int:
+    raw = _read_bounded_regular_file(
+        Path(args.worksheet), max_bytes=MAX_WORKBOOK_BYTES, label="Verification worksheet",
+    )
+    archive = raw.startswith(b"PK")
+    book = WorksheetArchive.read(raw) if archive else WorksheetArchive(sheets=(read_sheet(raw),))
+    if not all(sheet.for_reviewer(args.reviewer) for sheet in book.sheets):
+        raise ValueError("Use the same reviewer as the original verification session.")
+    if len(args.manifest) > 2 * len(book.sheets):
+        raise ValueError("Choose up to two original CI files per worksheet.")
+    sources = workbook_inputs(book, [
+        _read_bounded_regular_file(Path(p), max_bytes=MAX_CI_CONTINUATION_BYTES, label="CI input")
+        for p in args.manifest
+    ])
+    if archive and args.criterion is None and args.sheet_number is None and not args.candidate_zip:
+        _print_check(sources.summary.model_dump_json(indent=2))
+        return 0
+    number = args.sheet_number if archive else 1
+    if (
+        (args.criterion is None and not args.candidate_zip)
+        or number is None or not 1 <= number <= len(book.sheets)
+        or (not archive and args.sheet_number is not None)
+    ):
+        raise ValueError(
+            "Choose --criterion or --candidate-zip and, for a ZIP, --sheet-number starting at 1."
+        )
+    sheet = book.sheets[number - 1]
+    reports = sources.files[number - 1]
+    candidate = None
+    if args.candidate_zip is not None:
+        candidate = _read_bounded_regular_file(
+            Path(args.candidate_zip), max_bytes=MAX_CI_ARTIFACT_BYTES, label="Candidate ZIP",
+        )
+        if args.criterion is None:
+            _print_check(scan_worksheet(sheet, reports, candidate).model_dump_json(indent=2))
+            return 0
+    result = inspect_worksheet_ci(sheet, args.criterion, reports, candidate_zip=candidate)
+    _print_check(result.model_dump_json(indent=2))
+    return 0
+
+
+def _verification_session(args: argparse.Namespace) -> int:
+    pairs = bool(args.pair_request or args.pair or args.pair_reply is not None)
+    if pairs and (
+        not args.criterion or len(args.criterion) < 2 or (args.pair and len(args.criterion) != 2)
+        or args.use_question or args.recovery_plan or args.scenario or args.preview_scenarios
+    ):
+        raise ValueError("Select two checks for a manual pair or at least two for suggestions.")
+    if (args.use_pair is None) != (args.pair_sha256 is None) or (
+        args.use_pair is not None and not (args.pair or args.pair_reply is not None)
+    ):
+        raise ValueError("Use --use-pair and --pair-sha256 with a manual pair or reply.")
+    pair_reply = (
+        _read_idea_reply(args.pair_reply, None) if args.pair_reply is not None else None
+    )
+    if args.recovery_plan and (
+        not args.criterion or not (args.manifest or args.saved_comparison)
+        or args.idea_request or args.idea_reply is not None
+        or args.preview_scenarios or args.scenario
+    ):
+        raise ValueError("Use --recovery-plan with selected checks and the original CI inputs.")
+    if args.preview_scenarios or args.scenario or args.scenarios_sha256 is not None:
+        if not args.criterion or args.idea_request or (args.idea_reply and not args.use_question):
+            raise ValueError("Preview cases on selected checks with any questions already chosen.")
+        if bool(args.scenario) != (args.scenarios_sha256 is not None):
+            raise ValueError("Use --scenario with the digest from --preview-scenarios.")
+    if (args.idea_request or args.idea_reply is not None) and not args.criterion:
+        raise ValueError("Choose open checks with --criterion before asking for ideas.")
+    if args.use_question and not args.expected_reply_sha256:
+        raise ValueError("Preview the reply and supply --expected-reply-sha256.")
+    if args.expected_reply_sha256 is not None and args.idea_reply is None:
+        raise ValueError("--expected-reply-sha256 requires --idea-reply.")
+    reply = (
+        _read_idea_reply(args.idea_reply, args.expected_reply_sha256)
+        if args.idea_reply is not None else None
+    )
+    if (args.remaining is not None or args.unfinished is not None) and not args.inspect:
+        raise ValueError("--remaining and --unfinished require an --inspect preview.")
+    if args.repeat_matches is not None and not args.replan:
+        raise ValueError("--repeat-matches requires a --replan preview.")
+    if (args.repeat_check or args.repeat_case or args.repeat_unfinished) and (
+        args.repeat_matches is None
+    ):
+        raise ValueError("Select repeats with --repeat-matches from a --replan preview.")
+    sheet_path = args.replan or args.inspect
+    payload = (
+        _read_bounded_regular_file(
+            Path(sheet_path), max_bytes=MAX_SESSION_BYTES, label="Verification session",
+        ) if sheet_path else None
+    )
+    store = JsonReviewStore(Path(args.storage_dir))
+    with store.locked_load(args.review_id) as state:
+        _require_saved_fingerprint(state, args.expected_state_fingerprint)
+        if state.bundle is None:
+            raise ValueError("Choose a saved review with a confirmed analysis.")
+        digests, recheck, reports, sources = _session_ci(state.bundle, args)
+        if pairs:
+            plain = export_session(state.bundle, args.reviewer, args.criterion, planned_ci=digests)
+            sheet = read_sheet(plain.encode())
+            if args.pair_request:
+                output = interaction_request(sheet).prompt()
+            else:
+                menu = interaction_menu(
+                    sheet, verification_plans(state.bundle), reports.current,
+                    manual=Pair(first=1, second=2, focus=args.pair) if args.pair else None,
+                    reply=pair_reply,
+                )
+                if args.use_pair is None:
+                    output = menu.model_dump_json(indent=2)
+                else:
+                    chosen = menu.select(args.use_pair, args.pair_sha256)
+                    output = export_session(state.bundle, args.reviewer, chosen, planned_ci=digests)
+        elif args.recovery_plan:
+            sheet = export_session(state.bundle, args.reviewer, args.criterion, planned_ci=digests)
+            output = recovery_checklist(
+                read_sheet(sheet.encode()), sources, reports.current, reports.disagreements,
+            ).model_dump_json(indent=2)
+        elif args.related:
+            plans = verification_plans(state.bundle)
+            output = related_checks(plans, reports.current).model_dump_json(indent=2)
+        elif payload is None:
+            output = _plan_session(state.bundle, args, digests, reply)
+            if args.preview_scenarios or args.scenario:
+                blank = read_sheet(output.encode())
+                menu = ScenarioMenu.for_sheet(blank)
+                if args.preview_scenarios:
+                    output = menu.model_dump_json(indent=2)
+                else:
+                    output = export_session(
+                        state.bundle, args.reviewer, args.criterion, planned_ci=digests,
+                        extras={c.criterion_id: c.extra for c in blank.checks if c.extra},
+                        guides=menu.select(args.scenarios_sha256, args.scenario),
+                    )
+        elif args.replan:
+            preview = replan_session(state.bundle, args.reviewer, payload, supplied_ci=digests)
+            if args.repeat_matches is None:
+                output = preview.model_dump_json(indent=2)
+            else:
+                selected = (
+                    preview.unfinished_matches if args.repeat_unfinished
+                    else args.repeat_check or preview.matches
+                )
+                guides = preview.select_cases(args.repeat_matches, selected, args.repeat_case)
+                if not selected or set(selected) - set(preview.matches):
+                    raise ValueError("Select matching open checks or start with --criterion.")
+                output = export_session(
+                    state.bundle, args.reviewer, selected, planned_ci=digests, guides=guides,
+                )
+        else:
+            summary = review_session(
+                state.bundle, args.reviewer, payload, supplied_ci=digests, recheck=recheck,
+            )
+            output = (
+                summary.export_unfinished(args.unfinished) if args.unfinished is not None
+                else summary.export_remaining(args.remaining) if args.remaining is not None
+                else summary.model_dump_json(indent=2)
+            )
+    print(output)
+    return 0
+
+
+def _print_check(output: str) -> None:
+    if any(c not in "\n\t" and not c.isprintable() for c in output):
+        raise ValueError("The check contains characters unsafe to display in a terminal.")
+    print(output)
+
+
+def _explain(args: argparse.Namespace) -> int:
+    if (args.challenge_request or args.challenge_reply is not None) and not args.reviewer.strip():
+        raise ValueError("Supply --reviewer for a local assistant request or reply.")
+    raw = _read_idea_reply(args.challenge_reply, None) if args.challenge_reply is not None else None
+    store = JsonReviewStore(Path(args.storage_dir))
+    with store.locked_load(args.review_id) as state:
+        _require_saved_fingerprint(state, args.expected_state_fingerprint)
+        if not state.bundle:
+            raise ValueError("Choose a saved review with a confirmed analysis.")
+        digests, recheck, reports, _ = _session_ci(state.bundle, args)
+        brief = decision_brief(state.bundle, args.criterion, recheck=recheck)
+        output = brief.text()
+        if args.challenge or args.challenge_request or raw is not None:
+            context = json.dumps([
+                "cli", JsonReviewStore.state_fingerprint(state), args.reviewer.strip(), *digests,
+            ])
+            text = challenge_text(
+                brief, reports, manual=args.challenge, context=context, reply=raw,
+            )
+            # A copyable request must never include the local evidence beside it.
+            output = text if args.challenge_request else f"{output}\n\n{text}"
+    _print_check(output)
+    return 0
+
+
 def _plan_check(args: argparse.Namespace) -> int:
     if args.expected_check_context is not None and args.focus is None:
         raise ValueError("--expected-check-context requires --focus.")
@@ -589,9 +940,7 @@ def _plan_check(args: argparse.Namespace) -> int:
             output = plan.text()
         if ci_text:
             output += "\n\n" + ci_text
-        if any(c not in "\n\t" and not c.isprintable() for c in output):
-            raise ValueError("The check contains characters unsafe to display in a terminal.")
-        print(output)
+        _print_check(output)
     return 0
 
 
@@ -693,7 +1042,7 @@ def _check_run_reports(
 
 def _list_ci_runs(
     bundle: ReviewBundle, manifest: CIStatusManifest, previous: CIStatusManifest | None,
-    criterion: str | None, *, select_previous: bool,
+    criterion: str | None, *, select_previous: bool, missing_attempts: bool,
 ) -> int:
     if criterion is not None and criterion not in {c.criterion_id for c in bundle.criteria}:
         raise ValueError("Choose a confirmed requirement ID from this review.")
@@ -704,6 +1053,19 @@ def _list_ci_runs(
     print(f"{label} input · Reviewed commit · {bundle.review.head_sha}")
     print("No report checked. Counts include skips. Listing runs cannot verify execution "
           "or grant acceptance.")
+    if missing_attempts:
+        selected = selected_report_manifest(manifest, previous, select_previous=select_previous)
+        gaps = missing_actions_attempts(selected, bundle.review.head_sha)
+        matches = [gap for gap in gaps if not criterion or criterion in gap.reported_criteria]
+        if not matches:
+            print("No numbered GitHub Actions gaps found for this selection. Coverage is unknown.")
+        for gap in matches:
+            print(gap.describe())
+            print("  Requirements reported elsewhere in the run · "
+                  + (", ".join(gap.reported_criteria) or "None"))
+        if matches:
+            print("Check the missing jobs and tested commits. No result or mapping is inferred.")
+        return 0
     if not targets:
         print("No supplied runs report results for this selection.")
     for row in targets:
@@ -756,10 +1118,7 @@ def _ci_inputs(args: argparse.Namespace) -> int:
     if check_report:
         receipt = None
         if args.preparation_receipt is not None:
-            receipt = _read_bounded_regular_file(
-                Path(args.preparation_receipt), max_bytes=MAX_JUNIT_RECEIPT_BYTES,
-                label="JUnit preparation receipt",
-            )
+            receipt = _read_preparation_receipt(args.preparation_receipt)
         job_summary = None
         if args.job_summary is not None:
             raw = _read_bounded_regular_file(
@@ -825,6 +1184,7 @@ def _ci_inputs(args: argparse.Namespace) -> int:
             return _list_ci_runs(
                 bundle, comparison.current_manifest if comparison else manifest,
                 previous, args.criterion, select_previous=args.input == "previous",
+                missing_attempts=args.missing_attempts,
             )
         if check_report:
             current = comparison.current_manifest if comparison else manifest
@@ -899,6 +1259,359 @@ def _ci_inputs(args: argparse.Namespace) -> int:
         atomic_create_text(output, report)
         if (reports or template is not None) and audit is None:
             print("No link differences in the supplied sources. Execution was not verified.")
+    return 0
+
+
+def _inbox(args: argparse.Namespace) -> int:
+    store = JsonReviewStore(Path(args.storage_dir))
+    page = discover_saved_review_page(
+        store, page_index=0 if args.page is None else args.page - 1, selection=args.selection,
+    )
+    print(review_inbox(page, args.query).model_dump_json(indent=2))
+    return 0
+
+
+def _worksheet_replies(args: argparse.Namespace) -> dict[str, tuple[str, list[str]]]:
+    """Bound local reads before acquiring any review lock, including standard input."""
+    if not (args.idea_request is not None or args.idea_reply or args.use_question):
+        return {}
+    if not args.plan_checks:
+        raise ValueError("Use worksheet questions with --plan-checks.")
+    if args.idea_request is not None:
+        if args.idea_reply or args.use_question or args.sheet_zip is not None:
+            raise ValueError("Request one worksheet separately before choosing questions.")
+        return {}
+    if not args.use_question and args.sheet_zip is not None:
+        raise ValueError("Preview the reply before assigning questions.")
+    files = dict(args.idea_reply)
+    if (
+        len(files) != len(args.idea_reply) or len(files) > DISCOVERY_PAGE_SIZE
+        or files.keys() - set(args.review_ids) or list(files.values()).count("-") > 1
+    ):
+        raise ValueError("Supply one local reply per selected worksheet.")
+    pins = {}
+    requested = {key: [] for key in files}
+    for key, cid, digest in args.use_question:
+        if key not in files or pins.setdefault(key, digest) != digest:
+            raise ValueError("Choose questions from the same previewed reply for each worksheet.")
+        requested[key].append(cid)
+    if args.use_question and files.keys() != pins.keys():
+        raise ValueError("Select a question for each supplied reply.")
+    return {
+        key: (_read_idea_reply(path, pins.get(key)), requested[key]) for key, path in files.items()
+    }
+
+
+def _output_plan(plan: SheetPlan, args: argparse.Namespace) -> None:
+    if args.sheet_zip is None:
+        _print_check(plan.model_dump_json(indent=2))
+        return
+    destination = Path(args.output)
+    if destination.suffix.lower() != ".zip":
+        raise ValueError("Choose a new .zip file for the selected worksheets.")
+    atomic_create_bytes(destination, plan.archive(args.sheet_zip))
+
+
+def _handoff(args: argparse.Namespace) -> int:
+    if args.plan_side and not args.rule_pair:
+        raise ValueError("Choose both sentences with --rule-pair before selecting a side.")
+    suggest_rules = args.rule_request or args.rule_reply is not None
+    if args.find_rules is not None and (not args.trace or not args.find_rules):
+        raise ValueError("Use --find-rules with --trace and another selected build.")
+    if args.rule_pair and not args.compare_checks:
+        raise ValueError("Use sentence positions only with --compare-checks.")
+    if suggest_rules and not (args.compare_checks or args.find_rules):
+        raise ValueError("Choose --compare-checks or --trace with --find-rules.")
+    if (suggest_rules or args.plan_side) and not (args.reviewer and args.reviewer.strip()):
+        raise ValueError("Choose the reviewer for this local sentence comparison.")
+    rule_reply = _read_idea_reply(args.rule_reply, None) if args.rule_reply is not None else None
+    if args.from_assignment is not None and (
+        not args.plan_checks or args.from_ci or args.from_reassessment or args.from_returns
+        or args.idea_request is not None or args.idea_reply or args.use_question
+        or args.preview_scenarios is not None or args.scenario
+    ):
+        raise ValueError("Use --from-assignment with --plan-checks and the original checks.")
+    preview_cases = args.preview_scenarios is not None
+    if (preview_cases or args.scenario) and (
+        not args.plan_checks or args.idea_request is not None
+        or (args.idea_reply and not args.use_question)
+        or (args.from_returns and not args.repeat_on)
+        or (preview_cases and (args.scenario or args.sheet_zip is not None))
+    ):
+        raise ValueError("Preview scenarios on a selected worksheet plan before export.")
+    earlier = ()
+    if args.from_returns:
+        if (
+            not args.plan_checks or args.from_ci or args.from_reassessment
+            or len(args.from_returns) > DISCOVERY_PAGE_SIZE
+        ):
+            raise ValueError("Use --from-returns with --plan-checks and up to ten earlier sheets.")
+        if not args.repeat_on and (
+            args.choose or args.unfinished_only or args.sheet_zip or args.plan_ci
+            or args.idea_request or args.idea_reply or args.use_question
+        ):
+            raise ValueError("Choose a file and target with --repeat-on before planning checks.")
+        limit = MAX_WORKBOOK_BYTES if len(args.from_returns) == 1 else MAX_SESSION_BYTES
+        earlier = returned_files([
+            _read_bounded_regular_file(Path(name), max_bytes=limit, label="Earlier worksheet")
+            for name in args.from_returns
+        ])
+    elif args.repeat_on or args.unfinished_only:
+        raise ValueError("Use --repeat-on or --unfinished-only with --from-returns.")
+    replies = _worksheet_replies(args)
+    if args.from_reassessment and (not args.plan_checks or args.from_ci):
+        raise ValueError("Use --from-reassessment with --plan-checks separately from --from-ci.")
+    if args.from_ci and not args.plan_checks:
+        raise ValueError("Use --from-ci only with --plan-checks.")
+    tracking = args.track_worksheets is not None or args.from_assignment is not None
+    if args.received and not tracking:
+        raise ValueError("Use --received with --track-worksheets or --from-assignment.")
+    needs_reviewer = (
+        args.return_sheet or args.plan_checks or tracking or suggest_rules or args.plan_side
+    )
+    if bool(needs_reviewer) != bool(args.reviewer and args.reviewer.strip()):
+        raise ValueError("Use --reviewer with --return-sheet, --plan-checks or --track-worksheets.")
+    receipt = None
+    if args.worksheet_plan is not None:
+        if (
+            not args.return_sheet or args.choose or args.sheet_zip is not None or args.manifest
+            or args.combine_returns is not None or args.compare_returns
+        ):
+            raise ValueError("Compare --worksheet-plan with --return-sheet files separately.")
+        if (args.missing_zip is None) != (args.output is None):
+            raise ValueError("Use --missing-zip PREVIEW_SHA256 with --output FILE.zip.")
+        receipt = _read_bounded_regular_file(
+            Path(args.worksheet_plan), max_bytes=MAX_PLAN_BYTES, label="Worksheet plan",
+        )
+    else:
+        if args.missing_zip is not None:
+            raise ValueError("Use --missing-zip only with --worksheet-plan.")
+        if not args.plan_checks and (
+            args.choose or (not args.plan_side and (args.sheet_zip is not None or args.output))
+        ):
+            raise ValueError("Choose --plan-checks before preparing blank worksheets.")
+        if (args.sheet_zip is None) != (args.output is None):
+            raise ValueError("Use --sheet-zip PREVIEW_SHA256 with --output FILE.zip.")
+    if len(args.return_sheet or args.received or ()) > DISCOVERY_PAGE_SIZE:
+        raise ValueError(f"Supply up to {DISCOVERY_PAGE_SIZE} returned sheets.")
+    if args.compare_returns:
+        if len(args.review_ids) != 1 or len(args.return_sheet or ()) < 2 or args.combine_returns:
+            raise ValueError("Compare overlapping sheets separately for one saved review.")
+        if (args.repeat_overlap is None) != (args.overlap_sha256 is None):
+            raise ValueError("Use --repeat-overlap with the digest from --compare-returns.")
+    elif args.repeat_overlap is not None or args.overlap_sha256 is not None:
+        raise ValueError("Choose a check from --compare-returns.")
+    if args.combine_returns is not None and (
+        len(args.review_ids) != 1 or len(args.return_sheet or ()) < 2
+    ):
+        raise ValueError("Select one review and at least two sheets to combine.")
+    planning_uploads: dict[str, list[bytes]] = {}
+    if args.plan_ci:
+        if (
+            not (args.plan_checks or args.triage_ci or args.check_attempts)
+            or len(args.plan_ci) > 2 * DISCOVERY_PAGE_SIZE
+        ):
+            raise ValueError(
+                "Use --plan-ci with --plan-checks, --triage-ci or --check-attempts."
+            )
+        for key, name in args.plan_ci:
+            files = planning_uploads.setdefault(key, [])
+            if key not in args.review_ids or len(files) >= 2:
+                raise ValueError("Choose up to two CI manifests for each selected review.")
+            files.append(_read_bounded_regular_file(
+                Path(name), max_bytes=MAX_CI_CONTINUATION_BYTES, label="CI input",
+            ))
+    issued = _read_bounded_regular_file(
+        Path(args.track_worksheets if args.track_worksheets is not None else args.from_assignment),
+        max_bytes=MAX_WORKBOOK_BYTES, label="Issued worksheets",
+    ) if tracking else None
+    responses = args.return_sheet or args.received or ()
+    sheet_limit = MAX_WORKBOOK_BYTES if len(responses) == 1 else MAX_SESSION_BYTES
+    sheets = returned_files([
+        _read_bounded_regular_file(Path(name), max_bytes=sheet_limit, label="Return sheet")
+        for name in responses
+    ])
+    if (tracking and args.manifest) or len(args.manifest or ()) > 2 * len(sheets):
+        raise ValueError("Supply --manifest with --return-sheet, up to two inputs per sheet.")
+    return_uploads = [
+        _read_bounded_regular_file(
+            Path(name), max_bytes=MAX_CI_CONTINUATION_BYTES, label="CI input",
+        )
+        for name in args.manifest or ()
+    ]
+    prior_file = args.reconcile_handoff if args.reconcile_handoff is not None else args.check
+    previous = _read_bounded_regular_file(
+        Path(prior_file), max_bytes=MAX_HANDOFF_BYTES, label="Review handoff",
+    ) if prior_file is not None else None
+    store = JsonReviewStore(Path(args.storage_dir))
+    if args.check_public or args.check_issue_source is not None or args.check_attempts:
+        with locked_handoff_sources(store, args.review_ids) as (packet, sources):
+            expected = {r.review_id: r.state_fingerprint for r in packet.records}
+        if args.check_attempts:
+            report = inspect_selected_attempts(sources, planned_ci_files(sources, planning_uploads))
+        elif args.check_public:
+            report = inspect_public_sources(sources)
+        else:
+            report = check_issue_source(sources, args.check_issue_source)
+        with locked_handoff_sources(store, args.review_ids, expected=expected):
+            _print_check(report.model_dump_json(indent=2))
+        return 0
+    with locked_handoff_sources(store, args.review_ids) as (packet, sources):
+        planning_inputs = planned_ci_files(sources, planning_uploads)
+        manifests = restored_ci_files(sources, sheets, return_uploads)
+        if args.track_worksheets is not None:
+            progress = assignment_progress(sources, args.reviewer, issued, sheets)
+            _print_check(progress.model_dump_json(indent=2))
+        elif args.triage_ci:
+            _print_check(ci_queue(sources, planning_inputs).model_dump_json(indent=2))
+        elif args.plan_checks:
+            choices = [(key, cid) for key, cid in args.choose]
+            origins = {}
+            if earlier:
+                menu = return_options(sources, args.reviewer, earlier)
+                if not args.repeat_on:
+                    _print_check(menu.model_dump_json(indent=2))
+                    return 0
+                choices, origins = menu.select(
+                    [(int(n), key) for n, key in args.repeat_on], choices,
+                    unfinished=args.unfinished_only,
+                )
+            if args.from_ci:
+                options = ci_queue(sources, planning_inputs).worksheet_options()
+                if not options:
+                    raise ValueError("No open CI follow-ups. Inspect saved decisions separately.")
+                if any(cid not in options.get(key, ()) for key, cid in choices):
+                    raise ValueError("Choose eligible checks from the current CI queue.")
+                if not choices:
+                    if any(len(checks) > MAX_CHECKS for checks in options.values()):
+                        raise ValueError(f"Use --choose to select up to {MAX_CHECKS} per review.")
+                    choices = [(key, cid) for key, checks in options.items() for cid in checks]
+                planning_inputs = {key: planning_inputs[key] for key, _ in choices}
+            if issued is not None:
+                plan = follow_up_plan(
+                    sources, args.reviewer, issued, sheets, choices=choices,
+                    manifests=planning_inputs,
+                )
+            else:
+                plan = sheet_plan(
+                    sources, args.reviewer, choices, manifests=planning_inputs,
+                    reassessments=[(a, b) for a, b in args.from_reassessment], origins=origins,
+                )
+            if args.idea_request is not None:
+                _print_check(plan.idea_request(args.idea_request).prompt())
+                return 0
+            if replies and not args.use_question:
+                lines = ["Local preview only. No checks ran. Each question is optional."]
+                for key, (raw, _) in replies.items():
+                    ideas = plan.read_ideas(key, raw)
+                    row = next(s for s in plan.sheets if s.review_id == key)
+                    current = verification_plans(sources[key].bundle)
+                    lines.append(f"Worksheet {key}")
+                    lines.extend(compare_question(current[cid], ideas.get(cid))
+                                 for cid in row.criteria)
+                    lines.append(
+                        f"Select with --use-question {key} AC_ID {sha256(raw.encode()).hexdigest()}"
+                    )
+                _print_check("\n\n".join(lines))
+                return 0
+            plan = plan.with_questions(sources, args.reviewer, replies)
+            if args.preview_scenarios is not None:
+                _print_check(plan.scenario_menu(args.preview_scenarios).model_dump_json(indent=2))
+                return 0
+            plan = plan.with_scenarios(sources, args.reviewer, args.scenario)
+            _output_plan(plan, args)
+        elif args.shared_evidence:
+            _print_check(shared_evidence(packet, sources).export())
+        elif args.compare_checks:
+            pair = compare_selected_checks(packet, sources, *args.compare_checks)
+            if args.plan_side:
+                first, second = args.rule_pair
+                plan = rule_sheet_plan(
+                    sources, args.reviewer, pair,
+                    SentencePair(anchor=first, other=second), args.plan_side,
+                )
+                _output_plan(plan, args)
+                return 0
+            if not suggest_rules and not args.rule_pair:
+                _print_check(pair.export())
+                return 0
+            first = pair.anchor.local.requirement
+            second = pair.other.local.requirement
+            rules = RuleComparison.for_selection(
+                first, second, selection=sha256(pair.export().encode()).hexdigest(),
+                reviewer=args.reviewer or "",
+            )
+            if args.rule_request:
+                _print_check(rules.prompt())
+            elif rule_reply is not None:
+                hints = rules.read(rule_reply)
+                lines = [rules.label(hint) for hint in hints]
+                lines.append("Choose --rule-pair ANCHOR OTHER to inspect any pair yourself.")
+                _print_check("\n\n".join(lines))
+            else:
+                a, b = args.rule_pair
+                _print_check(rules.guide(SentencePair(anchor=a, other=b), first, second))
+        elif args.trace:
+            trace = trace_requirement(packet, sources, *args.trace)
+            if not args.find_rules:
+                _print_check(trace.export())
+                return 0
+            anchor, cid = args.trace
+            other = args.find_rules
+            if other == anchor or other not in {r.review_id for r in trace.builds}:
+                raise ValueError("Choose a different selected build of this PR and input origin.")
+            search = RuleSearch.for_build(
+                next(c.text for c in sources[anchor].bundle.criteria if c.criterion_id == cid),
+                {c.criterion_id: c.text for c in sources[other].bundle.criteria},
+                selection=sha256(trace.export().encode()).hexdigest(), other=other,
+                reviewer=args.reviewer or "",
+            )
+            if args.rule_request:
+                _print_check(search.prompt())
+                return 0
+            hints = search.read(rule_reply) if rule_reply is not None else ()
+            lines = ["Private reading leads only. Compare both requirements independently."]
+            for pointer, reason in search.leads(hints).items():
+                target = search.ids[pointer.requirement - 1]
+                lines.append(
+                    search.describe(pointer, reason)
+                    + f"\n--compare-checks {anchor} {cid} {other} {target} "
+                    f"--rule-pair {pointer.anchor} {pointer.other}"
+                )
+            if len(lines) == 1:
+                lines.append("No leads. Inspect the complete confirmed wording on both builds.")
+            _print_check("\n\n".join(lines))
+        elif args.reassess:
+            _print_check(decision_queue(packet, sources).export())
+        elif args.compare_returns:
+            overlap = compare_returns(
+                sources[args.review_ids[0]], args.reviewer, sheets, manifests=manifests,
+            )
+            if args.repeat_overlap is not None:
+                print(overlap.repeat(args.repeat_overlap, args.overlap_sha256))
+            else:
+                print(overlap.model_dump_json(indent=2))
+        elif receipt is not None:
+            comparison = compare_sheet_plan(sources, args.reviewer, receipt, sheets)
+            if args.missing_zip is None:
+                _print_check(comparison.model_dump_json(indent=2))
+            else:
+                destination = Path(args.output)
+                if destination.suffix.lower() != ".zip":
+                    raise ValueError("Choose a new .zip file for missing worksheets.")
+                atomic_create_bytes(destination, comparison.missing_archive(args.missing_zip))
+        elif sheets:
+            summary = reconcile_returns(sources, args.reviewer, sheets, manifests=manifests)
+            if args.combine_returns is not None:
+                print(summary.reviews[0].export_combined(args.combine_returns))
+            else:
+                print(summary.model_dump_json(indent=2))
+        elif previous is None:
+            print(packet.export(), end="")
+        elif args.reconcile_handoff is not None:
+            print(packet.reconcile(previous).export(), end="")
+        else:
+            print(packet.compare(previous).model_dump_json(indent=2))
     return 0
 
 
@@ -1005,6 +1718,12 @@ def _verify_runtime(args: argparse.Namespace) -> int:
     """Atomically record human-supplied runtime evidence and its decision."""
 
     store = JsonReviewStore(Path(args.storage_dir))
+    if (args.setup_from is not None or args.expected_setup_fingerprint is not None) and not (
+        args.reuse_setup and args.setup_from and args.expected_setup_fingerprint
+    ):
+        raise ValueError(
+            "Supply --setup-from and --expected-setup-fingerprint together with --reuse-setup."
+        )
     if args.reuse_setup:
         if args.scenario is not None or args.environment is not None:
             raise ValueError("cannot combine --reuse-setup with --scenario or --environment")
@@ -1018,9 +1737,17 @@ def _verify_runtime(args: argparse.Namespace) -> int:
     comment = Path(args.comment_file).read_text(encoding="utf-8")
     cautions: list[str] = []
 
-    def transition(state: ReviewState) -> ReviewState:
+    def transition(state: ReviewState, baseline: ReviewState | None = None) -> ReviewState:
         _require_review_context(state, args)
-        prior = state.bundle and current_change_observation(state.bundle, args.criterion_id)
+        if baseline is not None:
+            selection = SavedComparisonSelection(
+                current_review_id=args.review_id, baseline_review_id=args.setup_from,
+                current_fingerprint=args.expected_state_fingerprint,
+                baseline_fingerprint=args.expected_setup_fingerprint,
+            )
+            prior = baseline_failure(state, baseline, selection, args.criterion_id)
+        else:
+            prior = state.bundle and current_change_observation(state.bundle, args.criterion_id)
         scenario, environment = args.scenario, args.environment
         if args.reuse_setup:
             if prior is None:
@@ -1054,7 +1781,10 @@ def _verify_runtime(args: argparse.Namespace) -> int:
         )
         return append_external_verification(state, evidence, event)
 
-    updated, path = store.mutate(args.review_id, transition)
+    if args.setup_from is not None:
+        updated, path = store.mutate_with_baseline(args.review_id, args.setup_from, transition)
+    else:
+        updated, path = store.mutate(args.review_id, transition)
     event_id = updated.resolution_events[-1].event_id
     print(_mutation_metadata(updated, path, event_id).model_dump_json())
     for caution in cautions:
@@ -1122,8 +1852,13 @@ def _compare(args: argparse.Namespace) -> int:
     ) as (previous, current):
         if previous.bundle is None or current.bundle is None:
             raise ValueError("comparison requires an active analysis in both saved reviews")
-        comparison = compare_reviews(previous.bundle, current.bundle)
-        rendered = COMPARISON_RENDERERS[args.format](comparison)
+        if args.format == "rechecks":
+            rendered = compare_for_rechecks(
+                previous.bundle, current.bundle,
+            ).model_dump_json(indent=2)
+        else:
+            comparison = compare_reviews(previous.bundle, current.bundle)
+            rendered = COMPARISON_RENDERERS[args.format](comparison)
         if args.output is None:
             print(rendered, end="")
         else:
@@ -1179,6 +1914,12 @@ def _read_bounded_junit_artifact(path: Path) -> bytes:
     )
 
 
+def _read_preparation_receipt(path: str) -> bytes:
+    return _read_bounded_regular_file(
+        Path(path), max_bytes=MAX_JUNIT_RECEIPT_BYTES, label="JUnit preparation receipt",
+    )
+
+
 def _read_ci_archive(args: argparse.Namespace) -> bytes:
     """Check the optional digest against the exact bytes used for this command."""
     expected = args.archive_sha256
@@ -1193,8 +1934,17 @@ def _read_ci_archive(args: argparse.Namespace) -> bytes:
 
 
 def _inspect_ci_artifact(args: argparse.Namespace) -> int:
+    raw = _read_ci_archive(args)
+    original = args.original_xml_sha256
+    if args.preparation_receipt is not None:
+        receipt = JUnitPreparationFingerprints.from_receipt(
+            _read_preparation_receipt(args.preparation_receipt),
+        )
+        if receipt.archive_sha256 and receipt.archive_sha256 != sha256(raw).hexdigest():
+            raise ValueError("This ZIP differs from the archive in the preparation receipt.")
+        original = receipt.original_xml_sha256
     preview = inspect_ci_artifact(
-        _read_ci_archive(args), expected_original_xml_sha256=args.original_xml_sha256,
+        raw, expected_original_xml_sha256=original, expected_report_sha256=args.report_sha256,
     )
     print(preview.model_dump_json(indent=2, exclude_none=True))
     return 0
@@ -1226,6 +1976,28 @@ def _prepare_junit_report(args: argparse.Namespace) -> int:
     atomic_create_text(output, report)
     if args.show_fingerprints:
         print(fingerprints.model_dump_json(indent=2))
+    return 0
+
+
+def _find_junit(args: argparse.Namespace) -> int:
+    if not args.reviewer.strip() or not args.importer.strip():
+        raise ValueError("Supply the reviewer and importer for this report.")
+    payload = _read_bounded_junit_artifact(Path(args.artifact))
+    parsed = parse_junit_artifact(payload)
+    attempt = parse_ci_attempt(payload)
+    actor = json.dumps(("cli", args.reviewer.strip(), args.importer.strip()))
+    reply = _read_idea_reply(args.name_reply, None) if args.name_reply is not None else None
+    store = JsonReviewStore(Path(args.storage_dir))
+    with store.locked_load(args.review_id) as state:
+        draft = new_junit_mapping_draft(state, payload)
+        if args.name_request:
+            print(junit_name_request(state, draft, args.criterion_id, actor).prompt())
+        else:
+            result = find_titles(
+                state, draft, args.criterion_id, actor, parsed, attempt,
+                term=args.term, reply=reply,
+            )
+            print(result.model_dump_json(indent=2))
     return 0
 
 
@@ -1364,20 +2136,75 @@ def _prepare_requirements_confirmation(args: argparse.Namespace) -> int:
     return 0
 
 
+def _checklist_text(path: str) -> str:
+    return _read_bounded_regular_file(
+        Path(path), max_bytes=MAX_CRITERIA_DOCUMENT_BYTES, label="Checklist source",
+    ).decode("utf-8")
+
+
+def _preview_checklist(args: argparse.Namespace) -> int:
+    preview = preview_checklist(_checklist_text(args.requirements))
+    if args.idea_request:
+        _print_check(scope_request(preview, args.against, args.consider_line).prompt())
+    elif args.compare_lines or args.idea_reply is not None:
+        reply = _read_idea_reply(args.idea_reply, None) if args.idea_reply is not None else None
+        report = compare_lines(
+            preview, against=args.against, selected=args.consider_line, reply=reply,
+        )
+        _print_check(report.model_dump_json(indent=2))
+    elif args.against or args.consider_line:
+        raise ValueError("Choose --idea-request or --idea-reply to compare a selection.")
+    else:
+        _print_check(preview.model_dump_json(indent=2))
+    return 0
+
+
+def _reconcile_checklist(args: argparse.Namespace) -> int:
+    if (args.apply is None) != (args.output is None):
+        raise ValueError("Preview first, then use --apply PREVIEW_SHA256 with --output.")
+    earlier, updated = _checklist_text(args.requirements), _checklist_text(args.updated)
+    preview = preview_reconciliation(
+        earlier, updated, _criteria_for_args(args, earlier), include_lines=args.include_line,
+    )
+    if args.apply is None:
+        if args.retire:
+            raise ValueError("Review unmatched items first. Use --retire only with --apply.")
+        _print_check(preview.model_dump_json(indent=2))
+        return 0
+    if preview.preview_sha256 != args.apply:
+        raise ValueError("This preview no longer matches the sources or edits. Preview again.")
+    return _write_criteria_draft(updated, preview.prepare(args.retire), Path(args.output))
+
+
 def _prepare_criteria(args: argparse.Namespace) -> int:
     """Create an editable unconfirmed intent document, without actor attestation."""
 
-    source_text = read_exact_utf8_text(Path(args.requirements))
+    if args.checklist_sha256 is not None:
+        source_text = _checklist_text(args.requirements)
+        criteria = preview_checklist(source_text).prepare(args.checklist_sha256, args.include_line)
+    else:
+        if args.include_line:
+            raise ValueError("Choose lines from preview-checklist with --checklist-sha256.")
+        source_text = read_exact_utf8_text(Path(args.requirements))
+        criteria = _criteria_from_text(source_text)
+    return _write_criteria_draft(source_text, criteria, Path(args.output))
+
+
+class _DraftReceipt(BaseModel, extra="forbid"):
+    criteria_document: str
+    confirmed: Literal[False] = False
+
+
+def _write_criteria_draft(source_text: str, criteria: list[Criterion], output: Path) -> int:
     document = NormalizedCriteriaDocument(
         schema_version=1, source_text_sha256=sha256(source_text.encode("utf-8")).hexdigest(),
-        criteria=_criteria_from_text(source_text),
+        criteria=criteria,
     )
-    output = Path(args.output)
     rendered = document.model_dump_json(indent=2) + "\n"
     if len(rendered.encode("utf-8")) > MAX_CRITERIA_DOCUMENT_BYTES:
         raise ValueError("normalized criteria document exceeds the byte limit")
     atomic_create_text_with_receipt(output, rendered)
-    print(json.dumps({"criteria_document": str(output), "confirmed": False}, indent=2))
+    print(_DraftReceipt(criteria_document=str(output)).model_dump_json(indent=2))
     return 0
 
 
@@ -1520,6 +2347,119 @@ def _parser() -> argparse.ArgumentParser:
     export.add_argument("--format", choices=["json", "markdown", "csv", "html"], default="json")
     export.set_defaults(handler=_export)
 
+    worksheet_ci = commands.add_parser(
+        "worksheet-ci", help="Inspect CI gaps in an offline ZIP or a specific worksheet check",
+    )
+    worksheet_ci.add_argument("worksheet")
+    worksheet_ci.add_argument("--reviewer", required=True)
+    worksheet_ci.add_argument("--criterion")
+    worksheet_ci.add_argument("--sheet-number", type=int, help="Worksheet position in a ZIP")
+    worksheet_ci.add_argument("--manifest", action="append", required=True, metavar="FILE")
+    worksheet_ci.add_argument(
+        "--candidate-zip", metavar="FILE",
+        help="Search without importing. Omit --criterion to compare all checks on one worksheet.",
+    )
+    worksheet_ci.set_defaults(handler=_worksheet_ci)
+    session = commands.add_parser(
+        "verification-session", help="Take open checks offline or inspect a returned JSON sheet",
+    )
+    session.add_argument("review_id")
+    session.add_argument("--storage-dir", default=".scopeproof/reviews")
+    session.add_argument("--reviewer", required=True, help="Same reviewer on export and return")
+    _add_fingerprint_argument(session)
+    session_mode = session.add_mutually_exclusive_group(required=True)
+    session_mode.add_argument(
+        "--criterion", action="append", help="Repeat for each open check to include",
+    )
+    session_mode.add_argument(
+        "--related", action="store_true", help="Find open checks with shared citations",
+    )
+    session_mode.add_argument("--inspect", metavar="FILE", help="Reconcile without saving results")
+    subset = session.add_mutually_exclusive_group()
+    subset.add_argument(
+        "--unfinished", metavar="PREVIEW_SHA256",
+        help="Export only unfinished checks from --inspect, including their private partial drafts",
+    )
+    subset.add_argument(
+        "--remaining", metavar="PREVIEW_SHA256",
+        help="Export unchanged checks including private observation drafts from --inspect",
+    )
+    session_mode.add_argument(
+        "--replan", metavar="FILE", help="Compare an earlier worksheet with the current PR review",
+    )
+    session.add_argument(
+        "--repeat-matches", metavar="PREVIEW_SHA256",
+        help="Create blank current checks for the matching rows in a --replan preview",
+    )
+    repeat_subset = session.add_mutually_exclusive_group()
+    repeat_subset.add_argument(
+        "--repeat-check", action="append", metavar="ID",
+        help="Limit --repeat-matches to selected matching open checks. Repeat per ID.",
+    )
+    repeat_subset.add_argument(
+        "--repeat-unfinished", action="store_true",
+        help="Limit --repeat-matches to checks with missing observation fields.",
+    )
+    session.add_argument(
+        "--repeat-case", action="append", default=[], metavar="ID.N",
+        help="Regenerate one case listed in repeatable_cases. Repeat per case.",
+    )
+    session_ci = session.add_mutually_exclusive_group()
+    session_ci.add_argument("--manifest", metavar="FILE", help="Current CI input")
+    session_ci.add_argument("--saved-comparison", metavar="FILE", help="Saved CI comparison")
+    session.add_argument("--previous-manifest", metavar="FILE", help="Original CI input")
+    ideas = session.add_mutually_exclusive_group()
+    ideas.add_argument("--pair", choices=QUESTIONS, help="Compare two open checks in order")
+    ideas.add_argument("--pair-request", action="store_true", help="Preview a pairing request")
+    ideas.add_argument("--pair-reply", metavar="FILE", help="Review proposed pairs locally")
+    session.add_argument("--use-pair", type=int, help="Export two blank checks from pair N")
+    session.add_argument("--pair-sha256", help="Fingerprint from the interaction preview")
+    ideas.add_argument("--idea-request", action="store_true", help="Preview a local AI request")
+    ideas.add_argument("--idea-reply", metavar="FILE", help="Inspect suggested questions locally")
+    session.add_argument("--expected-reply-sha256", help="Fingerprint from the question preview")
+    session.add_argument(
+        "--use-question", action="append", metavar="ID",
+        help="Include the optional question for this criterion. Repeat for other selections.",
+    )
+    scenarios = session.add_mutually_exclusive_group()
+    scenarios.add_argument(
+        "--preview-scenarios", action="store_true", help="Show optional cases for selected checks",
+    )
+    scenarios.add_argument(
+        "--scenario", action="append", metavar="KEY",
+        help="Include this case guide. Repeat as needed.",
+    )
+    session.add_argument("--scenarios-sha256", help="Digest from --preview-scenarios")
+    session.add_argument(
+        "--recovery-plan", action="store_true",
+        help="Locate missing Actions attempts and potential earlier reports for selected checks",
+    )
+    session.set_defaults(handler=_verification_session)
+
+    explain = commands.add_parser(
+        "explain", help="Inspect the evidence and gaps behind one requirement without deciding",
+    )
+    explain.add_argument("review_id")
+    explain.add_argument("--criterion", required=True, help="Current criterion ID, e.g. AC-01")
+    explain.add_argument("--storage-dir", default=".scopeproof/reviews")
+    _add_fingerprint_argument(explain)
+    ci = explain.add_mutually_exclusive_group()
+    ci.add_argument("--manifest", metavar="FILE", help="Current CI manifest")
+    ci.add_argument("--saved-comparison", metavar="FILE", help="Saved pair of CI inputs")
+    explain.add_argument("--previous-manifest", metavar="FILE", help="Earlier input for --manifest")
+    explain.add_argument("--reviewer", default="", help="Reviewer for local assistant prompts")
+    questions = explain.add_mutually_exclusive_group()
+    questions.add_argument("--challenge", choices=ASSUMPTIONS, help="Question the evidence locally")
+    questions.add_argument(
+        "--challenge-request", action="store_true",
+        help="Show only a local assistant prompt with the current requirement. No model call.",
+    )
+    questions.add_argument(
+        "--challenge-reply", metavar="FILE",
+        help="Inspect questions from a local JSON reply, up to 8 KiB. Use - for stdin.",
+    )
+    explain.set_defaults(handler=_explain)
+
     plan = commands.add_parser(
         "plan-check", help="Show one proposed check without running tests or recording results",
     )
@@ -1645,6 +2585,10 @@ def _parser() -> argparse.ArgumentParser:
         "This command does not read report files, verify execution or change a review.",
     )
     list_runs.add_argument("--criterion", help="Only runs reporting a test mapped to this ID")
+    list_runs.add_argument(
+        "--missing-attempts", action="store_true",
+        help="Show gaps in numbered GitHub Actions reports on this head without fetching data",
+    )
     for command in (list_runs, check_report):
         command.add_argument(
             "--input", choices=("previous", "current"), default="current",
@@ -1687,6 +2631,182 @@ def _parser() -> argparse.ArgumentParser:
     list_reviews = commands.add_parser("list", help="List safe local saved review IDs")
     list_reviews.add_argument("--storage-dir", default=".scopeproof/reviews")
     list_reviews.set_defaults(handler=_list)
+
+    inbox = commands.add_parser(
+        "inbox", help="Prioritize a page of local saved reviews without fetching live evidence",
+    )
+    inbox.add_argument("--storage-dir", default=".scopeproof/reviews")
+    window = inbox.add_mutually_exclusive_group()
+    window.add_argument("--page", type=int, help="One-based page of up to 10 records (default 1)")
+    window.add_argument(
+        "--review-id", dest="selection", action="append", metavar="ID",
+        help="Only load these saved reviews across pages (repeat for up to 10 IDs)",
+    )
+    inbox.add_argument("--query", default="", help="Filter this page by PR URL, ID, head or repo")
+    inbox.set_defaults(handler=_inbox)
+
+    handoff = commands.add_parser(
+        "handoff", help="Hand off follow-ups across selected local reviews or compare a prior file",
+    )
+    handoff.add_argument("review_ids", nargs="+", help="Explicit saved review IDs, up to 10")
+    handoff.add_argument("--storage-dir", default=".scopeproof/reviews")
+    mode = handoff.add_mutually_exclusive_group()
+    mode.add_argument("--check", help="Compare a previous JSON handoff with these saved IDs")
+    mode.add_argument(
+        "--reconcile-handoff", metavar="FILE",
+        help="Compare overlapping selections and list possible builds without opening omitted IDs",
+    )
+    mode.add_argument(
+        "--check-issue-source", metavar="REVIEW_ID",
+        help="Check the public issue cited by this selected PR against all matching reviews",
+    )
+    mode.add_argument(
+        "--check-public", action="store_true",
+        help="Read public PR metadata once for eligible live GitHub reviews in this selection",
+    )
+    mode.add_argument(
+        "--shared-evidence", action="store_true",
+        help="Locate matching observation references and active JUnit files across saved builds",
+    )
+    mode.add_argument(
+        "--compare-checks", nargs=4, metavar=("REVIEW", "AC_ID", "OTHER", "OTHER_AC_ID"),
+        help="Compare citations for two explicitly selected requirements on the same PR",
+    )
+    handoff.add_argument(
+        "--plan-side", choices=("anchor", "other"),
+        help="Prepare a blank worksheet for this side of --rule-pair with --reviewer",
+    )
+    handoff.add_argument(
+        "--find-rules", metavar="OTHER_REVIEW",
+        help="Look for the rule across another build with --trace. Includes private wording.",
+    )
+    comparison_rules = handoff.add_mutually_exclusive_group()
+    comparison_rules.add_argument(
+        "--rule-pair", nargs=2, type=int, metavar=("ANCHOR", "OTHER"),
+        help="Show local verification questions for two numbered sentences in --compare-checks",
+    )
+    comparison_rules.add_argument(
+        "--rule-request", action="store_true",
+        help="Prepare an optional local request with only selected wording and a context digest",
+    )
+    comparison_rules.add_argument(
+        "--rule-reply", metavar="FILE",
+        help="Check optional local sentence pointers against --compare-checks and --reviewer",
+    )
+    mode.add_argument(
+        "--trace", nargs=2, metavar=("ANCHOR_ID", "AC_ID"),
+        help="Follow a requirement across selected saved analyses of one PR",
+    )
+    mode.add_argument(
+        "--reassess", action="store_true",
+        help="Find recorded decisions affected by other selected snapshots of the same PR",
+    )
+    mode.add_argument(
+        "--track-worksheets", metavar="ISSUED_ZIP",
+        help="Compare an original blank ZIP with saved decisions and optional responses",
+    )
+    handoff.add_argument(
+        "--from-assignment", metavar="ISSUED_ZIP",
+        help="With --plan-checks, prepare only missing checks still open after saved decisions",
+    )
+    handoff.add_argument(
+        "--received", action="append", metavar="FILE",
+        help="Supply individual returns or a return ZIP for tracking or follow-up",
+    )
+    mode.add_argument(
+        "--return-sheet", action="append", metavar="FILE",
+        help="Inspect separate returned JSON sheets or a single ScopeProof return ZIP.",
+    )
+    mode.add_argument(
+        "--check-attempts", action="store_true",
+        help="Check public Actions metadata for numbered runs in current --plan-ci inputs",
+    )
+    mode.add_argument(
+        "--triage-ci", action="store_true",
+        help="Find decisions and evidence gaps to revisit using --plan-ci REVIEW_ID MANIFEST",
+    )
+    mode.add_argument(
+        "--plan-checks", action="store_true", help="Preview separate blank worksheets",
+    )
+    handoff.add_argument(
+        "--choose", nargs=2, action="append", default=[], metavar=("REVIEW_ID", "AC_ID"),
+        help="Include a check in the worksheet for this review. Repeat for each check.",
+    )
+    handoff.add_argument(
+        "--preview-scenarios", metavar="REVIEW_ID",
+        help="Show optional local scenario guides for one selected worksheet",
+    )
+    handoff.add_argument(
+        "--scenario", nargs=3, action="append", default=[],
+        metavar=("REVIEW_ID", "AC_ID.N", "MENU_SHA256"),
+        help="Include a previewed guide on this worksheet. Repeat for additional scenarios.",
+    )
+    handoff.add_argument(
+        "--idea-request", metavar="REVIEW_ID",
+        help="Preview a local assistant request for one worksheet in --plan-checks",
+    )
+    handoff.add_argument(
+        "--idea-reply", nargs=2, action="append", default=[], metavar=("REVIEW_ID", "FILE"),
+        help="Inspect local suggestions against one worksheet. Repeat for other worksheets.",
+    )
+    handoff.add_argument(
+        "--use-question", nargs=3, action="append", default=[],
+        metavar=("REVIEW_ID", "AC_ID", "REPLY_SHA256"),
+        help="Include this optional question from a previewed reply in --plan-checks",
+    )
+    handoff.add_argument(
+        "--from-returns", action="append", metavar="FILE",
+        help="With --plan-checks, compare earlier JSON sheets or a return ZIP with selected builds",
+    )
+    handoff.add_argument(
+        "--repeat-on", nargs=2, action="append", default=[], metavar=("FILE_NUMBER", "TARGET"),
+        help="Repeat matching checks from this earlier file. Use --choose for changed wording.",
+    )
+    handoff.add_argument(
+        "--unfinished-only", action="store_true",
+        help="With --repeat-on, propose only matching checks with unfinished observations",
+    )
+    handoff.add_argument(
+        "--from-reassessment", nargs=2, action="append", default=[],
+        metavar=("BASELINE", "TARGET"),
+        help="With --plan-checks, assign open checks affected by prior decisions. "
+             "Repeat per target and narrow with --choose TARGET AC_ID.",
+    )
+    handoff.add_argument(
+        "--from-ci", action="store_true",
+        help="With --plan-checks, propose open CI follow-ups. Narrow with --choose.",
+    )
+    handoff.add_argument(
+        "--plan-ci", nargs=2, action="append", metavar=("REVIEW_ID", "FILE"),
+        help="Use one saved CI comparison or up to two original manifests (previous, current) "
+             "per review. Keep the files for --manifest on return.",
+    )
+    handoff.add_argument("--sheet-zip", metavar="PREVIEW_SHA256", help="Use this exact selection")
+    handoff.add_argument(
+        "--worksheet-plan", metavar="PLAN.json",
+        help="Compare returned checks against the original --plan-checks preview",
+    )
+    handoff.add_argument(
+        "--missing-zip", metavar="PREVIEW_SHA256",
+        help="Only reissue checks absent from all files compared with --worksheet-plan",
+    )
+    handoff.add_argument("--output", metavar="FILE.zip", help="Create a private worksheet archive")
+    handoff.add_argument("--reviewer", help="Decision reviewer for planning or inspecting sheets")
+    handoff.add_argument(
+        "--compare-returns", action="store_true",
+        help="List repeated checks and differing observation fields without their values",
+    )
+    handoff.add_argument("--repeat-overlap", metavar="ID", help="Export one blank recheck")
+    handoff.add_argument("--overlap-sha256", help="Digest from --compare-returns")
+    handoff.add_argument(
+        "--combine-returns", metavar="PREVIEW_SHA256",
+        help="Export one private return including notes from disjoint sheets for one review",
+    )
+    handoff.add_argument(
+        "--manifest", action="append", metavar="FILE",
+        help="Match original CI manifests or a saved comparison to returned sheets by exact bytes",
+    )
+    handoff.set_defaults(handler=_handoff)
     delete = commands.add_parser("delete", help="Delete one saved local review")
     delete.add_argument("review_id")
     delete.add_argument("--storage-dir", default=".scopeproof/reviews")
@@ -1750,6 +2870,14 @@ def _parser() -> argparse.ArgumentParser:
         help="Reuse only the scenario and environment from this criterion's open failed check. "
              "Requires --expected-state-fingerprint from history.",
     )
+    verify_runtime.add_argument(
+        "--setup-from", metavar="BASELINE_ID",
+        help="With --reuse-setup, use the open failure on another commit of this PR. "
+             "Inspect both builds first. Supply a new result and artifact for the target.",
+    )
+    verify_runtime.add_argument(
+        "--expected-setup-fingerprint", help="State fingerprint from history for --setup-from.",
+    )
     verify_runtime.add_argument("--result", required=True)
     verify_runtime.add_argument("--comment-file", required=True)
     verify_runtime.add_argument("--limitation", action="append", default=[])
@@ -1771,7 +2899,10 @@ def _parser() -> argparse.ArgumentParser:
     compare = commands.add_parser("compare", help="Compare two saved review heads")
     compare.add_argument("previous_review_id")
     compare.add_argument("current_review_id")
-    compare.add_argument("--format", choices=sorted(COMPARISON_RENDERERS), default="json")
+    compare.add_argument(
+        "--format", choices=sorted([*COMPARISON_RENDERERS, "rechecks"]), default="json",
+        help="Use rechecks to identify current checks affected by the selected comparison",
+    )
     compare.add_argument("--output")
     compare.add_argument("--storage-dir", default=".scopeproof/reviews")
     compare.set_defaults(handler=_compare)
@@ -1785,8 +2916,16 @@ def _parser() -> argparse.ArgumentParser:
     )
     inspect_archive.add_argument("artifact", help="Local CI artifact ZIP")
     inspect_archive.add_argument("--archive-sha256", help="Require this exact ZIP digest")
-    inspect_archive.add_argument(
+    file_digest = inspect_archive.add_mutually_exclusive_group()
+    file_digest.add_argument(
         "--original-xml-sha256", help="List only XML candidates matching this original file digest",
+    )
+    file_digest.add_argument(
+        "--report-sha256", help="Find exact XML or JSON bytes by the report digest from HTML",
+    )
+    file_digest.add_argument(
+        "--preparation-receipt", metavar="JSON",
+        help="Find the original XML and check any ZIP hash in a local JUnit receipt",
     )
     inspect_archive.set_defaults(handler=_inspect_ci_artifact)
     prepare_junit = commands.add_parser(
@@ -1822,6 +2961,20 @@ def _parser() -> argparse.ArgumentParser:
     )
     prepare_junit.add_argument("--output", required=True, help="New .xml file")
     prepare_junit.set_defaults(handler=_prepare_junit_report)
+    find_junit = commands.add_parser(
+        "find-junit", help="Search JUnit titles for a requirement without assigning cases",
+    )
+    find_junit.add_argument("review_id")
+    find_junit.add_argument("artifact", help="Explicit local JUnit XML file")
+    find_junit.add_argument("--criterion-id", required=True)
+    find_junit.add_argument("--reviewer", required=True)
+    find_junit.add_argument("--importer", required=True)
+    find_junit.add_argument("--storage-dir", default=".scopeproof/reviews")
+    mode = find_junit.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--term", help="Lowercase identifier such as idempotency_key")
+    mode.add_argument("--name-request", action="store_true", help="Preview a private local prompt")
+    mode.add_argument("--name-reply", metavar="FILE", help="Inspect grounded search names locally")
+    find_junit.set_defaults(handler=_find_junit)
     inspect_junit = commands.add_parser(
         "inspect-junit",
         help="Inspect bounded local JUnit XML without saving or executing it",
@@ -1888,11 +3041,49 @@ def _parser() -> argparse.ArgumentParser:
     )
     prepare_confirmation.add_argument("--output", required=True)
     prepare_confirmation.set_defaults(handler=_prepare_requirements_confirmation)
+    preview = commands.add_parser(
+        "preview-checklist", help="Inspect an unconfirmed checklist and lines outside the list",
+    )
+    preview.add_argument("--requirements", required=True)
+    comparison = preview.add_mutually_exclusive_group()
+    comparison.add_argument("--compare-lines", action="store_true", help="Find possible omissions")
+    comparison.add_argument("--idea-request", action="store_true", help="Show a local AI request")
+    comparison.add_argument("--idea-reply", metavar="FILE", help="Inspect a local reply or -")
+    preview.add_argument("--against", default="", metavar="ID", help="Listed item for comparison")
+    preview.add_argument(
+        "--consider-line", type=int, action="append", default=[], metavar="N",
+        help="Compare this additional source line. Repeat for up to 20 lines.",
+    )
+    preview.set_defaults(handler=_preview_checklist)
+    reconcile = commands.add_parser(
+        "reconcile-checklist", help="Preview exact matches and additions in a revised checklist",
+    )
+    reconcile.add_argument("--requirements", required=True, help="Earlier requirements file")
+    reconcile.add_argument("--criteria", required=True, help="Edited draft for the earlier source")
+    reconcile.add_argument("--updated", required=True, help="Updated requirements file")
+    reconcile.add_argument("--apply", metavar="PREVIEW_SHA256", help="Use this exact preview")
+    reconcile.add_argument(
+        "--retire", action="append", default=[], metavar="ID",
+        help="Omit this unmatched earlier criterion from the new draft. Repeat for each ID.",
+    )
+    reconcile.add_argument(
+        "--include-line", type=int, action="append", default=[], metavar="N",
+        help="Add a surrounding source line from the updated ticket. Repeat for each line.",
+    )
+    reconcile.add_argument("--output", help="Create an unconfirmed draft with --apply")
+    reconcile.set_defaults(handler=_reconcile_checklist)
     prepare_criteria = commands.add_parser(
         "prepare-criteria", help="Create an editable unconfirmed criteria draft without networking"
     )
     prepare_criteria.add_argument("--requirements", required=True)
     prepare_criteria.add_argument("--output", required=True)
+    prepare_criteria.add_argument(
+        "--checklist-sha256", help="Prepare the listed criteria from this preview-checklist source",
+    )
+    prepare_criteria.add_argument(
+        "--include-line", type=int, action="append", default=[], metavar="N",
+        help="Also include a line from other_lines. Repeat for each selection.",
+    )
     prepare_criteria.set_defaults(handler=_prepare_criteria)
     alpha = commands.add_parser(
         "alpha", help="Capture truthful local evidence from genuine public-alpha use"

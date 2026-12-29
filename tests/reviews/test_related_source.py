@@ -700,21 +700,71 @@ def test_go_test_lookup_ignores_skip_arguments_comments_and_raw_string_bodies(ex
     assert [hint.line.excerpt for hint in hints.suggestions] == extra
 
 
-def test_go_skip_prose_leaves_keyword_lookup_open():
+def test_go_skip_reason_uses_only_a_visible_adjacent_test_parameter():
+    from scopeproof_core.reviews.related_source import automatic_test_gaps, saved_test_cautions
+
+    header = "func TestPending(localCase *testing.T) { // pending"
+    reason = '    localCase.Skip("order_cancelled")'
+    check = "require.True(t, order_cancelled())"
+    state, snapshot = review(
+        "Record order_created and order_cancelled",
+        changed("pkg/orders.go", "order_cancelled()"),
+        changed("pkg/orders_test.go", header, reason, "}", *(["order_created()"] * 100), check),
+    )
+    original = state.model_dump_json()
+    item, = [item for item in state.bundle.evidence if item.excerpt == reason.strip()]
+    warning, = saved_test_cautions(item)
+    assert "testing.T.Skip" in warning and "localCase" not in warning
+    for context in (
+        None, reason, reason + "\n" + header, header + "\n}\n" + reason,
+        header + "\n" + reason + "\n" + reason, header.replace("localCase", "x") + "\n" + reason,
+    ):
+        assert not saved_test_cautions(item.model_copy(update={"context_excerpt": context}))
+    gaps = automatic_test_gaps(state.bundle, "AC-01")
+    assert gaps.declaration_identifiers == ("order_cancelled",)
+    hint, = find_related_source(state, snapshot, "AC-01", identifier="order_cancelled").suggestions
+    assert hint.line.excerpt == check and hint.line.line_number == 104
+    assert state.model_dump_json() == original
+
+
+def test_go_skip_receiver_expires_at_a_gap_before_a_candidate_call():
+    call = "check.Skipf(orders.OrderCancelled())"
+    actual = "require.True(t, orders.OrderCancelled())"
+    state, snapshot = review(
+        "Record order_created and order_cancelled",
+        changed("pkg/orders.go", "order_cancelled()"),
+        changed("pkg/orders_test.go", *(["order_created()"] * 100),
+                "func TestPending(check *testing.T) {", call, actual),
+    )
+
+    def lookup():
+        hint, = find_related_source(
+            state, snapshot, "AC-01", identifier="order_cancelled",
+        ).suggestions
+        return hint.line.excerpt
+
+    assert lookup() == actual
+    for line in snapshot.files[-1].lines[-2:]:
+        line.line_number += 10
+    assert lookup() == call
+
+
+@pytest.mark.parametrize("start", [[], ["func TestCheck(check *testing.T) {"]])
+def test_go_skip_prose_leaves_keyword_lookup_open(start):
     from scopeproof_core.reviews.related_source import automatic_test_gaps
 
-    marker = 't.Skip("export error")'
+    marker = 'check.Skip("export error")' if start else 't.Skip("export error")'
     state, snapshot = review(
         "Failed export shows an error message",
-        changed("pkg/pay_test.go", marker, "require.True(t, displaysExportError())"),
+        changed("pkg/pay_test.go", *start, marker, "require.True(t, displaysExportError())"),
     )
     gaps = automatic_test_gaps(state.bundle, "AC-01")
     assert set(gaps.declaration_terms) == {"error", "export"}
     hint, = find_related_source(state, snapshot, "AC-01").suggestions
-    assert hint.line.line_number == 2
+    assert hint.line.line_number == len(start) + 2
     live, source = review(
         "Failed export shows an error message",
-        changed("pkg/pay_test.go", marker, 'require.Equal(t, "export error", got)'),
+        changed("pkg/pay_test.go", *start, marker, 'require.Equal(t, "export error", got)'),
     )
     assert not automatic_test_gaps(live.bundle, "AC-01").test_declarations
     assert not find_related_source(live, source, "AC-01").suggestions
@@ -1731,6 +1781,43 @@ def test_typescript_arguments_require_a_whole_call_and_keep_exact_priority():
             changed("web/orders.spec.ts", 'expect(event.type).toBe("order_cancelled");'),
         )
         assert not find_related_source(state, snapshot, "AC-01").suggestions
+
+
+@pytest.mark.parametrize("identifier, exported, usage", [
+    ("order_cancelled", "OrderCancelled", "require.True(t, orders.OrderCancelled(ctx))"),
+    ("order_cancelled", "OrderCancelled", "if !OrderCancelled(ctx) {"),
+    ("order_cancelled", "OrderCancelled", "require.True(t, OrderCancelled(ctx))"),
+    ("http_error", "HTTPError", "err := api.HTTPError(resp)"),
+])
+def test_go_exported_calls_are_test_reading_hints_only(identifier, exported, usage):
+    decoys = [
+        f"func {exported}(ctx Context) bool {{", f"type checker interface {{ {exported}() }}",
+        f"var fn = pkg.{exported}", f"require.True(t, pkg.{exported}Later())",
+        f"t.Skipf(pkg.{exported}())", f"// {usage}", f'msg := "{usage}"',
+        "/*", usage, "*/", "msg := `example", usage, "`",
+    ]
+
+    def lookup(*extra):
+        state, snapshot = review(
+            f"Record order_created and {identifier}",
+            changed("pkg/events.go", f"{identifier}()"),
+            changed("pkg/events_test.go", *(["order_created()"] * 100), *decoys, *extra),
+        )
+        before = state.model_dump_json(), snapshot.model_dump_json()
+        result = find_related_source(state, snapshot, "AC-01", identifier=identifier)
+        assert len(state.bundle.evidence) == 8
+        assert before == (state.model_dump_json(), snapshot.model_dump_json())
+        return result.suggestions
+
+    assert not lookup()
+    header = f"func Test{exported}(t *testing.T) {{"
+    hit, = lookup(header, usage)
+    assert hit.line.excerpt == usage and hit.page_index == 1
+    assert hit.line.evidence_type.value == "test" and hit.line.evidence_level.value == "E2"
+    assert hit.explanation == f"Possible spelling of {identifier} · {exported}"
+    exact = f'require.Equal(t, "{identifier}", got)'
+    preferred, = lookup(header, usage, exact)
+    assert preferred.line.excerpt == exact
 
 
 @pytest.mark.parametrize("identifier,name", [

@@ -1002,6 +1002,72 @@ def _actions_job(attempt, job, outcome, *, suffix=None):
     return SuppliedAttempt(payload=source.model_dump_json().encode())
 
 
+def test_recover_parallel_jobs_and_missing_attempts_together_without_replacing_the_baseline(review):
+    one, four = _actions_job(1, 41, "passed"), _actions_job(4, 45, "passed")
+    mapping = ci_comparison_inputs()[1].expected_tests
+    original = prepare_ci_inputs(review, one, four, expected_tests=mapping)
+    two_a, two_b = _actions_job(2, 42, "failed"), _actions_job(2, 43, "passed")
+    three = _actions_job(3, 44, "skipped")
+    before = review.model_dump_json()
+
+    def fill(*rest):
+        return append_ci_attempt(
+            review, original.combined, two_a, expected_tests=mapping,
+            fill_gap=True, additional_reruns=rest, baseline_reports=original.report_fingerprints,
+        )
+
+    prepared = fill(two_b, three)
+    assert prepared.initial == original.combined
+    expected = [one, two_a, two_b, three, four]
+    assert list(prepared.artifact_hashes) == [sha256(a.payload).hexdigest() for a in expected]
+    pair = compare_ci_status(review, prepared.initial, prepared.combined)
+    assert [r.run_id for r in pair.current_manifest.runs] == [f"job-{n}" for n in range(41, 46)]
+    header = next(t.current for t in pair.test_changes() if t.test_id == "csv_header")
+    assert header.status == "unknown"
+    assert not any("missing attempt" in w for w in prepared.warnings)
+    assert any("jobs 42, 43" in w for w in prepared.warnings)
+    for invalid in ((two_a,), (four,), (three, two_b), (three, two_b, one)):
+        with pytest.raises(ValueError):
+            fill(*invalid)
+    assert review.model_dump_json() == before
+
+
+def test_append_a_batch_refuses_invalid_members_and_preserves_all_mapping_sources(review):
+    saved = _actions_job(1, 41, "passed")
+    old = json.loads(saved.payload)["expected_tests"]
+
+    def incoming(number, test_id):
+        doc = json.loads(_actions_job(number, number + 40, "passed").payload)
+        doc["expected_tests"] = {"AC-01": [test_id]}
+        doc["runs"][0]["outcomes"] = {test_id: "passed"}
+        return SuppliedAttempt(payload=json.dumps(doc).encode())
+
+    second, third = incoming(2, "new_a"), incoming(3, "new_b")
+    chosen = {**old, "AC-03": [*old.get("AC-03", []), "new_a", "new_b"]}
+
+    def extend(last, mapping=chosen):
+        return append_ci_attempt(
+            review, saved.payload, second, additional_reruns=(last,), expected_tests=mapping,
+        )
+
+    batch = extend(third)
+    assert batch.initial == saved.payload
+    assert [c.source_sha256 for c in batch.mapping_changes] == [
+        sha256(a.payload).hexdigest() for a in (second, third)
+    ]
+    assert all(c.selected == ("AC-03",) for c in batch.mapping_changes)
+    with pytest.raises(ValueError, match="Map every"):
+        extend(third, old)
+    changed = json.loads(third.payload)
+    changed["runs"][0]["head_sha"] = "f" * 40
+    with pytest.raises(ValueError, match="tested commit"):
+        extend(SuppliedAttempt(payload=json.dumps(changed).encode()))
+    changed = json.loads(third.payload)
+    changed["expected_tests"] = {"AC-02": ["new_b", "csv_header"]}
+    with pytest.raises(ValueError, match="conflicts"):
+        extend(SuppliedAttempt(payload=json.dumps(changed).encode()))
+
+
 def test_guided_history_needs_a_direct_actions_link(review):
     one = _actions_job(1, 41, "passed")
     artifact = _actions_job(2, 42, "passed", suffix="/attempts/2/artifacts/123")
@@ -1010,6 +1076,50 @@ def test_guided_history_needs_a_direct_actions_link(review):
         prepare_ci_inputs(
             review, one, artifact, expected_tests=ci_comparison_inputs()[1].expected_tests,
         )
+    assert review.model_dump_json() == before
+
+
+def test_restore_late_parallel_jobs_only_to_the_selected_attempt(review):
+    first, later = _actions_job(1, 41, "passed"), _actions_job(2, 44, "passed")
+    mapping = ci_comparison_inputs()[1].expected_tests
+    existing = prepare_ci_inputs(review, first, later, expected_tests=mapping)
+    before = review.model_dump_json()
+    failure, sibling = _actions_job(1, 42, "failed"), _actions_job(1, 43, "passed")
+
+    def collect(*items, target=("91", 1), expected=mapping, gap=False):
+        return append_ci_attempt(
+            review, existing.combined, failure, parallel_to=target, expected_tests=expected,
+            additional_reruns=items, baseline_reports=existing.report_fingerprints, fill_gap=gap,
+        )
+
+    prepared = collect(sibling)
+    assert prepared.initial == existing.combined
+    assert list(prepared.artifact_hashes) == [
+        sha256(item.payload).hexdigest() for item in (first, failure, sibling, later)
+    ]
+    comparison = compare_ci_status(review, prepared.initial, prepared.combined)
+    assert comparison.current_manifest.expected_tests == mapping
+    header = next(t.current for t in comparison.test_changes() if t.test_id == "csv_header")
+    assert header.status == "unknown" and header.run_ids == ("job-41", "job-42", "job-43", "job-44")
+    assert not append_blocker(comparison)
+    for target in (("91", 2), ("91", 3), ("92", 1), ("91", True)):
+        with pytest.raises(ValueError):
+            collect(target=target)
+    for bad in (
+        first, failure, _actions_job(2, 45, "passed"),
+        _actions_job(1, 46, "passed", suffix="/job/46"),
+        _actions_job(1, 47, "passed", suffix="/attempts/1"),
+        sibling.model_copy(update={"payload": sibling.payload.replace(
+            review.review.head_sha.encode(), b"e" * 40,
+        )}),
+        sibling.model_copy(update={"payload": sibling.payload.replace(b"/runs/91/", b"/runs/92/")}),
+    ):
+        with pytest.raises(ValueError):
+            collect(bad)
+    with pytest.raises(ValueError):
+        collect(gap=True)
+    with pytest.raises(ValueError, match="saved mapping"):
+        collect(expected={"AC-01": ["csv_header"]})
     assert review.model_dump_json() == before
 
 

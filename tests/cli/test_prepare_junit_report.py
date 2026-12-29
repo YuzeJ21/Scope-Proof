@@ -311,6 +311,100 @@ def test_filter_candidates_by_original_xml_digest_without_selecting_or_extractin
     assert set(tmp_path.iterdir()) == {source} and source.read_bytes() == data
 
 
+@pytest.mark.parametrize("kind", ["json", "xml"])
+def test_locate_report_bytes_from_html_without_claiming_original_xml(tmp_path, capsys, kind):
+    from scopeproof_core.importers.ci_artifact import CIArtifactPreview, inspect_ci_artifact
+
+    source = tmp_path / "artifact.zip"
+    prepared = prepare_junit_report(_RAW).encode()
+    report = prepared if kind == "xml" else b'{"runs": []}\n'
+    with ZipFile(source, "w") as archive:
+        archive.writestr(f"first/report.{kind}", report)
+        archive.writestr("other/private.xml", _RAW)
+        archive.writestr(f"other/report.{kind}", report + b"\n")
+        archive.writestr("wrong.json" if kind == "xml" else "wrong.xml", report)
+        archive.writestr(f"second/report.{kind.upper()}", report)
+    raw = source.read_bytes()
+    expected = sha256(report).hexdigest()
+    digest = sha256(raw).hexdigest()
+    cmd = ["inspect-ci-artifact", str(source), "--archive-sha256", digest, "--report-sha256"]
+    assert main([*cmd, expected.upper()]) == 0
+    output = capsys.readouterr().out
+    result = CIArtifactPreview.model_validate_json(output)
+    assert result.members == (f"first/report.{kind}", f"second/report.{kind.upper()}")
+    assert result.archive_sha256 == digest and result.report_sha256 == expected
+    assert result.original_xml_sha256 is None and "original_xml_sha256" not in output
+    with pytest.raises(ValueError, match="either"):
+        CIArtifactPreview.model_validate_json(json.dumps({
+            **json.loads(output), "original_xml_sha256": expected,
+        }))
+    assert "private" not in output and "runs" not in output
+    for flags in (["0" * 64], ["private"], [expected, "--original-xml-sha256", expected]):
+        with pytest.raises(SystemExit) as exc:
+            main([*cmd, *flags])
+        captured = capsys.readouterr()
+        assert exc.value.code == 2 and not captured.out and "private" not in captured.err
+    with pytest.raises(ValueError, match="either"):
+        inspect_ci_artifact(
+            raw, expected_original_xml_sha256=expected, expected_report_sha256=expected,
+        )
+    assert set(tmp_path.iterdir()) == {source} and source.read_bytes() == raw
+
+
+@pytest.mark.parametrize("from_zip", [False, True])
+def test_inspect_with_workbench_receipt_locates_original_without_assuming_replay(
+    tmp_path, capsys, from_zip,
+):
+    from scopeproof_core.importers.ci_artifact import (
+        CIArtifactPreview,
+        prepare_junit_with_fingerprints,
+    )
+
+    source, receipt = tmp_path / "input.zip", tmp_path / "local.json"
+    changed = _RAW.replace(b">private<", b">updated<")
+    assert changed != _RAW and prepare_junit_report(changed) == prepare_junit_report(_RAW)
+    with ZipFile(source, "w") as archive:
+        archive.writestr("job.xml", _RAW)
+        archive.writestr("different.xml", changed)
+        archive.writestr("copy.xml", _RAW)
+    raw = source.read_bytes()
+    _, pins = prepare_junit_with_fingerprints(
+        raw if from_zip else _RAW, member="job.xml" if from_zip else None, opaque_ids=True,
+    )
+    saved = pins.model_dump_json(indent=2)
+    receipt.write_text(saved)
+    digest = sha256(raw).hexdigest()
+    cmd = ["inspect-ci-artifact", str(source), "--preparation-receipt", str(receipt)]
+    for args in [cmd, [*cmd, "--archive-sha256", "sha256:" + digest.upper()]]:
+        assert main(args) == 0
+        output = capsys.readouterr().out
+        listed = CIArtifactPreview.model_validate_json(output)
+        assert listed.members == ("job.xml", "copy.xml") and listed.archive_sha256 == digest
+        assert listed.original_xml_sha256 == pins.original_xml_sha256
+        assert listed.report_sha256 is None and pins.report_sha256 not in output
+        assert receipt.read_text() == saved and source.read_bytes() == raw
+
+    def rejected(args):
+        with pytest.raises(SystemExit) as exc:
+            main(args)
+        response = capsys.readouterr()
+        assert exc.value.code == 2 and not response.out and "private" not in response.err
+        assert "job.xml" not in response.err
+        return response.err
+
+    rejected([*cmd, "--archive-sha256", "0" * 64])
+    rejected([*cmd, "--report-sha256", pins.report_sha256])
+    for bad in ('{"private":true}', "private" * 400, saved.replace("{", '{"opaque_ids":false,')):
+        receipt.write_text(bad)
+        rejected(cmd)
+    receipt.write_text(saved)
+    if from_zip:
+        with ZipFile(source, "a") as archive:
+            archive.writestr("another.xml", _RAW)
+        assert "ZIP" in rejected(cmd)
+    assert set(tmp_path.iterdir()) == {source, receipt}
+
+
 def test_inspect_candidates_and_pin_the_download_before_selecting_one_member(tmp_path, capsys):
     from scopeproof_core.importers.ci_artifact import CIArtifactPreview
 
@@ -356,13 +450,13 @@ def test_invalid_zip_inspection_never_lists_partial_candidates_or_reads_raw_xml(
     with ZipFile(archive, "w") as source:
         source.writestr("private-first.xml", _RAW)
         source.writestr("../private-second.xml", _RAW)
-    inspect = ["inspect-ci-artifact", str(archive), "--original-xml-sha256",
-               sha256(_RAW).hexdigest()]
-    with pytest.raises(SystemExit) as exc:
-        main(inspect)
-    captured = capsys.readouterr()
-    assert exc.value.code == 2 and "simple relative paths" in captured.err
-    assert not captured.out and "private" not in captured.err
+    inspect = ["inspect-ci-artifact", str(archive)]
+    for option in ("--original-xml-sha256", "--report-sha256"):
+        with pytest.raises(SystemExit) as exc:
+            main([*inspect, option, sha256(_RAW).hexdigest()])
+        captured = capsys.readouterr()
+        assert exc.value.code == 2 and "simple relative paths" in captured.err
+        assert not captured.out and "private" not in captured.err
     for command in (
         [*inspect, "--archive-sha256", "private"],
         ["prepare-junit-report", str(raw), "--archive-sha256", "a" * 64, "--output", str(output)],

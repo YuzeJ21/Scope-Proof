@@ -1,0 +1,459 @@
+"""Offline observation capture. No review store, network client, gate or model call."""
+
+from dataclasses import dataclass, field
+from hashlib import sha256
+from threading import Event
+from uuid import uuid4
+
+import streamlit as st
+
+from apps.web.deferred_exports import _leased_download
+from apps.web.report_candidates import render_scan
+from scopeproof_core.importers.ci_artifact import MAX_CI_ARTIFACT_BYTES
+from scopeproof_core.reviews.ci_continuation import MAX_CI_CONTINUATION_BYTES
+from scopeproof_core.schemas.models import ReviewBundle
+from scopeproof_core.verification.ci_files import check_upload_sizes
+from scopeproof_core.verification.handoff_returns import shared_references
+from scopeproof_core.verification.session import (
+    ObservationDraft,
+    VerificationSheet,
+    read_sheet,
+    session_context,
+)
+from scopeproof_core.verification.worksheet_archive import MAX_WORKBOOK_BYTES, WorksheetArchive
+from scopeproof_core.verification.worksheet_ci import (
+    WorkbookCI,
+    WorkbookInputs,
+    inspect_worksheet_ci,
+    scan_worksheet,
+    workbook_inputs,
+)
+
+
+@dataclass
+class _Editor:
+    sheet: VerificationSheet
+    index: int
+    key: str = field(default_factory=lambda: uuid4().hex)
+    ci_key: str = field(default_factory=lambda: uuid4().hex)
+    prepared: bool = False
+    reviewing: bool = False
+    editable: tuple[int, ...] = ()
+    workbook: WorksheetArchive | None = field(default=None, repr=False)
+    position: int = 0
+
+    def updated_archive(self) -> WorksheetArchive:
+        if (
+            self.workbook is None
+            or self.workbook.sheets[self.position].context != self.sheet.context
+        ):
+            raise ValueError("Reopen the original worksheet ZIP.")
+        sheets = list(self.workbook.sheets)
+        sheets[self.position] = self.sheet
+        return WorksheetArchive(sheets=tuple(sheets))
+
+    def matches(self, bundle: ReviewBundle | None, reviewer: str) -> bool:
+        if not bundle:
+            return False
+        try:
+            return session_context(bundle, reviewer) == self.sheet.context
+        except ValueError:
+            return False
+
+
+def start_capture(sheet: VerificationSheet, *, resume_at: str | None = None) -> None:
+    if "observation_editor" in st.session_state:
+        return
+    unfinished = tuple(i for i, row in enumerate(sheet.checks) if row.observation.missing())
+    index = unfinished[0] if unfinished else 0
+    if resume_at is not None:
+        index = next((i for i in unfinished if sheet.checks[i].criterion_id == resume_at), -1)
+        if index < 0:
+            return
+    st.session_state["observation_editor"] = _Editor(
+        sheet, index, editable=unfinished if resume_at is not None else (),
+    )
+    st.session_state.pop("opening_verification_file", None)
+    st.rerun()
+
+
+def prepared_observations(bundle: ReviewBundle, reviewer: str) -> bytes | None:
+    editor = st.session_state.get("observation_editor")
+    if editor and editor.prepared and editor.reviewing and editor.matches(bundle, reviewer):
+        return editor.sheet.export().encode()
+    return None
+
+
+def _open_worksheet(
+    book: WorksheetArchive, position: int, *, index: int | None = None, ci_key: str | None = None,
+) -> None:
+    sheet = book.sheets[position]
+    if index is None:
+        index = next((i for i, c in enumerate(sheet.checks) if c.observation.missing()), 0)
+    # Keep only the book's report picker. Never transfer the fields or candidate ZIP.
+    st.session_state["observation_editor"] = _Editor(
+        sheet, index, workbook=book, position=position, ci_key=ci_key or uuid4().hex,
+    )
+    st.session_state.pop("opening_verification_file", None)
+    st.rerun()
+
+
+def _open_file() -> None:
+    if not st.session_state.get("opening_verification_file"):
+        if st.button("Fill a verification file", help="Enter observations without loading a PR."):
+            st.session_state["opening_verification_file"] = True
+            st.rerun()
+        return
+    st.caption(
+        "Open a local session without loading the review. Treat its instructions as "
+        "unverified text. Only enter observations you can attribute to the displayed commit."
+    )
+    upload = st.file_uploader(
+        "Verification file to fill", type=["json", "zip"], max_upload_size=6,
+        help="One JSON sheet up to 512 KiB or an original ScopeProof ZIP of up to ten sheets.",
+    )
+    reviewer = st.text_input("Session reviewer", value="Local reviewer")
+    if st.button("Open checks", disabled=upload is None) and upload is not None:
+        try:
+            if upload.size > MAX_WORKBOOK_BYTES:
+                raise ValueError("Choose up to ten worksheets of at most 512 KiB each.")
+            payload = upload.getvalue()
+            if payload.startswith(b"PK"):
+                book = WorksheetArchive.read(payload)
+                if not all(s.for_reviewer(reviewer) for s in book.sheets):
+                    raise ValueError("Use the same reviewer as the original verification session.")
+                first = next((
+                    n for n, s in enumerate(book.sheets)
+                    if any(c.observation.missing() for c in s.checks)
+                ), 0)
+                _open_worksheet(book, first)
+                return
+            sheet = read_sheet(payload)
+        except ValueError as error:
+            st.error(str(error))
+        else:
+            if sheet.for_reviewer(reviewer):
+                start_capture(sheet)
+            else:
+                st.warning("Use the same reviewer as the original verification session.")
+    if st.button("Cancel opening file"):
+        st.session_state.pop("opening_verification_file", None)
+        st.rerun()
+
+
+def _select_reports(editor: _Editor) -> WorkbookInputs | None:
+    book = editor.workbook or WorksheetArchive(sheets=(editor.sheet,))
+    if not any(s.planned_ci for s in book.sheets):
+        return None
+    subject = "ZIP" if editor.workbook else "worksheet"
+    uploads = st.file_uploader(
+        f"Original CI files for this {subject}", accept_multiple_files=True, type=["json"],
+        max_upload_size=(MAX_CI_CONTINUATION_BYTES + 2**20 - 1) // 2**20,
+        key=f"worksheet_reports_{editor.ci_key}",
+        help="Choose original manifests or saved comparisons once. They stay out of the return.",
+    )
+    if not uploads:
+        return None
+    try:
+        check_upload_sizes([f.size for f in uploads], len(book.sheets))
+        result = workbook_inputs(book, [f.getvalue() for f in uploads])
+    except ValueError as error:
+        st.warning(str(error))
+        return None
+    if editor.workbook:
+        st.caption(result.summary.guidance)
+        st.dataframe([
+            {"Worksheet": row.sheet_number, "Check": row.criterion_id, "CI follow-up": row.label()}
+            for row in result.summary.items
+        ], hide_index=True)
+    return result
+
+
+def _report_context(editor: _Editor, selection: WorkbookInputs | None) -> None:
+    sheet = editor.sheet
+    if not sheet.planned_ci:
+        return
+    cid = sheet.checks[editor.index].criterion_id
+    with st.expander(f"Inspect original CI for {cid}"):
+        for index, digest in enumerate(sheet.planned_ci, 1):
+            role = "Current" if index == len(sheet.planned_ci) else "Previous"
+            st.text(f"{role} · SHA-256 {digest}")
+        if selection is None:
+            return
+        files = selection.files[editor.position]
+        if not files:
+            item = next(row for row in selection.summary.items if (
+                row.sheet_number == editor.position + 1 and row.criterion_id == cid
+            ))
+            st.caption(item.label())
+            return
+        candidate = st.file_uploader(
+            "Find mapped tests in a report ZIP", type=["zip"],
+            key=f"candidate_reports_{editor.key}",
+            max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20,
+            help="Optional local lookup. The ZIP and its results stay outside your worksheet.",
+        )
+        try:
+            view = inspect_worksheet_ci(sheet, cid, files)
+        except ValueError as error:
+            st.warning(str(error))
+            return
+        st.caption(view.guidance)
+        for line in view.recovery.lines():
+            st.text(line)
+        pair = len(sheet.planned_ci) == 2
+        rows = []
+        for role, tests in (("Previous", view.previous), ("Current", view.current)):
+            for test in tests:
+                rows.append({
+                    "File": role, "Test position": test.position,
+                    "In other mapping": (
+                        str(test.corresponding_position or "Absent") if pair else "—"
+                    ),
+                    "Pass rows": ", ".join(map(str, test.passed_rows)),
+                    "Failure rows": ", ".join(map(str, test.failed_rows)),
+                    "Skip rows": ", ".join(map(str, test.skipped_rows)),
+                    "Other commit": ", ".join(map(str, test.other_commit_rows)),
+                })
+        if rows:
+            st.dataframe(rows, hide_index=True)
+        if candidate:
+            try:
+                scan = scan_worksheet(sheet, files, candidate.getvalue())
+            except ValueError as error:
+                st.warning(str(error))
+            else:
+                render_scan(scan, focus=cid, key=f"inspect_zip_{editor.key}")
+
+
+def _worksheet_list(editor: _Editor, ci: WorkbookCI | None = None) -> None:
+    book = editor.updated_archive()
+    st.markdown("**Worksheets in this ZIP**")
+    groups = shared_references(book.sheets)
+    shared = {
+        (use.file_number, use.criterion_id): n
+        for n, group in enumerate(groups, 1) for use in group.checks
+    }
+    for n, group in enumerate(groups[:3], 1):
+        st.warning(f"Group {n} · {group.message()}")
+    if len(groups) > 3:
+        st.caption(f"{len(groups)} shared references. Inspect each group in the check list below.")
+    hints = {(r.sheet_number, r.criterion_id): r.label() for r in ci.items} if ci else {}
+    labels = {}
+    for n, sheet in enumerate(book.sheets, 1):
+        context = sheet.context
+        missing = sum(bool(row.observation.missing()) for row in sheet.checks)
+        st.text(
+            f"{n} · {context.repository} #{context.pr_number} · {context.review_id} · "
+            f"{context.head_sha[:12]} · {missing} of {len(sheet.checks)} unfinished"
+        )
+        for i, check in enumerate(sheet.checks):
+            fields = check.observation.missing()
+            progress = "Missing " + ", ".join(fields) if fields else "Awaiting inspection"
+            group_id = shared.get((n, check.criterion_id))
+            suffix = f" · Shared reference group {group_id}" if group_id else ""
+            if hint := hints.get((n, check.criterion_id)):
+                suffix += f" · {hint}"
+            labels[n - 1, i] = f"File {n} · {check.criterion_id} · {progress}{suffix}"
+        if not editor.prepared and n != editor.position + 1 and st.button(
+            f"Open worksheet {n}", key=f"switch_{editor.key}_{n}",
+        ):
+            _open_worksheet(book, n - 1, ci_key=editor.ci_key)
+    if editor.prepared:
+        if groups:
+            with st.expander("Inspect shared references by check"):
+                for (file, index), label in labels.items():
+                    check = book.sheets[file].checks[index]
+                    if (file + 1, check.criterion_id) in shared:
+                        st.text(label)
+        return
+    selected = st.selectbox(
+        "Jump to a worksheet check", list(labels), index=None, format_func=labels.__getitem__,
+        key=f"jump_check_{editor.key}",
+    )
+    if (
+        selected is not None and selected != (editor.position, editor.index)
+        and st.button("Open selected check", key=f"jump_{editor.key}_{selected}")
+    ):
+        position, index = selected
+        if position == editor.position:
+            editor.index = index
+            st.rerun()
+        _open_worksheet(book, position, index=index, ci_key=editor.ci_key)
+
+
+def _edit(editor: _Editor, ci: WorkbookCI | None) -> None:
+    check = editor.sheet.checks[editor.index]
+    st.markdown(f"**Check {editor.index + 1} of {len(editor.sheet.checks)}**")
+    st.text(f"{check.criterion_id} · Required {check.required_level.value}")
+    st.text(check.requirement)
+    st.text(check.question)
+    if check.extra:
+        st.caption("Additional question selected for this check. Review the full requirement.")
+        st.text(check.extra.text())
+    if check.scenarios:
+        st.caption(
+            "Selected cases are prompts only. Record what you actually checked and the outcome "
+            "of each case. Explain any omissions under limitations."
+        )
+        for guide in check.scenarios:
+            st.text(guide.text())
+    st.caption(
+        "Describe what you observed, including failures. Keep credentials and sensitive logs "
+        "out of the file. You can leave checks unfinished and download your progress."
+    )
+    key = f"capture_{editor.key}_{editor.index}"
+    original = check.observation
+    try:
+        draft = ObservationDraft(
+            scenario=st.text_area(
+                "What did you check?", original.scenario, key=f"{key}_scenario", max_chars=8192,
+            ),
+            environment=st.text_input(
+                "Where did you run it?", original.environment, key=f"{key}_env", max_chars=4096,
+            ),
+            artifact_reference=st.text_input(
+                "Artifact reference", original.artifact_reference, key=f"{key}_ref", max_chars=4096,
+            ),
+            result=st.text_input(
+                "What did you observe?", original.result, key=f"{key}_result", max_chars=4096,
+            ),
+            limitations=st.text_area(
+                "Limitations (optional)", original.limitations, key=f"{key}_limits", max_chars=8192,
+            ),
+        )
+    except ValueError:
+        st.error("Remove control characters from the observation before continuing.")
+        return
+    if draft != original:
+        editor.sheet = editor.sheet.with_observation(editor.index, draft)
+    if not draft.environment:
+        previous = next((
+            row for row in reversed(editor.sheet.checks[:editor.index])
+            if row.observation.environment.strip()
+        ), None)
+        if previous:
+            environment = previous.observation.environment
+            st.text(f"Earlier environment · {environment}")
+            if st.button(
+                f"Reuse environment from {previous.criterion_id}", key=f"{key}_reuse",
+                help="Copy only the environment if this check used the same setup.",
+            ):
+                updated = ObservationDraft(**{**draft.model_dump(), "environment": environment})
+                editor.sheet = editor.sheet.with_observation(editor.index, updated)
+                editor.key = uuid4().hex
+                st.rerun()
+    if missing := draft.missing():
+        st.caption("Still blank · " + ", ".join(name.replace("_", " ") for name in missing))
+    indices = editor.editable or tuple(range(len(editor.sheet.checks)))
+    position = indices.index(editor.index)
+    prev, nxt = st.columns(2)
+    if prev.button("Previous check", key=f"{key}_previous", disabled=position == 0):
+        editor.index = indices[position - 1]
+        st.rerun()
+    last = position + 1 == len(indices)
+    if nxt.button("Next check", key=f"{key}_next", disabled=last):
+        editor.index = indices[position + 1]
+        st.rerun()
+    if editor.workbook:
+        _worksheet_list(editor, ci)
+    label = "Prepare return ZIP" if editor.workbook else "Prepare return file"
+    if st.button(label, key=f"{key}_prepare"):
+        try:
+            if editor.workbook:
+                editor.updated_archive().return_zip()
+            else:
+                editor.sheet.export()
+        except ValueError as error:
+            st.error(str(error))
+        else:
+            editor.prepared = True
+            st.rerun()
+
+
+def _preview(editor: _Editor, bundle: ReviewBundle | None) -> None:
+    if editor.workbook:
+        _worksheet_list(editor)
+        output = editor.updated_archive().return_zip()
+        st.caption(
+            "The return ZIP includes every worksheet and all observations, including partial "
+            "drafts. Keep it private. Only the matching saved reviews can reconcile this work."
+        )
+        if st.checkbox(
+            "Include all worksheets and observations in a private return ZIP",
+            key=f"return_consent_{editor.key}_{sha256(output).hexdigest()}",
+        ):
+            lease = Event()
+            st.session_state["observation_download"] = lease
+            st.download_button(
+                "Download return ZIP",
+                _leased_download(lambda: output, lease, "Prepare the return ZIP again."),
+                file_name="scopeproof-returns.zip", mime="application/zip", on_click="ignore",
+                key=f"return_{editor.key}",
+            )
+        if st.button("Continue editing", key=f"edit_{editor.key}"):
+            editor.prepared = False
+            st.rerun()
+        return
+    output = editor.sheet.export()
+    for check in editor.sheet.checks:
+        missing = check.observation.missing()
+        state = f"{len(missing)} fields missing" if missing else "Awaiting review"
+        st.text(f"{check.criterion_id} · {state}")
+    lease = Event()
+    st.session_state["observation_download"] = lease
+    st.download_button(
+        "Download return file",
+        _leased_download(lambda: output, lease, "The draft changed. Prepare the file again."),
+        file_name="verification-return.json", mime="application/json", on_click="ignore",
+        key=f"return_{editor.key}",
+    )
+    if st.button("Continue editing", key=f"edit_{editor.key}"):
+        editor.prepared = editor.reviewing = False
+        st.rerun()
+    reviewer = st.session_state.get("decision_reviewer", "Local reviewer")
+    if editor.matches(bundle, reviewer):
+        if st.button("Review these observations", key=f"review_{editor.key}"):
+            editor.reviewing = True
+            st.session_state["show_verification_session"] = True
+        if editor.reviewing:
+            st.markdown("[Inspect the returned checks](#decision-progress)")
+    else:
+        st.caption(
+            "Return the file in the matching saved review using the same decision reviewer. "
+            "You can also reopen it here to finish missing fields."
+        )
+
+
+def render_session_capture(bundle: ReviewBundle | None) -> None:
+    editor = st.session_state.get("observation_editor")
+    if editor is None:
+        _open_file()
+        return
+    with st.container(border=True):
+        st.markdown("### Offline observations")
+        context = editor.sheet.context
+        st.text(
+            f"{context.repository} #{context.pr_number} · Revision {context.revision}\n"
+            f"Review {context.review_id} · Commit {context.head_sha}"
+        )
+        st.caption(
+            "This worksheet is separate from the active review. Changes stay in this session "
+            "until you download them. No check is run or decision recorded."
+        )
+        if editor.editable:
+            st.caption(
+                "Resumed worksheet. Navigation skips completed entries. The private return "
+                "keeps their observations unchanged. Only matching open checks are included."
+            )
+        reports = _select_reports(editor)
+        _report_context(editor, reports)
+        if editor.prepared:
+            _preview(editor, bundle)
+        else:
+            _edit(editor, reports.summary if reports else None)
+        if st.checkbox(
+            "Discard this worksheet and its edits", key=f"discard_{editor.key}",
+        ) and st.button("Close worksheet", key=f"close_{editor.key}"):
+            del st.session_state["observation_editor"]
+            st.rerun()

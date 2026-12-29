@@ -38,6 +38,7 @@ from apps.web.ci_source import (
     wording_groups,
 )
 from apps.web.deferred_exports import ExportRenderer, deferred_ci_export
+from apps.web.report_candidates import render_scan
 from scopeproof_core.github.discovery import AttemptPreview
 from scopeproof_core.importers.ci_artifact import (
     MAX_CI_ARTIFACT_BYTES,
@@ -75,6 +76,7 @@ from scopeproof_core.reviews.ci_preparation import (
     prepare_ci_inputs,
     read_junit_job_summary,
     review_mapping_reuse,
+    saved_parallel_jobs,
 )
 from scopeproof_core.reviews.ci_status import (
     CI_STATUS_LABELS,
@@ -90,6 +92,7 @@ from scopeproof_core.reviews.ci_status import (
 )
 from scopeproof_core.reviews.junit_suggestions import review_suggestions
 from scopeproof_core.schemas.models import Review, ReviewBundle
+from scopeproof_core.verification.report_candidates import scan_reports
 
 _EXPIRED = "Prepared results expired. Confirm the current files and mappings again."
 
@@ -110,10 +113,13 @@ class ArchiveReview:
     summary_artifacts: list[tuple[str, int, str, str]] = field(default_factory=list)
     xml_checks: set[str] = field(default_factory=set)
     historical: bool = False
+    saved_job_ids: frozenset[str] = frozenset()
+    recovery_manifest: CIStatusManifest | None = field(default=None, repr=False)
+    recovery_job: int | None = None
 
     def conflicts_with_skip(self, run: CIStatusRun) -> bool:
         """Only a fresh inspection of this exact source can dispute a new execution claim."""
-        if self.historical or self.preview is None or not self.preview.attempt.was_skipped:
+        if self.historical or self.preview is None:
             return False
         inspected = self.preview.attempt
         citation = github_actions_identity(
@@ -124,6 +130,11 @@ class ArchiveReview:
             and citation[0].casefold() == inspected.repository.full_name.casefold()
             and citation[1:] == (str(inspected.id), inspected.run_attempt)
             and run.head_sha == inspected.head_sha
+            and (inspected.was_skipped or (
+                self.preview.jobs is not None and numbered_job_id(run) in {
+                    str(job.id) for job in self.preview.jobs.jobs if job.was_skipped
+                }
+            ))
             and any(result != "skipped" for result in run.outcomes.values())
         )
 
@@ -219,9 +230,19 @@ class ArchiveReview:
     @classmethod
     def for_review(
         cls, bundle: ReviewBundle, suffix: str, *, discover: bool,
+        recover: CIStatusManifest | None = None, later: bool = False,
+        parallel_to: tuple[str, int] | None = None,
     ) -> ArchiveReview:
         if discover:
-            return cls(render_ci_discovery(bundle, widget_suffix=suffix))
+            if recover is None:
+                return cls(render_ci_discovery(bundle, widget_suffix=suffix))
+            preview = render_ci_discovery(
+                bundle, widget_suffix=suffix, recover=recover, later=later, parallel_to=parallel_to,
+            )
+            saved = frozenset(
+                job for group in saved_parallel_jobs(recover).values() for job in group
+            )
+            return cls(preview, saved_job_ids=saved, recovery_manifest=recover)
         # No discovery or copying during a draft. Recheck bytes only against the
         # exact public metadata already inspected for these review inputs.
         review = bundle.review
@@ -444,10 +465,16 @@ def read_attempt(
                 raise
             st.error(f"{label} results · {error}")
         else:
+            if archives.recovery_job is not None:
+                inspected = archives.preview.attempt if archives.preview else None
+                if not inspected or github_numbered_job_link(
+                    run.source_url, bundle.review.repository,
+                ) != (str(inspected.id), inspected.run_attempt, str(archives.recovery_job)):
+                    raise ValueError("Choose a report from the selected job, run and attempt.")
             if archives.conflicts_with_skip(run):
                 st.error(
                     f"{label} results · This file reports execution, but GitHub marked the "
-                    "cited attempt as skipped. Check the original job and supply its report "
+                    "cited attempt or job as skipped. Check the original job and supply its report "
                     "and source together. The mappings remain a draft."
                 )
                 return (None, preview, identity) if preview.format == "junit" else None
@@ -479,6 +506,45 @@ def _prepare_opaque(label: str, key: str, identity: str) -> bool:
         help="For original JUnit XML only. Replace names and paths with stable pseudonyms "
              "in memory. Keep the original for checking each case. Use this on every attempt.",
     )
+
+
+def _copy_inspected_source(
+    archives: ArchiveReview, key: str, label: str, preview: AttemptPreview,
+) -> None:
+    run = preview.attempt
+    url = attempt_url(run)
+    if archives.recovery_job is not None:
+        st.session_state.setdefault(f"{key}_run", str(run.id))
+        st.session_state.setdefault(f"{key}_num", run.run_attempt)
+        st.session_state.setdefault(f"{key}_source", f"{url}/job/{archives.recovery_job}")
+        return
+    suffix = ""
+    if preview.jobs:
+        options = {
+            f"{job.id} · {job.name}": job.id for job in preview.jobs.jobs
+            if not job.was_skipped and str(job.id) not in archives.saved_job_ids
+        }
+        if options:
+            selection = st.selectbox(
+                f"Job for {label.lower()} results", list(options), index=None,
+                key=f"{key}_job_choice_{run.id}_{run.run_attempt}_{preview.jobs_checked_at}",
+                on_change=invalidate_note_evidence,
+                help="Choose the actual producing job. Already saved and skipped jobs are omitted.",
+            )
+            if selection is not None:
+                job = options[selection]
+                url += f"/job/{job}"
+                suffix = f" · job {job}"
+    if st.button(
+        f"Copy run {run.id} · attempt {run.run_attempt}{suffix} to {label.lower()} results",
+        key=f"{key}_copy_{run.id}_{run.run_attempt}{suffix}",
+        on_click=invalidate_note_evidence,
+        help="Replace the run ID, attempt number and URL. Re-enter the commit tested by CI.",
+    ):
+        st.session_state.update({
+            f"{key}_run": str(run.id), f"{key}_num": run.run_attempt,
+            f"{key}_source": url, f"{key}_head": "",
+        })
 
 
 def _read_report(
@@ -542,12 +608,33 @@ def _read_report(
                 "Showing only XML files matching the summary. Check which path the job produced. "
                 "Identical files can appear more than once."
             )
+        saved = archives.recovery_manifest
+        if (
+            not lookup and saved and saved.expected_tests and len(archive.members) > 1
+            and st.toggle(
+                f"Find mapped tests in {label.lower()} ZIP", key=f"{selector}_mapped",
+                help="Check report contents locally without selecting a file or importing results.",
+            )
+        ):
+            scan = scan_reports(payload, tuple(saved.expected_tests), review.head_sha, saved)
+            render_scan(
+                scan, focus=next(iter(saved.expected_tests)), key=f"{selector}_requirement",
+                label=f"Requirement to locate in {label.lower()} ZIP",
+            )
         member = st.selectbox(
             f"{label} report in ZIP", archive.members, index=None,
             placeholder="Choose one report for this attempt",
             key=f"{key}_member_{selection_scope}",
             on_change=invalidate_note_evidence,
         )
+        if member is not None:
+            if member not in archive.members:
+                raise ValueError("Please select a report from the current ZIP.")
+            # Keep the choice mounted across digest corrections for this exact
+            # member. Read or prepare it only after the archive check succeeds.
+            identity = sha256(f"{selection_scope}:{member}".encode()).hexdigest()
+            if member.lower().endswith(".xml"):
+                opaque = _prepare_opaque(label, key, identity)
         if expected:
             if not re.fullmatch(r"(?:sha256:)?[a-f0-9]{64}", expected):
                 raise ValueError("Enter 64 hexadecimal digits, optionally prefixed by sha256:.")
@@ -562,12 +649,6 @@ def _read_report(
             _show_archive_matches(archives, label, digest)
             st.info("Select the file produced by this attempt. Other files stay out of the review.")
             return None
-        if member not in archive.members:
-            raise ValueError("Please select a report from the current ZIP.")
-        # Bind source fields and confirmation even for byte-identical members.
-        identity = sha256(f"{selection_scope}:{member}".encode()).hexdigest()
-        if member.lower().endswith(".xml"):
-            opaque = _prepare_opaque(label, key, identity)
         if not opaque:
             payload = read_ci_artifact_member(payload, member)
             fingerprints_panel.text(f"{member} · SHA-256 {sha256(payload).hexdigest()}")
@@ -591,6 +672,13 @@ def _read_report(
             "The report hash covers the prepared XML. Rebuild it from the original to "
             "recheck this run. Pseudonyms remain linkable across reports."
         )
+        with st.expander(f"{label} JUnit preparation receipt"):
+            st.caption(
+                "Copy this JSON and keep it locally with the original XML or ZIP. Paste it "
+                "under Use JUnit preparation receipt to recheck the files. The hashes "
+                "cannot establish which job ran or which commit it tested."
+            )
+            st.code(fingerprints.model_dump_json(indent=2), language="json", wrap_lines=True)
     if preview.format == "constructed":
         st.caption("Constructed walkthrough data. The run link is illustrative.")
     if preview.format != "junit":
@@ -701,18 +789,8 @@ def _read_report(
             "Copying the inspected attempt is unavailable because a matching ZIP name "
             "points elsewhere. Inspect the intended attempt or enter its source manually."
         )
-    elif inspected is not None and inspected.run_attempt <= 999999 and st.button(
-        f"Copy run {inspected.id} · attempt {inspected.run_attempt} to {label.lower()} results",
-        key=f"{key}_copy_{inspected.id}_{inspected.run_attempt}",
-        on_click=invalidate_note_evidence,
-        help="Replace the run ID, attempt number and URL. Re-enter the commit tested by CI.",
-    ):
-        st.session_state.update({
-            f"{key}_run": str(inspected.id),
-            f"{key}_num": inspected.run_attempt,
-            f"{key}_source": attempt_url(inspected),
-            f"{key}_head": "",
-        })
+    elif inspection and inspected is not None and inspected.run_attempt <= 999999:
+        _copy_inspected_source(archives, key, label, inspection)
     source = st.text_input(
         f"{label} HTTPS attempt URL", key=f"{key}_source",
         on_change=invalidate_note_evidence,
@@ -1345,7 +1423,10 @@ def render_mapping_results(
     for index, attempt in enumerate(attempts):
         if attempt.format != "junit":
             continue
-        label = "Rerun" if rerun_only else _attempt_label(index)
+        if rerun_only:
+            label = "Rerun" if len(attempts) == 1 else f"Report {index + 1}"
+        else:
+            label = _attempt_label(index)
         for number, test in enumerate(attempt.outcomes, 1):
             if is_opaque_junit_id(test):
                 positions.setdefault(test, []).append(f"{label} #{number}")

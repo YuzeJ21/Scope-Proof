@@ -430,10 +430,23 @@ class JsonReviewStore:
         validated_id = self._validate_review_id(review_id)
         with self._mutation_lock(validated_id):
             current = self.load(validated_id)
-            updated = validated_review_state(transition(current))
-            if updated.review.review_id != current.review.review_id:
-                raise ValueError("review mutation cannot change the record identity")
-            return updated, self._save_unlocked(updated)
+            return self._commit_mutation(validated_id, transition(current))
+
+    def mutate_with_baseline(
+        self, review_id: str, baseline_id: str,
+        transition: Callable[[ReviewState, ReviewState], ReviewState],
+    ) -> tuple[ReviewState, Path]:
+        """Read both snapshots under ordered locks and replace only the target."""
+        if review_id == baseline_id:
+            raise ValueError("choose a distinct baseline review")
+        with self.locked_load_many((review_id, baseline_id)) as (current, baseline):
+            return self._commit_mutation(review_id, transition(current, baseline))
+
+    def _commit_mutation(self, review_id: str, proposed: ReviewState) -> tuple[ReviewState, Path]:
+        updated = validated_review_state(proposed)
+        if updated.review.review_id != review_id:
+            raise ValueError("review mutation cannot change the record identity")
+        return updated, self._save_unlocked(updated)
 
     @staticmethod
     def _review_payload_needs_ci_gate_migration(review_payload: object) -> bool:

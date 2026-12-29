@@ -53,6 +53,116 @@ def test_search_is_literal_casefolded_and_preserves_exact_source(tmp_path, query
     assert before == (state.model_dump_json(), snapshot.model_dump_json())
 
 
+def alternate_name_sources():
+    from tests.reviews.test_related_source import changed, review
+
+    return review(
+        "Prevent duplicate charges on retry. Deny expired cards.",
+        changed("src/check.py", "PRIVATE_SOURCE = 1", "lookup(idempotencyKey)"),
+        changed("tests/test_check.py", "def test_idempotency_key():", "    assert stub()"),
+        changed("docs/usage.md", "idempotency-key"),
+    )
+
+
+def test_alternate_names_require_original_wording_and_explicit_searchable_terms():
+    import json
+
+    from scopeproof_core.reviews.reference_terms import NameRequest, compare_spellings
+    from scopeproof_core.reviews.related_source import find_related_source
+
+    state, snapshot = alternate_name_sources()
+    before = state.model_dump_json(), snapshot.model_dump_json()
+    assert not find_related_source(state, snapshot, "AC-01").suggestions
+    request = NameRequest.for_review(state, "AC-01", "Private reviewer", "sources")
+    prompt = request.prompt()
+    assert "Prevent duplicate charges" in prompt
+    for word in ("PRIVATE_SOURCE", "Private reviewer", "src/check", state.review.head_sha):
+        assert word not in prompt
+    idea = {"quote": "Prevent duplicate charges on retry.", "term": "idempotency_key"}
+    answer = json.dumps({"context": request.context, "names": [idea]})
+    for invalid in (
+        answer.replace("duplicate charges", "unseen words"),
+        answer.replace("Prevent duplicate charges on retry.", "duplicate charges"),
+        answer.replace("idempotency_key", "../idempotency_key"),
+        answer.replace("idempotency_key", "x.*"), answer.replace("idempotency_key", "abc()"),
+        answer.replace('"term":', '"term":"one", "term":'),
+        json.dumps({"context": request.context, "names": [idea, idea]}),
+        json.dumps({"context": request.context, "names": [dict(idea, decision="pass")]}),
+        answer + " " * 8192,
+    ):
+        with pytest.raises(ValueError):
+            request.read(invalid)
+    for who, context in (("Other", "sources"), ("Private reviewer", "changed")):
+        with pytest.raises(ValueError):
+            NameRequest.for_review(state, "AC-01", who, context).read(answer)
+    name, = request.read(answer)
+    counts = compare_spellings(state, snapshot, name.term)
+    assert [(r.spelling, r.implementation, r.tests, r.other) for r in counts] == [
+        ("idempotency_key", 0, 1, 0), ("idempotencyKey", 1, 0, 0),
+        ("idempotency-key", 0, 0, 1), ("idempotency key", 0, 0, 0),
+    ]
+    with pytest.raises(ValueError):
+        compare_spellings(state, snapshot.model_copy(update={"head_sha": "wrong"}), name.term)
+    assert before == (state.model_dump_json(), snapshot.model_dump_json())
+
+
+def test_across_files_only_counts_eligible_lines_at_the_current_head():
+    from scopeproof_core.schemas.models import RetrievedFile
+    from tests.reviews.test_related_source import changed
+
+    state, snapshot = source_state([
+        changed("tests/test_ci.py", "assert parse('[a].*')"),
+        changed("src/hidden.py", "parse('[a].*')").model_copy(update={"truncated": True}),
+        changed("src/other.py", "parse('abc')"),
+    ])
+    unchanged = [
+        RetrievedFile(path="src/helpers.py", commit_sha=snapshot.head_sha,
+                      retrieval_reason="Fixture", content="\nfound = '[A].*'\n"),
+        RetrievedFile(path="src/stale.py", commit_sha="b" * 40,
+                      retrieval_reason="Fixture", content="stale = '[a].*'"),
+    ]
+    search = references.search_loaded_references
+    results = search(state, snapshot, "AC-01", "[a].*", unchanged_files=unchanged)
+    assert [(m.source.file_path, m.match_count) for m in results if m.match_count] == [
+        ("tests/test_ci.py", 1), ("src/helpers.py", 1),
+    ]
+    assert results[-1].first_uncited_line == 2
+    assert all("found =" not in m.model_dump_json() for m in results)
+    for bad in ("", "x" * 201, True):
+        with pytest.raises(ValueError):
+            search(state, snapshot, "AC-01", bad)
+    with pytest.raises(ValueError):
+        search(state, snapshot, "AC-99", "match")
+    with pytest.raises(ValueError):
+        search(state, snapshot.model_copy(update={"head_sha": "a" * 40}), "AC-01", "match")
+
+
+def citation_fixture():
+    from tests.reviews.test_related_source import changed, review
+
+    return review(
+        "Call charge_invoice for each payment",
+        changed("src/charge.py", *["charge_invoice(payment)"] * 8, *["padding()"] * 99,
+                "return charge_invoice(customer)"),
+        changed("tests/test_payment.py", "assert charge_invoice(payment)"),
+    )
+
+
+def test_across_files_separates_automatic_citations_and_unseen_context():
+    state, snapshot = citation_fixture()
+    before = state.model_dump_json()
+    code, test = references.search_loaded_references(state, snapshot, "AC-01", "CHARGE_INVOICE")
+    assert code.match_count == 9 and test.match_count == 1
+    assert test.kind.value == "test" and code.kind.value == "implementation"
+    ids = state.bundle.findings[0].evidence_ids
+    cited = {e.line_start for e in state.bundle.evidence
+             if e.file_path == "src/charge.py" and e.evidence_id in ids}
+    expected = sorted({*range(1, 9), 108} - cited)
+    assert code.uncited_count == len(expected) and code.first_uncited_line == expected[0]
+    assert code.uncited_page == (expected[0] - 1) // 100
+    assert before == state.model_dump_json()
+
+
 def test_search_reaches_later_source_without_global_cutoff_and_pages_matches():
     state, snapshot = source_state([ChangedFile(
         path="src/search.py", status="modified", lines=[

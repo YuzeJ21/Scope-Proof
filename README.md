@@ -1012,6 +1012,13 @@ decision, cites evidence or changes a gate. See the
 
 ### Find source references by content
 
+Use **Search across loaded files** when you know a symbol, test name or other
+literal text but have no file path. The picker identifies matching files by
+source type and counts lines outside the current requirement's automatic
+citations. Inspect all matches in one file or jump to the page containing
+its first uncited match. A match may be in a comment. No line is selected
+for you. Test definitions alone cannot verify execution.
+
 In **Select a source reference**, explicitly choose a loaded **Reference source**, then use
 **Find text in this file (literal, case-insensitive)**. Search covers all eligible already-ingested
 lines in that file, including later pages beyond the legacy global first 1,000. Empty text browses

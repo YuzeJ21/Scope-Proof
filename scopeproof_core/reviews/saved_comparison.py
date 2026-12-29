@@ -206,6 +206,15 @@ def _locked_saved_selection(
 
 
 @contextmanager
+def locked_saved_current(
+    store: JsonReviewStore, selection: SavedComparisonSelection,
+) -> Iterator[ReviewState]:
+    """Hold both records stable for a current-only export planned from a comparison."""
+    with _locked_saved_selection(store, selection) as (current, _, _):
+        yield current
+
+
+@contextmanager
 def locked_saved_comparison(
     store: JsonReviewStore, selection: SavedComparisonSelection,
 ) -> Iterator[ReviewComparison]:
@@ -215,12 +224,21 @@ def locked_saved_comparison(
 
 
 @contextmanager
+def locked_saved_definitions(
+    store: JsonReviewStore, selection: SavedComparisonSelection,
+) -> Iterator[tuple[RecordedCriteriaDiff, ReviewBundle]]:
+    """Keep the selected earlier analysis bound to the displayed requirements."""
+    with _locked_saved_selection(store, selection) as (current, baseline, index):
+        yield _compare_requirements(current, baseline, index), _baseline_bundle(baseline, index)
+
+
+@contextmanager
 def locked_saved_requirements_comparison(
     store: JsonReviewStore, selection: SavedComparisonSelection,
 ) -> Iterator[RecordedCriteriaDiff]:
     """Hold both saved records stable while inspecting recorded requirements."""
-    with _locked_saved_selection(store, selection) as (current, baseline, index):
-        yield _compare_requirements(current, baseline, index)
+    with locked_saved_definitions(store, selection) as (diff, _):
+        yield diff
 
 
 @contextmanager

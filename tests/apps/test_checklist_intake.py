@@ -76,6 +76,75 @@ def test_preview_marks_crossed_out_words_and_tracks_explicit_scope_edits():
     assert app.session_state["source_text"] == ticket and not app.session_state["resolutions"]
 
 
+def test_reviewer_can_include_an_outside_rule_and_source_changes_retire_selection():
+    from tests.criteria.test_checklist_scope import SOURCE
+
+    app = new_app()
+    app.text_area(key="requirements_input").set_value(SOURCE).run()
+    app.toggle(key="checklist_mode").set_value(True).run()
+
+    def picker():
+        assert not app.exception
+        return next(m for m in app.multiselect if m.label == "Include other source lines")
+
+    assert not picker().value
+    picker().set_value([9, 2]).run()
+    assert not app.session_state["criteria"]
+    assert any("L9 · AC-03   Never include secret rows." in t.value for t in app.code)
+    before = next(b.key for b in app.button if b.label == "Prepare listed criteria")
+    changed = SOURCE.replace("secret rows", "restricted rows")
+    app.text_area(key="requirements_input").set_value(changed).run()
+    assert not picker().value and before not in {b.key for b in app.button}
+    picker().set_value([9]).run()
+    next(b for b in app.button if b.label == "Prepare listed criteria").click().run()
+    assert not app.exception
+    assert [(c.source_span, c.text) for c in app.session_state["criteria"]] == [
+        ("L7", "Export matching records."), ("L9", "Never include restricted rows."),
+    ]
+    assert not app.session_state["criteria_confirmed"] and app.button(key="run_analysis").disabled
+    assert any("Additional source · L9" in t.value for t in app.caption)
+    app.text_input(key="criteria_source_reference").set_value("https://example.org/ticket/42")
+    app.text_input(key="criteria_source_confirmer").set_value("Fixture reviewer").run()
+    app.button(key="confirm_criteria").click().run()
+    assert not app.exception and app.session_state["criteria_confirmed"]
+    assert app.session_state["source_text"] == changed and not app.session_state["resolutions"]
+
+
+def test_compare_omissions_keeps_original_scope_and_requires_selection():
+    import json
+
+    from tests.criteria.test_scope_questions import TICKET as ticket
+
+    app = new_app()
+    app.text_area(key="requirements_input").set_value(ticket).run()
+    app.toggle(key="checklist_mode").set_value(True).run()
+
+    def widget(items, label):
+        return next(item for item in items if item.label == label)
+
+    widget(app.toggle, "Check for overlooked requirements").set_value(True).run()
+    assert not app.exception and not widget(app.multiselect, "Include other source lines").value
+    assert any("24 hours" in t.value and "AC-01" in t.value for t in app.code)
+    widget(app.multiselect, "Lines for a local assistant").set_value([15]).run()
+    prompt = next(c.value for c in app.code if "suggestions" in c.value)
+    assert "secret rows" not in prompt
+    reply = json.dumps({
+        "context": json.loads(prompt.splitlines()[-1])["context"],
+        "suggestions": [{"position": 1, "focus": "limit"}],
+    })
+    widget(app.text_area, "Local scope reply").set_value(reply).run()
+    assert not app.exception and not widget(app.multiselect, "Include other source lines").value
+    assert not app.session_state["criteria"] and app.button(key="run_analysis").disabled
+    widget(app.button, "Include L15 from the comparison").click().run()
+    assert not app.exception and widget(app.multiselect, "Include other source lines").value == [15]
+    assert not app.session_state["criteria_confirmed"]
+    app.text_area(key="requirements_input").set_value(ticket.replace("24", "48")).run()
+    assert not widget(app.multiselect, "Include other source lines").value
+    assert not any(t.value == reply for t in app.text_area)
+    widget(app.button, "Prepare listed criteria").click().run()
+    assert len(app.session_state["criteria"]) == 2 and app.button(key="run_analysis").disabled
+
+
 def test_editor_quotes_only_matched_checklist_lines_from_the_prepared_text():
     app = new_app()
     app.text_area(key="requirements_input").set_value(TICKET).run()

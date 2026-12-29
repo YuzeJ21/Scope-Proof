@@ -14,6 +14,7 @@ from scopeproof_core.importers.ci_attempt import (
     SYMBOLIC_LIMIT,
     JUnitOperators,
     JUnitVariant,
+    ParsedCIAttempt,
     is_opaque_junit_id,
     junit_display_label,
 )
@@ -664,6 +665,28 @@ class AssignedNameCaution:
     criterion_id: str
     words: tuple[str, ...]
     reason: str
+
+
+def matching_titles(attempt: ParsedCIAttempt, words: list[str]) -> set[str]:
+    """Find adjacent complete title tokens. Ignore result, suite, class and parameters."""
+    expected = _NAME_PARTS.findall("_".join(words))
+    if not expected:
+        return set()
+    found = set()
+    for test in attempt.junit_name_sha256.keys() - attempt.junit_uncertain_parameters:
+        match = _JUNIT_ID.fullmatch(test)
+        if not match or is_opaque_junit_id(test) or test not in attempt.junit_title_lengths:
+            continue
+        parts = _case_parts(
+            match[1], attempt.junit_variants.get(test), attempt.junit_title_lengths[test],
+            attempt.junit_title_operators.get(test, ()),
+        )
+        if not parts:
+            continue
+        tokens = [word.lower() for word in _NAME_PARTS.findall(parts[1])]
+        if any(tokens[i:i + len(expected)] == expected for i in range(len(tokens))):
+            found.add(test)
+    return found
 
 
 def _display_ids(tests: frozenset[str]) -> dict[str, tuple[str, ...]]:

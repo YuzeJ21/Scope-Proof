@@ -7,6 +7,7 @@ import re
 import tokenize
 from collections.abc import Iterator
 from dataclasses import dataclass
+from hashlib import sha256
 from io import StringIO
 from itertools import groupby
 from pathlib import PurePosixPath
@@ -357,6 +358,11 @@ def _spelling_identifiers(code: str, file: PurePosixPath, kind: EvidenceType) ->
         if not file.name.startswith((".", "_")) and (function := _GO_FUNCTION.match(code)):
             yield function[1]
         return
+    if kind is EvidenceType.TEST and file.name.endswith("_test.go"):
+        if file.name.startswith((".", "_")):
+            return
+        for call in _GO_EXPORTED_CALL.finditer(code):
+            yield call[1]
     if (
         kind is EvidenceType.IMPLEMENTATION and suffix == ".py"
         and (declaration := _PYTHON_CLASS.match(code))
@@ -426,7 +432,7 @@ def _keyword_gaps(
         if kind is EvidenceType.TEST:
             if item.file_path.casefold().endswith(_SCRIPT_SUFFIXES):
                 body, _, _ = _script_references(code)
-            elif _test_marker_line(item.file_path, item.excerpt):
+            elif _test_marker_line(item.file_path, item.excerpt, _preceding_go_code(item)):
                 body = ""
         if body == item.excerpt or wanted.intersection(_line_terms(body)):
             return AutomaticLineGaps()
@@ -611,7 +617,7 @@ def automatic_test_gaps(
                     references = {token.casefold() for token in _WORD.findall(body)}
                     declarations.update(names - references)
                     names = references
-            elif _test_marker_line(item.file_path, item.excerpt):
+            elif _test_marker_line(item.file_path, item.excerpt, _preceding_go_code(item)):
                 # Skip conditions and reasons can mention the target without checking it.
                 declarations.update(names)
                 names = set()
@@ -751,7 +757,7 @@ def _script_call_name(match: re.Match[str]) -> str:
 
 
 def script_test_registration(
-    item: EvidenceItem | ReviewerSelectedReference,
+    item: EvidenceItem | ReviewerSelectedReference | SelectableReferenceLine,
 ) -> tuple[str, str] | None:
     """Return the static case title and visible call, without interpreting script code."""
     if not item.file_path.endswith(_SCRIPT_SUFFIXES):
@@ -772,14 +778,20 @@ _GO_FUNCTION = re.compile(
     r"([A-Za-z][A-Za-z0-9]*)[ \t]*\([^(){};\r\n]{0,256}\)[ \t]*"
     r"(?:\([^(){};\r\n]{1,128}\)|\*?[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)?[ \t]*\{"
 )
+# A selector or expression prefix keeps exported-name hints away from
+# function headers and bare interface signatures in Go test files.
+_GO_EXPORTED_CALL = re.compile(
+    r"(?:(?<=[\w)\]])\.|(?<=[(,=!])|&&|\|\||\b(?:if|return)\b)"
+    r"[ \t]*([A-Z][A-Za-z0-9]*)[ \t]*(?=\()"
+)
 # Only simple, single-line top-level test declarations. Subtests have separate names.
 _GO_TEST = re.compile(
     r"\s*func\s+(Test[A-Z0-9_][a-zA-Z0-9_]*)\s*\(\s*(?:(?P<receiver>[a-zA-Z_]\w*)\s*)?"
     r"\*testing\.T\s*\)\s*\{"
 )
 _GO_SKIP_CALL = re.compile(
-    r"\s*(?:(?:func\s+Test\w*\s*\(\s*t\s+\*testing\.T\s*\)|"
-    r"if\s+testing\.Short\(\))\s*\{\s*)?t\s*\.\s*(SkipNow|Skipf|Skip)\s*\("
+    r"\s*(?:if\s+testing\.Short\(\)\s*\{\s*)?"
+    r"([a-zA-Z_]\w*)\s*\.\s*(SkipNow|Skipf|Skip)\s*\("
 )
 
 
@@ -790,12 +802,42 @@ def _go_test_name(path: str, line: str) -> str | None:
     return match[1] if match else None
 
 
-def _go_skip_line(path: str, line: str) -> str | None:
-    """Recognize a visible call on a conventional test receiver, never its arguments."""
-    if not path.endswith("_test.go") or line.splitlines() != [line]:
+def _go_skip_call(code: str, receiver: str | None) -> str | None:
+    match = _GO_SKIP_CALL.match(code)
+    if not match or receiver == "_" or match[1] != receiver:
         return None
-    match = _GO_SKIP_CALL.match(_candidate_code(path, line))
-    return f"t.{match[1]}" if match else None
+    # Keep custom identifiers and arguments out of the warning.
+    label = "t" if receiver == "t" else "testing.T"
+    return f"{label}.{match[2]}"
+
+
+def _preceding_go_code(item: EvidenceItem | ReviewerSelectedReference) -> str:
+    """Read only a unique, adjacent line from the citation's saved context."""
+    if (
+        not isinstance(item, EvidenceItem) or not item.file_path.endswith("_test.go")
+        or "Skip" not in item.excerpt or item.line_start < 2
+        or item.line_start != item.line_end or not item.context_excerpt
+    ):
+        return ""
+    lines = item.context_excerpt.split("\n")
+    if (
+        len(lines) not in (2, 3) or lines[1].strip() != item.excerpt
+        or sum(line.strip() == item.excerpt for line in lines) != 1
+    ):
+        return ""
+    return _candidate_code(item.file_path, lines[0])
+
+
+def _go_skip_line(path: str, line: str, preceding: str = "") -> str | None:
+    """Trust a custom receiver only when the matching test header is visible."""
+    if not path.endswith("_test.go") or "Skip" not in line or line.splitlines() != [line]:
+        return None
+    code = _candidate_code(path, line)
+    if header := _GO_TEST.match(code):
+        return _go_skip_call(code[header.end():], header["receiver"])
+    if preceding and (header := _GO_TEST.fullmatch(preceding.rstrip())):
+        return _go_skip_call(code, header["receiver"])
+    return _go_skip_call(code, "t")
 
 
 def _go_skip_after_header(item: EvidenceItem) -> str | None:
@@ -803,7 +845,7 @@ def _go_skip_after_header(item: EvidenceItem) -> str | None:
     if not item.file_path.endswith("_test.go") or not item.context_excerpt:
         return None
     header = _GO_TEST.fullmatch(_candidate_code(item.file_path, item.excerpt).rstrip())
-    if not header or header["receiver"] != "t":
+    if not header or not header["receiver"]:
         return None
     lines = item.context_excerpt.split("\n")
     if (
@@ -812,14 +854,15 @@ def _go_skip_after_header(item: EvidenceItem) -> str | None:
         or sum(line.strip() == item.excerpt for line in lines) != 1
     ):
         return None
-    following = lines[-1].lstrip()
-    if not following.startswith(("t", "if ")):
-        return None
-    return _go_skip_line(item.file_path, following)
+    following = _candidate_code(item.file_path, lines[-1])
+    return _go_skip_call(following, header["receiver"])
 
 
-def _test_marker_line(path: str, line: str) -> str | None:
-    return _go_skip_line(path, line) or _python_marker_line(path, line) or _pytest_call(path, line)
+def _test_marker_line(path: str, line: str, preceding_go: str = "") -> str | None:
+    return (
+        _go_skip_line(path, line, preceding_go)
+        or _python_marker_line(path, line) or _pytest_call(path, line)
+    )
 
 
 def saved_test_cautions(item: EvidenceItem | ReviewerSelectedReference) -> tuple[str, ...]:
@@ -828,7 +871,7 @@ def saved_test_cautions(item: EvidenceItem | ReviewerSelectedReference) -> tuple
         return ()
     if isinstance(item, EvidenceItem) and item.line_start != item.line_end:
         return ()
-    call = _go_skip_line(item.file_path, item.excerpt)
+    call = _go_skip_line(item.file_path, item.excerpt, _preceding_go_code(item))
     if not call and isinstance(item, EvidenceItem):
         call = _go_skip_after_header(item)
     if call:
@@ -892,6 +935,196 @@ def saved_test_cautions(item: EvidenceItem | ReviewerSelectedReference) -> tuple
             "original report. Source alone cannot tell whether it ran."
         )
     return tuple(warnings)
+
+
+@dataclass(frozen=True)
+class LoadedTestLocations:
+    """Bounded reading leads. Identical names do not identify a test execution."""
+
+    count: int
+    locations: tuple[SelectableReferenceLine, ...]
+    function_only: bool
+
+
+def find_loaded_tests(
+    state: ReviewState, snapshot: PullRequestSnapshot, title_sha256: str, *,
+    python_function: str | None = None, unchanged_files: list[RetrievedFile] | None = None,
+) -> LoadedTestLocations:
+    """Check original title digests only. Never guess from normalized CI identifiers."""
+    if not re.fullmatch(r"[a-f0-9]{64}", title_sha256) or (
+        python_function is not None and not re.fullmatch(r"[a-f0-9]{64}", python_function)
+    ):
+        raise ValueError("Use an original JUnit title fingerprint.")
+    exact: list[SelectableReferenceLine] = []
+    fallback: list[SelectableReferenceLine] = []
+    exact_count = fallback_count = 0
+    eligible = _eligible_reference_lines(state, snapshot, unchanged_files)
+    for (_, path), lines in groupby(eligible, key=lambda line: (line.source_scope, line.file_path)):
+        file = PurePosixPath(path)
+        suffix = file.suffix.casefold()
+        if not _supports_lookup(path, suffix) or _support_path(file):
+            continue
+        closing = ""
+        previous = 0
+        for line in lines:
+            if line.evidence_type != EvidenceType.TEST:
+                continue
+            inside = closing if line.line_number == previous + 1 else ""
+            _, _, closing = _lookup_code(line.excerpt, suffix, inside)
+            previous = line.line_number
+            if inside:
+                continue
+            if suffix == ".py" and (match := _PYTHON_TEST.match(line.excerpt)):
+                name = match["name"]
+            elif go := _go_test_name(path, line.excerpt):
+                name = go
+            elif registration := script_test_registration(line):
+                name = registration[0]
+            else:
+                continue
+            digest = sha256(name.encode()).hexdigest()
+            if digest == title_sha256:
+                exact_count += 1
+                if len(exact) < 20:
+                    exact.append(line)
+            elif suffix == ".py" and digest == python_function:
+                fallback_count += 1
+                if len(fallback) < 20:
+                    fallback.append(line)
+    return LoadedTestLocations(
+        exact_count or fallback_count, tuple(exact or fallback), bool(fallback and not exact),
+    )
+
+
+def source_location_context(
+    state: ReviewState, snapshot: PullRequestSnapshot, location: SelectableReferenceLine,
+    *, unchanged_files: list[RetrievedFile] | None = None,
+) -> tuple[SelectableReferenceLine, ...]:
+    """Retain actual line numbers. Gaps can include omitted source or other cases."""
+    nearby = tuple(
+        row for row in _eligible_reference_lines(
+            state, snapshot, unchanged_files, source=(location.source_scope, location.file_path),
+        ) if -3 <= row.line_number - location.line_number <= 10
+    )
+    if location not in nearby:
+        raise ValueError("This source location is no longer available.")
+    return nearby
+
+
+def test_location_context(
+    state: ReviewState, snapshot: PullRequestSnapshot, location: SelectableReferenceLine,
+    *, unchanged_files: list[RetrievedFile] | None = None,
+) -> tuple[SelectableReferenceLine, ...]:
+    if location.evidence_type != EvidenceType.TEST:
+        raise ValueError("This test location is no longer available.")
+    return source_location_context(state, snapshot, location, unchanged_files=unchanged_files)
+
+
+@dataclass(frozen=True)
+class CallTarget:
+    name: str
+    lines: tuple[int, ...]
+    declaration: SelectableReferenceLine
+
+
+@dataclass(frozen=True)
+class NearbyDeclarations:
+    count: int
+    matches: tuple[CallTarget, ...]
+
+
+_NEARBY_CALL = re.compile(
+    rf"(?<![\w$])([a-zA-Z_]\w*)[ \t]*(?:\?\.)?(?:{_TYPE_ARGUMENTS})?\("
+)
+
+
+def _calls_after_test(
+    test: SelectableReferenceLine, nearby: tuple[SelectableReferenceLine, ...], suffix: str,
+) -> dict[str, list[int]]:
+    """Bound the search to visible, contiguous lines. Never assume real call resolution."""
+    calls: dict[str, list[int]] = {}
+    closing = ""
+    previous = test.line_number - 1
+    indent = len(test.excerpt) - len(test.excerpt.lstrip())
+    for row in nearby:
+        if row.line_number < test.line_number:
+            continue
+        if row.line_number != previous + 1:
+            break
+        previous = row.line_number
+        _, code, closing = _lookup_code(row.excerpt, suffix, closing)
+        if not code.strip():
+            continue
+        if row == test:
+            if suffix == ".py":
+                code = code.partition(":")[2]
+            elif suffix == ".go":
+                code = code.partition("{")[2]
+            elif match := _SCRIPT_CALL.match(code):
+                code = code[match.end():]
+        elif (
+            (suffix == ".py" and len(code) - len(code.lstrip()) <= indent)
+            or (suffix == ".go" and (_GO_TEST.match(code) or code.startswith("}")))
+            or (suffix in _SCRIPT_SUFFIXES and _SCRIPT_CALL.match(code))
+        ):
+            break
+        for match in _NEARBY_CALL.finditer(code):
+            name = match[1]
+            if name in {"if", "for", "while", "switch", "return", "assert", "function"}:
+                continue
+            lines = calls.setdefault(name, [])
+            if not lines or lines[-1] != previous:
+                lines.append(previous)
+    return calls
+
+
+def _definition_name(file: PurePosixPath, code: str) -> str | None:
+    suffix = file.suffix.casefold()
+    if suffix == ".py":
+        match = _DECLARATION.match(code)
+    elif suffix == ".go":
+        match = None if file.name.startswith((".", "_")) else _GO_FUNCTION.match(code)
+    else:
+        match = (
+            _SCRIPT_FUNCTION.match(code) or _SCRIPT_FUNCTION_BINDING.match(code)
+            or _SCRIPT_CLASS.match(code)
+        )
+    return match[1] if match else None
+
+
+def nearby_declarations(
+    state: ReviewState, snapshot: PullRequestSnapshot, test: SelectableReferenceLine,
+    *, unchanged_files: list[RetrievedFile] | None = None,
+) -> NearbyDeclarations:
+    """Same-spelling declarations only. Exclude test, support and non-source files."""
+    suffix = PurePosixPath(test.file_path).suffix.casefold()
+    if not _supports_lookup(test.file_path, suffix):
+        raise ValueError("Choose a loaded test declaration.")
+    nearby = test_location_context(state, snapshot, test, unchanged_files=unchanged_files)
+    calls = _calls_after_test(test, nearby, suffix)
+    if not calls:
+        return NearbyDeclarations(0, ())
+    suffixes = _SCRIPT_SUFFIXES if suffix in _SCRIPT_SUFFIXES else (suffix,)
+    count, matches = 0, []
+    eligible = _eligible_reference_lines(state, snapshot, unchanged_files)
+    for (_, path), lines in groupby(eligible, key=lambda line: (line.source_scope, line.file_path)):
+        file = PurePosixPath(path)
+        if file.suffix.casefold() not in suffixes or _support_path(file):
+            continue
+        closing = ""
+        previous = 0
+        for line in lines:
+            if line.evidence_type != EvidenceType.IMPLEMENTATION:
+                continue
+            inside = closing if line.line_number == previous + 1 else ""
+            _, code, closing = _lookup_code(line.excerpt, file.suffix.casefold(), inside)
+            previous = line.line_number
+            if inside or not (name := _definition_name(file, code)) or name not in calls:
+                continue
+            count += 1
+            if len(matches) < 20:
+                matches.append(CallTarget(name, tuple(calls[name]), line))
+    return NearbyDeclarations(count, tuple(matches))
 
 
 def cited_test_declarations(bundle: ReviewBundle) -> dict[str, tuple[EvidenceItem, ...]]:
@@ -1033,6 +1266,7 @@ def find_related_source(
         module = wanted & _terms(file.stem)[0]
         declaration: SelectableReferenceLine | None = None
         previous = indent = 0
+        previous_go = ""
         closing = ""
         nearby: set[str] = set()
         for index, line in enumerate(lines):
@@ -1097,10 +1331,12 @@ def find_related_source(
                 or len(raw) - len(text) <= indent
             ):
                 declaration = None
+            preceding_go = previous_go if previous + 1 == number else ""
+            previous_go = raw if suffix == ".go" else ""
             previous = number
             if text.startswith(("#", "//", "/*", "*")):
                 continue
-            if kind is EvidenceType.TEST and _test_marker_line(path, line.excerpt):
+            if kind is EvidenceType.TEST and _test_marker_line(path, line.excerpt, preceding_go):
                 continue
             if (
                 exact and kind is EvidenceType.TEST and test_spelling is None

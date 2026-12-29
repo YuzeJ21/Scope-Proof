@@ -635,6 +635,16 @@ def append_blocker(comparison: CIStatusComparison) -> str | None:
     return None
 
 
+def saved_parallel_jobs(saved: CIStatusManifest) -> dict[tuple[str, int], dict[str, int]]:
+    """Index explicit same-repository job URLs by attempt and one-based saved row."""
+    jobs: dict[tuple[str, int], dict[str, int]] = {}
+    for row, run in enumerate(saved.runs, 1):
+        job = github_numbered_job_link(run.source_url, saved.repository)
+        if job and not source_link_warning(run):
+            jobs.setdefault(job[:2], {})[job[2]] = row
+    return jobs
+
+
 def _gap_position(runs: list[CIStatusRun], incoming: CIStatusRun) -> int:
     """Insert before the next numbered attempt, preserving all saved relative order."""
     _require_direct_source(incoming)
@@ -657,6 +667,8 @@ def _gap_position(runs: list[CIStatusRun], incoming: CIStatusRun) -> int:
 def append_ci_attempt(
     bundle: ReviewBundle, baseline: bytes, rerun: SuppliedAttempt, *,
     expected_tests: dict[str, list[str]], fill_gap: bool = False,
+    parallel_to: tuple[str, int] | None = None,
+    additional_reruns: tuple[SuppliedAttempt, ...] = (),
     baseline_links: MappingAudit | None = None, baseline_reports: ReportFingerprints | None = None,
 ) -> CIPreparation:
     """Extend a saved manifest without retroactively assigning old results to new criteria.
@@ -664,33 +676,72 @@ def append_ci_attempt(
     Refuse incoming suggestions that move saved tests. For new tests, keep the reviewer's
     explicit mapping and flag any departure from the incoming suggestions for confirmation.
     """
-    if not isinstance(baseline, bytes) or not isinstance(rerun, SuppliedAttempt):
-        raise ValueError("Choose a saved manifest and one complete rerun.")
+    if not isinstance(baseline, bytes) or not isinstance(additional_reruns, tuple):
+        raise ValueError("Choose a saved manifest and an ordered selection of reports.")
+    if len(additional_reruns) >= MAX_GUIDED_ATTEMPTS:
+        raise ValueError(f"A comparison can include up to {MAX_GUIDED_ATTEMPTS} reports.")
+    selected_reports = (rerun, *additional_reruns)
+    if any(not isinstance(item, SuppliedAttempt) for item in selected_reports):
+        raise ValueError("Choose a complete supplied attempt for every selected result.")
     saved = load_ci_status_manifest(baseline)
     criterion_ci_statuses(bundle, saved)
     if reason := manifest_append_blocker(bundle, saved):
         raise ValueError(reason)
+    if len(saved.runs) + len(selected_reports) > MAX_GUIDED_ATTEMPTS:
+        raise ValueError(f"A comparison can include up to {MAX_GUIDED_ATTEMPTS} reports.")
     retained = baseline_links.checked_changes(
         saved, sha256(baseline).hexdigest(), {c.criterion_id for c in bundle.criteria},
     ) if baseline_links else ()
-    parsed, incoming = SuppliedAttempt.model_validate(rerun.model_dump()).bind(bundle)
+    bound = [
+        SuppliedAttempt.model_validate(item.model_dump()).bind(bundle)
+        for item in selected_reports
+    ]
+    if len({parsed.format for parsed, _ in bound}) > 1:
+        raise ValueError("Use the same result format for all new reports.")
+    # Check each position against the original history. Two parallel jobs can fill
+    # the same missing attempt. A new report cannot introduce a gap for another.
+    inserts: dict[int, list[CIStatusRun]] = {}
+    if parallel_to is not None:
+        jobs = saved_parallel_jobs(saved)
+        if (
+            fill_gap or not isinstance(parallel_to, tuple) or len(parallel_to) != 2
+            or not isinstance(parallel_to[0], str) or type(parallel_to[1]) is not int
+            or parallel_to not in jobs
+        ):
+            raise ValueError("Choose a saved attempt with an explicit GitHub Actions job link.")
+        # Insert after its last saved sibling. Other runs may be interleaved.
+        after = max(jobs[parallel_to].values())
+    for _, incoming in bound:
+        if parallel_to is not None:
+            job = github_numbered_job_link(incoming.source_url, saved.repository)
+            if not job or job[:2] != parallel_to:
+                raise ValueError("Supply a numbered GitHub job link for the selected attempt.")
+            pos = after
+        else:
+            pos = _gap_position(saved.runs, incoming) if fill_gap else len(saved.runs)
+        inserts.setdefault(pos, []).append(incoming)
     runs = list(saved.runs)
-    position = _gap_position(runs, incoming) if fill_gap else len(runs)
-    runs.insert(position, incoming)
+    for pos in sorted(inserts, reverse=True):
+        runs[pos:pos] = inserts[pos]
     _, job_notes = _check_attempt_history(runs)
 
     prior = _mapping_pairs(saved.expected_tests)
     old_tests = {test for _, test in prior}
-    proposed = _mapping_pairs(parsed.suggested_mappings)
+    suggestions = [parsed.suggested_mappings for parsed, _ in bound]
+    proposed = {pair for mapping in suggestions for pair in _mapping_pairs(mapping)}
     selected = _mapping_pairs(expected_tests)
     if {(cid, test) for cid, test in selected if test in old_tests} != prior:
         raise ValueError("Keep each saved mapping unchanged. Assign only newly declared tests.")
-    if conflicting_assignments(saved.expected_tests, parsed.suggested_mappings):
+    conflicts = conflicting_assignments(saved.expected_tests, *suggestions)
+    if conflicts.keys() & old_tests:
         raise ValueError(
             "The new report conflicts with a saved mapping. Check the requirement links "
             "or prepare a separate comparison if those links changed."
         )
-    required = old_tests | set(incoming.outcomes) | {test for _, test in proposed}
+    if conflicts:
+        raise ValueError("New reports disagree on requirement links. Check their assignments.")
+    reported = {test for _, run in bound for test in run.outcomes}
+    required = old_tests | reported | {test for _, test in proposed}
     mapped = {test for _, test in selected}
     if required - mapped:
         raise ValueError("Map every new test to at least one confirmed requirement.")
@@ -701,19 +752,23 @@ def append_ci_attempt(
     digests = baseline_reports.checked_digests(
         saved, sha256(baseline).hexdigest(), retained,
     ) if baseline_reports else {}
-    digests[incoming.run_id] = parsed.artifact_sha256
     by_id = {row.run_id: row for row in baseline_reports.reports} if baseline_reports else {}
-    by_id[incoming.run_id] = ReportFingerprint(
-        run_id=incoming.run_id, sha256=parsed.artifact_sha256, junit=parsed.format == "junit",
-        zero_assertion_digests=parsed.zero_assertion_digests,
-    )
+    for parsed, incoming in bound:
+        digests[incoming.run_id] = parsed.artifact_sha256
+        by_id[incoming.run_id] = ReportFingerprint(
+            run_id=incoming.run_id, sha256=parsed.artifact_sha256, junit=parsed.format == "junit",
+            zero_assertion_digests=parsed.zero_assertion_digests,
+        )
     reports = tuple(by_id[run.run_id] for run in runs if run.run_id in by_id)
-    warnings = [*parsed.warnings, *job_notes, *identical_report_warnings(digests)]
+    warnings = [warning for parsed, _ in bound for warning in parsed.warnings]
+    warnings.extend(job_notes)
+    warnings.extend(identical_report_warnings(digests))
     if proposed and {pair for pair in proposed if pair[1] not in old_tests} != selected - prior:
         warnings.append("New mappings differ from the supplied suggestions. Verify each change.")
     warnings.extend(attempt_history_gaps(load_ci_status_manifest(combined), bundle.review.head_sha))
+    new_ids = {run.run_id for _, run in bound}
     for run in runs:
-        declared = required if run is incoming else old_tests
+        declared = required if run.run_id in new_ids else old_tests
         if missing := declared - run.outcomes.keys():
             warnings.append(
                 f"{run.run_id} omits {len(missing)} expected test(s). "
@@ -724,8 +779,11 @@ def append_ci_attempt(
         report_fingerprints=ReportFingerprints(
             manifest_sha256=sha256(combined).hexdigest(), reports=reports,
         ),
-        mapping_changes=retained + _mapping_changes(
-            parsed.suggested_mappings, expected_tests, incoming, parsed.artifact_sha256,
+        mapping_changes=retained + tuple(
+            change for parsed, incoming in bound
+            for change in _mapping_changes(
+                parsed.suggested_mappings, expected_tests, incoming, parsed.artifact_sha256,
+            )
         ),
         mapping_sha256=sha256(baseline).hexdigest(), warnings=tuple(dict.fromkeys(warnings)),
     )

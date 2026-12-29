@@ -194,7 +194,7 @@ def _reference_notice(
     return ""
 
 
-def _requirement_change(
+def requirement_change(
     target: str, prior: Criterion | None, current: Criterion | None,
 ) -> str:
     """An event identifies its own revision only. Do not match on similar wording."""
@@ -374,7 +374,7 @@ def _shared_candidate_changes(
     if differences := _candidate_changes(shared, old, new, citation_label=citation_label):
         changes.append(differences)
     for cid in dict.fromkeys(new[eid].criterion_id for eid in shared):
-        if cid in before and (detail := _requirement_change(cid, before[cid], after[cid])):
+        if cid in before and (detail := requirement_change(cid, before[cid], after[cid])):
             changes.append(detail)
     return tuple(changes)
 
@@ -617,7 +617,7 @@ def resolution_history_checks(
                         f"Scope from revision {earlier} to confirmed revision {revision}",
                         scopes[earlier],
                     ))
-            elif change := _requirement_change(
+            elif change := requirement_change(
                 target, prior.get(earlier, {}).get(target), current.get(target),
             ):
                 fields.append((f"Requirement in confirmed revision {revision}", change))

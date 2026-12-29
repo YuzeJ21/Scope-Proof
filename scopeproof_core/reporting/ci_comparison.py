@@ -558,7 +558,7 @@ def requirement_reviews(
     earlier_by_criterion = _notices_by_criterion(comparison.previous_manifest, earlier)
     lost_rows: dict[str, set[int]] = {}
     # Another run can still supply a pass. Only flag requirements whose own
-    # observations disappeared from the original numbered attempt.
+    # observations disappeared from the original attempt or identified job.
     for loss in missing_attempt_results(
         comparison.previous_manifest, current.manifest, current.reviewed_head_sha,
     ):
@@ -585,7 +585,7 @@ def _lost_rows_notice(positions: _ReportRows) -> str:
     numbers = ", ".join(f"#{n}" for n in positions)
     return (
         f"Check previous report {label} {numbers}. The current input omits observations "
-        "or replaces an execution with a skip for the same attempt."
+        "or replaces an execution with a skip for the same attempt or job."
     )
 
 
@@ -625,7 +625,7 @@ def _decision_source_rows(
     return checks
 
 
-def _dispute_positions(
+def dispute_positions(
     criterion_id: str, inputs: Sequence[Sequence[CriterionCIStatus]],
     conflicts: Sequence[ConflictingObservation],
 ) -> dict[tuple[str, str], str]:
@@ -664,7 +664,7 @@ def decision_ci_positions(
     """Show numbered attempts for one matching note without copying test names or source URLs."""
     if isinstance(source, CIStatusComparison):
         inputs = (source.previous_snapshot, source.current_snapshot)
-        conflicts = _dispute_positions(
+        conflicts = dispute_positions(
             criterion_id, [s.criteria for s in inputs], source.conflicting_observations(),
         )
         changes = {row.test_id: row for row in source.test_changes()}
@@ -862,7 +862,7 @@ def worksheet_ci_rechecks(
         if row is None:
             raise ValueError("Choose a confirmed requirement in each input.")
         rows.append(row)
-    observations = _dispute_positions(criterion_id, [rows for _, rows in inputs], conflicts)
+    observations = dispute_positions(criterion_id, [rows for _, rows in inputs], conflicts)
     missing = {item.test_id: item.missing_retest for item in changes if item.missing_retest}
     current_positions = {t.test_id: i for i, t in enumerate(rows[-1].tests, 1)}
     previous_tests = {t.test_id for t in rows[0].tests} if len(rows) == 2 else None

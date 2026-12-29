@@ -35,6 +35,42 @@ def test_saved_pending_requirements_comparison_is_explicit_and_read_only(tmp_pat
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize("current_id", ["AC-01", "AC-99"])
+def test_prior_decision_on_absent_id_is_historical_only(tmp_path, current_id):
+    from scopeproof_core.reviews.lifecycle import revise_criteria
+    from scopeproof_core.schemas.models import Criterion
+
+    state = historical_analysis_state()
+    prior = state.analysis_history[0]
+    text = prior.criteria[0].text
+    revision = revise_criteria(state, [Criterion(criterion_id=current_id, text=text)], text)
+    store, state, path = seeded(tmp_path, revision)
+    before = path.read_bytes()
+    app = inspect(AppTest.from_function(
+        _panel, args=(str(store.directory), state.review.review_id),
+    ).run())
+    label = "Earlier decisions for IDs absent from"
+    assert label not in values(app.markdown)
+    app = compare(app)
+    assert not app.exception
+    if current_id == "AC-99":
+        assert f"{label} revision 4" in values(app.markdown)
+        assert "AC-01 · Manually verified" in values(app.text)
+        assert prior.resolutions[0].timestamp.isoformat() in values(app.text)
+        assert "AC-99 · Manually verified" not in values(app.text)
+        assert "No decision transfers" in values(app.caption)
+    else:
+        assert label not in values(app.markdown)
+    preview, = [m.value for m in app.markdown if m.value.startswith("# ScopeProof Criteria")]
+    assert "Manually verified" not in preview and prior.resolutions[0].comment not in preview
+    assert app.session_state["opened"].bundle is None
+    assert not app.session_state["opened"].criteria_revision.confirmed
+    app.selectbox(key="historical_analysis_index").set_value(None).run()
+    assert not app.exception and label not in values(app.markdown)
+    assert "AC-01 · Manually verified" not in values(app.text)
+    assert not app.get("download_button") and path.read_bytes() == before
+
+
 def test_unsaved_draft_never_becomes_saved_comparison(tmp_path):
     store, state, path = seeded(tmp_path)
     before = path.read_bytes()
@@ -86,6 +122,7 @@ def test_reopen_and_changed_saved_current_requirements_clear_comparison(tmp_path
     app.run()
     assert not app.exception and not app.get("download_button")
     assert "Saved criteria revision changes" not in values(app.markdown)
+    assert "Earlier decisions for IDs absent from" not in values(app.markdown)
     assert lease.selection is None
 
 
@@ -102,6 +139,7 @@ def test_requirements_only_legacy_view_does_not_enable_full_history_report(tmp_p
     assert not app.exception
     assert "Saved criteria revision changes" in values(app.markdown)
     assert "provenance remains unknown" in values(app.markdown)
+    assert "Earlier decisions for IDs absent from" not in values(app.markdown)
     labels = [item.label for item in app.get("download_button")]
     assert labels == ["Download criteria changes JSON", "Download criteria changes Markdown"]
 

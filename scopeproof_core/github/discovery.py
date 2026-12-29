@@ -16,15 +16,29 @@ from scopeproof_core.criteria.confirmation import (
 )
 from scopeproof_core.criteria.service import MARKDOWN_STRIKE
 from scopeproof_core.github.client import GitHubClient, GitHubIngestionError, _FetchBudget
+from scopeproof_core.reviews.ci_history import ActionsGap, SavedActionsRun, saved_actions_runs
+from scopeproof_core.reviews.ci_status import CIStatusManifest, validate_ci_manifest_context
 from scopeproof_core.schemas.models import (
     GITHUB_REPOSITORY_PATTERN,
     PullRequestSnapshot,
     RepositoryVisibility,
     Review,
+    ReviewBundle,
     ReviewInputOrigin,
+    normalized_criteria_sha256,
 )
+from scopeproof_core.verification.recovery import RecoveryChecklist
 
 _PAGE = 20
+_MAX_LISTED = 15 * _PAGE
+
+
+def _next_page(count: int, total: int) -> int | None:
+    if not count or count % _PAGE or count >= min(_MAX_LISTED, total):
+        return None
+    return count // _PAGE + 1
+
+
 _SHA = r"^[0-9a-f]{40}$"
 _Id = Annotated[int, Field(gt=0, le=2**63 - 1)]
 _Name = Annotated[str, Field(min_length=1, max_length=512)]
@@ -168,7 +182,11 @@ class _Artifact(_Preview):
 
 class ArtifactPage(_Preview):
     total_count: int = Field(ge=0)
-    artifacts: list[_Artifact] = Field(max_length=_PAGE)
+    artifacts: list[_Artifact] = Field(max_length=_MAX_LISTED)
+
+    @property
+    def next_page(self) -> int | None:
+        return _next_page(len(self.artifacts), self.total_count)
 
     def matches_run(
         self, run: WorkflowRun, *, repository_id: int | None = None,
@@ -193,11 +211,29 @@ class ArtifactPage(_Preview):
         return len(repositories - {None}) <= 1 and len(heads - {None}) <= 1
 
 
+class _ArtifactResponse(ArtifactPage):
+    artifacts: list[_Artifact] = Field(max_length=_PAGE)
+
+
 class RunPreview(_Preview):
     retrieved_at: datetime
     runs: tuple[WorkflowRun, ...]
     incomplete: bool
     revision_conflicts: int = Field(default=0, ge=0, le=_PAGE)
+    page_ids: tuple[_Id, ...] = Field(default=(), max_length=_PAGE)
+    checked_repository_id: _Id | None = None
+    checked_head_repository_id: _Id | None = None
+    cited_run_id: _Id | None = None
+    cited_at: datetime | None = None
+
+    def outside_page(self, gap: ActionsGap | SavedActionsRun) -> bool:
+        # A filtered result is not a missing result. Never retry a conflicting page row.
+        return (
+            len(gap.run_id) <= 19 and int(gap.run_id) < 2**63
+            and gap.latest_saved < 2**31
+            and int(gap.run_id) not in self.page_ids
+            and all(gap.run_id != str(run.id) for run in self.runs)
+        )
 
     def with_inspected_repositories(self, inspected: WorkflowRun) -> RunPreview:
         """Retain newly observed IDs across the same PR listing, never attempt results."""
@@ -206,19 +242,66 @@ class RunPreview(_Preview):
         )
         if not updates:
             return self
-        for run in self.runs:
+        for run in (self, *self.runs):
             if any(getattr(run, field) not in (None, value) for field, value in updates.items()):
                 raise RepositoryIdentityConflict("Conflicting repository IDs in the run list.")
         return RunPreview.model_validate({
-            **self.model_dump(exclude={"runs"}),
+            **self.model_dump(exclude={"runs"}), **updates,
             "runs": tuple({**run.model_dump(), **updates} for run in self.runs),
         })
+
+
+class WorkflowJob(_Preview):
+    """Projection of the attempt-specific endpoint. Never retain steps or runner details."""
+
+    id: _Id
+    run_id: _Id
+    run_attempt: int | None = Field(default=None, gt=0, le=2**31 - 1)
+    head_sha: str = Field(pattern=_SHA)
+    run_url: _Name | None = None
+    name: _Name
+    status: _Name
+    conclusion: _Name | None
+
+    @property
+    def was_skipped(self) -> bool:
+        return (self.conclusion or self.status).casefold() == "skipped"
+
+
+class _JobResponse(_Preview):
+    total_count: int = Field(ge=0)
+    jobs: list[WorkflowJob] = Field(max_length=_PAGE)
+
+
+class JobPage(_Preview):
+    """Contiguous prefix of one attempt, validated as a whole after each new page."""
+
+    total_count: int = Field(ge=0)
+    jobs: list[WorkflowJob] = Field(max_length=_MAX_LISTED)
+
+    @property
+    def next_page(self) -> int | None:
+        return _next_page(len(self.jobs), self.total_count)
+
+    def matches_attempt(self, run: WorkflowRun) -> bool:
+        source = f"https://api.github.com/repos/{run.repository.full_name}/actions/runs/{run.id}"
+        return (
+            len({job.id for job in self.jobs}) == len(self.jobs) <= self.total_count
+            and all(
+                job.run_id == run.id and job.run_attempt in (None, run.run_attempt)
+                and job.head_sha == run.head_sha
+                and (job.run_url is None or job.run_url.casefold() == source.casefold())
+                for job in self.jobs
+            )
+        )
 
 
 class AttemptPreview(_Preview):
     retrieved_at: datetime
     attempt: WorkflowRun
     files: ArtifactPage | None
+    jobs: JobPage | None = Field(default=None, exclude_if=lambda value: value is None)
+    jobs_checked_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
     test_merge_sha: str | None = Field(
         default=None, pattern=_SHA, exclude_if=lambda value: value is None,
     )
@@ -226,6 +309,10 @@ class AttemptPreview(_Preview):
 
     @model_validator(mode="after")
     def exclude_conflicting_listing(self) -> AttemptPreview:
+        if (self.jobs is None) != (self.jobs_checked_at is None) or (
+            self.jobs is not None and not self.jobs.matches_attempt(self.attempt)
+        ):
+            raise ValueError("Job metadata does not match this attempt.")
         if self.artifact_conflict and self.files is not None:
             raise ValueError("A conflicting listing cannot supply artifact metadata.")
         return self
@@ -348,8 +435,12 @@ def issue_reference_hints(snapshot: PullRequestSnapshot) -> tuple[IssueReference
     """Cite the first visible affirmative phrase for each proposed local issue."""
     if not _suitable(snapshot):
         return ()
+    return _issue_hints(snapshot.description)
+
+
+def _issue_hints(description: str) -> tuple[IssueReferenceHint, ...]:
     hints = {}
-    for line, fragment in _issue_prose(snapshot.description):
+    for line, fragment in _issue_prose(description):
         for match in _CLOSING.finditer(fragment):
             number = int(match[1])
             if number in hints or _NEGATED.search(
@@ -377,6 +468,7 @@ class _PublicReader(GitHubClient):
             raise ValueError("This source does not allow public discovery.")
         super().__init__(transport=transport, timeout_seconds=5)
         self.source = source
+        self._linked_description: str | None = None
         self.root = f"/repos/{source.repository}"
         self.budget = _FetchBudget(4, 2, 2 * _PAGE, 2**20, 3 * 2**20)
         self.repository_id: int | None = None
@@ -411,7 +503,7 @@ class _PublicReader(GitHubClient):
                     pr.head.repo.id if pr.head and pr.head.repo else None,
                 )
 
-    def check_source(self) -> str | None:
+    def check_source(self, *, linked_issue: int | None = None) -> str | None:
         """Check the reviewed inputs and return an optional open PR test merge SHA."""
         pr, _, base, head = self._read_pull_metadata(
             self._get(f"{self.root}/pulls/{self.source.pr_number}", budget=self.budget),
@@ -420,6 +512,16 @@ class _PublicReader(GitHubClient):
         if (base, head) != (self.source.base_sha, self.source.head_sha):
             raise ChangedPullRequest("The pull request head or base changed. Reload the source.")
         self._check_description(pr)
+        if linked_issue is not None:
+            body = pr.get("body")
+            if not isinstance(body, str) or linked_issue not in {
+                hint.number for hint in _issue_hints(body)
+            }:
+                raise GitHubIngestionError("The issue is outside the current PR reference preview.")
+            revision = pr_description_revision(body)
+            if self._linked_description not in (None, revision):
+                raise ChangedPullRequest("The PR description changed during the issue check.")
+            self._linked_description = revision
         head_repo = pr["head"].get("repo")
         self.check_repositories(
             _RepositoryIdentity.model_validate(pr["base"]["repo"]).id,
@@ -479,19 +581,41 @@ class _PublicReader(GitHubClient):
         )
 
 
+def saved_issue_number(review: Review) -> int | None:
+    """Recognize the specific local issue URL and UTC revision used by issue intake."""
+    source = review.criteria_source_provenance
+    if not can_discover(review) or not source or not source.source_revision:
+        return None
+    match = re.fullmatch(
+        rf"https://github[.]com/{re.escape(review.repository)}/issues/([1-9][0-9]{{0,9}})",
+        source.source_uri, flags=re.IGNORECASE | re.ASCII,
+    )
+    try:
+        stamp = datetime.strptime(source.source_revision, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+    if not match or stamp.strftime("%Y-%m-%dT%H:%M:%SZ") != source.source_revision:
+        return None
+    return int(match[1])
+
+
 def fetch_linked_issue(
-    snapshot: PullRequestSnapshot, number: int, *, transport: httpx.BaseTransport | None = None,
+    snapshot: PullRequestSnapshot | Review, number: int, *,
+    transport: httpx.BaseTransport | None = None,
 ) -> LinkedIssue:
-    if type(number) is not int or number not in issue_references(snapshot):
+    saved = isinstance(snapshot, Review)
+    if type(number) is not int or not (
+        number == saved_issue_number(snapshot) if saved else number in issue_references(snapshot)
+    ):
         raise ValueError("Select an issue referenced by this pull request.")
     client = _PublicReader(snapshot, transport)
     with client._client:
-        client.check_source()
+        client.check_source(linked_issue=number if saved else None)
         payload = client.metadata(f"/issues/{number}")
         if not isinstance(payload, dict) or "pull_request" in payload:
             raise GitHubIngestionError("The reference is not an issue.")
         issue = LinkedIssue.model_validate(payload)
-        client.check_source()
+        client.check_source(linked_issue=number if saved else None)
         # A number is only unique within one repository. Check supplied identity
         # links against the request without following or keeping response URLs.
         api_repo = f"https://api.github.com{client.root}"
@@ -534,8 +658,139 @@ def discover_runs(review: Review, *, transport: httpx.BaseTransport | None = Non
         return RunPreview(
             retrieved_at=datetime.now(UTC), runs=tuple(client.bind_run(run) for run in runs),
             revision_conflicts=len(associated) - len(runs),
+            page_ids=tuple(run.id for run in page.workflow_runs),
+            checked_repository_id=client.repository_id,
+            checked_head_repository_id=client.head_repository_id,
             incomplete=page.total_count != len(runs) or len(runs) != len(page.workflow_runs),
         )
+
+
+def lookup_cited_run(
+    bundle: ReviewBundle, manifest: CIStatusManifest, listing: RunPreview, run_id: str, *,
+    transport: httpx.BaseTransport | None = None,
+) -> RunPreview:
+    """Look up one off-page run by its saved numbered citation, never a supplied URL."""
+    manifest = CIStatusManifest.model_validate(manifest.model_dump())
+    validate_ci_manifest_context(bundle, manifest, normalized_criteria_sha256(bundle.criteria))
+    review = bundle.review
+    cited = next((
+        r for r in saved_actions_runs(manifest, review.head_sha) if r.run_id == run_id
+    ), None)
+    if cited is None or not listing.outside_page(cited):
+        raise ValueError("Choose a cited run outside the current page.")
+    client = _PublicReader(review, transport)
+    with client._client:
+        client.check_repositories(listing.checked_repository_id, listing.checked_head_repository_id)
+        for run in listing.runs:
+            if not client.matches(run):
+                raise ValueError("Refresh the run list for this PR.")
+            client.check_repositories(run.checked_repository_id, run.checked_head_repository_id)
+            client.check_run_repositories(run)
+        client.check_source()
+        observed = _RunMetadata.model_validate(
+            client.metadata(f"/actions/runs/{int(cited.run_id)}"),
+        )
+        if (
+            str(observed.id) != cited.run_id or not client.matches(observed)
+            or observed.run_attempt < cited.latest_saved
+        ):
+            raise GitHubIngestionError("The cited workflow could not be matched to this history.")
+        client.check_run_repositories(observed)
+        client.check_source()
+        checked = client.bind_run(observed)
+    updated = listing.with_inspected_repositories(checked)
+    page = tuple(run for run in updated.runs if run.id != updated.cited_run_id)
+    return RunPreview.model_validate({
+        **updated.model_dump(exclude={"runs"}), "runs": (*page, checked),
+        "cited_run_id": checked.id, "cited_at": datetime.now(UTC),
+    })
+
+
+def inspect_jobs(
+    review: Review, preview: AttemptPreview, *, transport: httpx.BaseTransport | None = None,
+) -> AttemptPreview:
+    """Read one page on a separate click, preserving the existing per-click fetch budget."""
+    preview = AttemptPreview.model_validate(preview.model_dump())
+    prior = preview.jobs
+    number = prior.next_page if prior else 1
+    if number is None:
+        raise ValueError("No further job page can be checked for this attempt.")
+    checked, page = _attempt_page(review, preview, number, artifacts=False, transport=transport)
+    batch = _JobResponse.model_validate(page)
+    if prior is not None and (
+        batch.total_count != prior.total_count
+        or len(batch.jobs) != min(_PAGE, prior.total_count - len(prior.jobs))
+    ):
+        raise GitHubIngestionError("Job listing changed. Inspect the attempt again.")
+    jobs = JobPage(
+        total_count=batch.total_count, jobs=(prior.jobs if prior else []) + batch.jobs,
+    )
+    return AttemptPreview(
+        retrieved_at=preview.retrieved_at, files=preview.files, attempt=checked,
+        artifact_conflict=preview.artifact_conflict, test_merge_sha=preview.test_merge_sha,
+        jobs=jobs, jobs_checked_at=datetime.now(UTC),
+    )
+
+
+def inspect_more_artifacts(
+    review: Review, preview: AttemptPreview, *, transport: httpx.BaseTransport | None = None,
+) -> AttemptPreview:
+    """Extend only an inspected run. A later page cannot reset its repository identities."""
+    preview = AttemptPreview.model_validate(preview.model_dump())
+    prior = preview.files
+    if prior is None or prior.next_page is None:
+        raise ValueError("No further artifact page can be checked for this run.")
+    checked, page = _attempt_page(
+        review, preview, prior.next_page, artifacts=True, transport=transport,
+    )
+    batch = _ArtifactResponse.model_validate(page)
+    if (
+        batch.total_count != prior.total_count
+        or len(batch.artifacts) != min(_PAGE, prior.total_count - len(prior.artifacts))
+    ):
+        raise GitHubIngestionError("Artifact listing changed. Inspect the attempt again.")
+    combined = ArtifactPage(
+        total_count=prior.total_count, artifacts=prior.artifacts + batch.artifacts,
+    )
+    if not combined.matches_run(checked):
+        raise RepositoryIdentityConflict("Inconsistent artifact metadata across pages.")
+    return AttemptPreview(
+        retrieved_at=preview.retrieved_at, files=combined, attempt=checked,
+        test_merge_sha=preview.test_merge_sha, jobs=preview.jobs,
+        jobs_checked_at=preview.jobs_checked_at,
+    )
+
+
+def _attempt_page(
+    review: Review, preview: AttemptPreview, number: int, *,
+    artifacts: bool, transport: httpx.BaseTransport | None,
+) -> tuple[WorkflowRun, object]:
+    params = {"per_page": str(_PAGE)}
+    if number > 1:
+        params["page"] = str(number)
+    run = preview.attempt
+    client = _PublicReader(review, transport)
+    with client._client:
+        if not client.matches(run):
+            raise ValueError("Select a workflow associated with this review.")
+        before_merge = client.check_source()
+        client.check_repositories(run.checked_repository_id, run.checked_head_repository_id)
+        client.check_run_repositories(run)
+        path = f"/actions/runs/{run.id}/attempts/{run.run_attempt}"
+        observed = _RunMetadata.model_validate(client.metadata(path))
+        if observed != _RunMetadata.model_validate(run.model_dump()):
+            raise GitHubIngestionError("Attempt details changed. Inspect the attempt again.")
+        listing = f"/actions/runs/{run.id}/artifacts" if artifacts else f"{path}/jobs"
+        page = client.metadata(listing, **params)
+        after_merge = client.check_source()
+        checked = client.bind_run(observed)
+        if preview.files is not None and not preview.files.matches_run(checked):
+            raise RepositoryIdentityConflict("Artifact and job repository identities differ.")
+        if preview.test_merge_sha is not None and (
+            before_merge != preview.test_merge_sha or after_merge != preview.test_merge_sha
+        ):
+            raise GitHubIngestionError("Test merge changed. Inspect the attempt again.")
+        return checked, page
 
 
 def inspect_attempt(
@@ -545,28 +800,47 @@ def inspect_attempt(
     run = WorkflowRun.model_validate(run.model_dump())
     if type(attempt) is not int or not 1 <= attempt <= run.run_attempt:
         raise ValueError("Choose an observed attempt number.")
+    return _read_attempt(review, run.id, attempt, run, transport)
+
+
+def inspect_recovery_attempt(
+    bundle: ReviewBundle, reviewer: str, plan: RecoveryChecklist, run_id: str, attempt: int,
+    *, transport: httpx.BaseTransport | None = None,
+) -> AttemptPreview:
+    """Read one exact attempt from the live checklist, without following uploaded links."""
+    plan.require_attempt(bundle, reviewer, run_id, attempt)
+    return _read_attempt(bundle.review, int(run_id), attempt, None, transport)
+
+
+def _read_attempt(
+    review: Review, run_id: int, attempt: int, run: WorkflowRun | None,
+    transport: httpx.BaseTransport | None,
+) -> AttemptPreview:
     client = _PublicReader(review, transport)
     with client._client:
-        if not client.matches(run):
+        if run and not client.matches(run):
             raise ValueError("Select a workflow associated with this review.")
         before_merge = client.check_source()
-        client.check_repositories(run.checked_repository_id, run.checked_head_repository_id)
-        client.check_run_repositories(run)
-        root = f"/actions/runs/{run.id}"
+        if run:
+            client.check_repositories(run.checked_repository_id, run.checked_head_repository_id)
+            client.check_run_repositories(run)
+        root = f"/actions/runs/{run_id}"
         observed = _RunMetadata.model_validate(client.metadata(f"{root}/attempts/{attempt}"))
         if (
-            not client.matches(observed) or (observed.id, observed.run_attempt) != (run.id, attempt)
-            or (run.repository.id is not None and observed.repository.id is None)
-            or (run.head_repository_id is not None and observed.head_repository_id is None)
-            or (run.workflow_id is not None and observed.workflow_id != run.workflow_id)
-            or (run.run_number is not None and observed.run_number != run.run_number)
-            or (run.event is not None and observed.event != run.event)
+            not client.matches(observed) or (observed.id, observed.run_attempt) != (run_id, attempt)
+            or (run and (
+                (run.repository.id is not None and observed.repository.id is None)
+                or (run.head_repository_id is not None and observed.head_repository_id is None)
+                or (run.workflow_id is not None and observed.workflow_id != run.workflow_id)
+                or (run.run_number is not None and observed.run_number != run.run_number)
+                or (run.event is not None and observed.event != run.event)
+            ))
         ):
             raise GitHubIngestionError("The requested GitHub attempt could not be matched.")
         client.check_run_repositories(observed)
         # Artifact metadata describes the run as a whole. It cannot attest to one attempt.
         try:
-            files = ArtifactPage.model_validate(client.metadata(
+            files = _ArtifactResponse.model_validate(client.metadata(
                 f"{root}/artifacts", per_page=str(_PAGE),
             ))
         except (GitHubIngestionError, ValueError):

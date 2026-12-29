@@ -18,7 +18,10 @@ from apps.pilot.storage import workbench_store
 from apps.web.check_ideas import render_check_ideas
 from apps.web.ci_attempt_search import render_attempt_search
 from apps.web.ci_discovery import (
+    IssueBaseline,
+    changed_issue_number,
     criterion_editor_values,
+    keep_saved_issue_wording,
     render_linked_requirements,
     render_pr_requirements,
     review_description_update,
@@ -37,13 +40,13 @@ from apps.web.ci_note import (
     render_note_evidence,
 )
 from apps.web.ci_status import render_criterion_ci_status, retire_ci_snapshot_download
-from apps.web.criteria_comparison import DefinitionBaseline
 from apps.web.dashboard import (
     CI_REVIEW_LINK,
     RECHECK_LINK,
     render_dashboard,
     render_intake_guide,
 )
+from apps.web.decision_brief import render_decision_brief, render_requirement_timeline
 from apps.web.decision_context_comparison import render_decision_context_comparison
 from apps.web.deferred_exports import (
     deferred_reanalysis_export,
@@ -76,7 +79,13 @@ from apps.web.junit_mapping import (
     save_junit_import_requested,
 )
 from apps.web.launcher import WORKBENCH_STORAGE_ENV
+from apps.web.repeat_build import RepeatDraft, render_failure_setup
 from apps.web.reverification import render_reverification_guide
+from apps.web.review_handoff import (
+    continue_return_after_decision,
+    detach_ci_inspection,
+    retire_handoff_download,
+)
 from apps.web.review_queue import (
     queue_context,
     render_plan_attempts,
@@ -85,12 +94,15 @@ from apps.web.review_queue import (
 )
 from apps.web.review_transfer import render_review_transfer
 from apps.web.saved_comparison import (
+    RefreshSource,
     clear_saved_comparison_selection,
+    offer_refreshed_requirements,
     render_saved_comparison_selector,
 )
 from apps.web.saved_discovery import (
     capture_saved_delete_confirmation,
     clear_saved_delete_confirmation,
+    render_review_inbox,
     render_saved_discovery,
     render_saved_review_summary,
     saved_review_target_changed,
@@ -106,6 +118,7 @@ from apps.web.scope_file_preview import (
     scope_draft_pending,
     scope_file_selection,
 )
+from apps.web.scope_questions import render_scope_questions
 from apps.web.selected_reference_comparison import render_selected_reference_comparison
 from apps.web.selected_references import (
     clear_selected_reference_draft,
@@ -115,6 +128,7 @@ from apps.web.selected_references import (
     render_selected_references,
     selected_reference_draft_pending,
 )
+from apps.web.session_capture import render_session_capture
 from apps.web.source_attachment import (
     clear_source_attachment,
     observe_current_head,
@@ -124,6 +138,7 @@ from apps.web.source_attachment import (
     source_authority_guard,
     validate_current_source_attachment,
 )
+from apps.web.verification_session import render_verification_session, retire_session_download
 from apps.web.view_models import (
     EXTERNAL_VERIFICATION_LABEL,
     criterion_next_actions,
@@ -144,13 +159,14 @@ from scopeproof_core.alpha.storage import (
     default_alpha_case_directory,
 )
 from scopeproof_core.build_identity import current_core_source_identity
-from scopeproof_core.criteria.checklist import parse_checklist
+from scopeproof_core.criteria.checklist import preview_checklist
 from scopeproof_core.criteria.confirmation import (
     build_criteria_source_provenance,
     canonical_criteria_sha256,
     pr_description_changed,
     source_text_sha256,
 )
+from scopeproof_core.criteria.reconciliation import complete_anchors
 from scopeproof_core.criteria.service import (
     add_criterion,
     has_crossed_out_wording,
@@ -290,7 +306,13 @@ from scopeproof_core.verification.plan import current_decision_cautions, verific
 from scopeproof_core.verification.service import build_findings
 
 st.set_page_config(page_title="ScopeProof", page_icon="🔎", layout="wide")
+if old_timeline := st.session_state.pop("timeline_download_lease", None):
+    old_timeline.set()
 retire_ci_snapshot_download()
+retire_session_download()
+retire_handoff_download()
+handoff_launch = st.session_state.pop("handoff_launch", None)
+finish_request = st.session_state.pop("finish_return_request", None)
 prior_reanalysis_download = st.session_state.pop("reanalysis_download_expired", None)
 if prior_reanalysis_download is not None:
     prior_reanalysis_download.set()
@@ -503,6 +525,8 @@ def _retire_current_review_downloads() -> None:
 
 
 def _reset_analysis() -> None:
+    detach_ci_inspection()
+    st.session_state.pop("handoff_return", None)
     _retire_current_review_downloads()
     st.session_state.pop("ci_junit_mapping_draft", None)
     st.session_state.pop("ci_archive_confirmation", None)
@@ -896,12 +920,16 @@ def _render_local_review_storage(
                     )
 
 
-def _record_reopened_source_reload(snapshot: PullRequestSnapshot) -> None:
+def _record_reopened_source_reload(
+    snapshot: PullRequestSnapshot, *, staged_saved_requirements: bool = False,
+) -> None:
     """Compare a reopened review with the same PR before invalidating its analysis."""
     state: ReviewState | None = st.session_state["review_state"]
     reopened_id: str | None = st.session_state["reopened_review_id"]
     st.session_state["source_reload_notice"] = None
     st.session_state["comparison_base_bundle"] = None
+    st.session_state.pop("refresh_source", None)
+    st.session_state.pop("refreshed_requirements_pair", None)
     if (
         state is not None
         and reopened_id == state.review.review_id
@@ -912,6 +940,11 @@ def _record_reopened_source_reload(snapshot: PullRequestSnapshot) -> None:
         st.session_state["source_reload_notice"] = notice
         if state.bundle is not None:
             st.session_state["comparison_base_bundle"] = state.bundle.model_copy(deep=True)
+            if staged_saved_requirements:
+                st.session_state["refresh_source"] = RefreshSource(
+                    state.review.review_id, st.session_state["saved_review_fingerprint"],
+                    snapshot.head_sha, snapshot.base_sha,
+                )
 
 
 def _saved_requirements_for_refresh(
@@ -944,16 +977,26 @@ def _saved_requirements_for_refresh(
     return saved.criteria_revision
 
 
-def _checklist_sources(text: str, criteria: list[Criterion]) -> dict[str, Criterion]:
-    """Only quote parsed checklist items with both the original ID and line anchor."""
+def _checklist_sources(text: str, criteria: list[Criterion]) -> dict[str, tuple[str, str]]:
+    """Quote checklist items by ID and line. Keep extra source lines separately labeled."""
     if text != st.session_state["source_text"] or not any(c.source_span for c in criteria):
         return {}
     try:
-        parsed = parse_checklist(text)
+        preview = preview_checklist(text)
     except ValueError:
         return {}
-    anchors = {(c.criterion_id, c.source_span) for c in criteria}
-    return {c.criterion_id: c for c in parsed if (c.criterion_id, c.source_span) in anchors}
+    # A full reconciliation keeps audit IDs when source positions change.
+    complete = complete_anchors(preview, criteria)
+    listed = {c.source_span: c for c in preview.listed}
+    additional = {f"L{row.number}": row.text for row in preview.other_lines}
+    sources = {}
+    for item in criteria:
+        cid, span = item.criterion_id, item.source_span
+        if span in listed and (complete or listed[span].criterion_id == cid):
+            sources[cid] = f"Prepared checklist · {span}", listed[span].text
+        elif span and span in additional:
+            sources[cid] = f"Additional source · {span}", additional[span]
+    return sources
 
 
 def _prepare_from_text(text: str, checklist: list[Criterion] | None = None) -> None:
@@ -968,6 +1011,8 @@ def _prepare_from_text(text: str, checklist: list[Criterion] | None = None) -> N
 
 def _hydrate_reopened_review(state: ReviewState) -> None:
     """Restore persisted review state without claiming its source snapshot is loaded."""
+    detach_ci_inspection()
+    st.session_state.pop("handoff_return", None)
     _retire_current_review_downloads()
     clear_source_attachment()
     clear_saved_comparison_selection()
@@ -976,6 +1021,8 @@ def _hydrate_reopened_review(state: ReviewState) -> None:
     st.session_state["snapshot"] = None
     st.session_state.pop("invalidated_requirements_pr", None)
     st.session_state["staged_requirements_pr"] = None
+    st.session_state.pop("staged_issue_identity", None)
+    st.session_state.pop("issue_revision_change", None)
     st.session_state["criteria"] = state.criteria_revision.criteria
     _clear_criteria_draft(state.criteria_revision.criteria)
     _clear_criteria_authoring_drafts(("new_criterion_text", "split_criterion_text"))
@@ -1012,6 +1059,8 @@ def _hydrate_reopened_review(state: ReviewState) -> None:
         "candidate_paths": "\n".join(unchanged_candidate_paths),
     }
     st.session_state["comparison_base_bundle"] = None
+    st.session_state.pop("refresh_source", None)
+    st.session_state.pop("refreshed_requirements_pair", None)
     st.session_state["alpha_case_id"] = None
     provenance = state.review.criteria_source_provenance
     st.session_state["criteria_source_provenance"] = provenance
@@ -1312,6 +1361,8 @@ def _runtime_widget_key(field: str, form_id: str) -> str:
 
 
 def _runtime_draft_pending() -> bool:
+    if st.session_state.get("repeat_build_draft") is not None:
+        return True
     form_id = st.session_state.get("runtime_verification_form_id")
     if form_id is None:
         return False
@@ -1388,7 +1439,16 @@ def _replacement_context(state: ReviewState) -> str:
 
 def _clear_runtime_evidence_draft() -> None:
     # A retired widget payload must never populate a later form, even on the same criterion.
+    st.session_state.pop("repeat_build_draft", None)
     st.session_state["runtime_verification_form_id"] = str(uuid4())
+
+
+def _seed_runtime_setup(previous: RuntimeEvidence) -> str:
+    _clear_runtime_evidence_draft()
+    form_id = st.session_state["runtime_verification_form_id"]
+    st.session_state[_runtime_widget_key("runtime_scenario", form_id)] = previous.scenario
+    st.session_state[_runtime_widget_key("runtime_environment", form_id)] = previous.environment
+    return form_id
 
 
 def _clear_resolution_draft() -> None:
@@ -2043,6 +2103,8 @@ if fetch_action_placeholder.button(
             checking_reopened_review or switching_source
             or (staged_pr is not None and staged_pr != loaded_pr)
         ):
+            st.session_state.pop("staged_issue_identity", None)
+            st.session_state.pop("issue_revision_change", None)
             criteria = saved_requirements.criteria if saved_requirements is not None else []
             source_text = saved_requirements.source_text if saved_requirements is not None else ""
             st.session_state["staged_requirements_pr"] = (
@@ -2064,7 +2126,9 @@ if fetch_action_placeholder.button(
         ):
             # Refreshing the PR does not re-read the issue or confirm its revision.
             retained_source = st.session_state["criteria_source_draft"] or {}
-        _record_reopened_source_reload(snapshot)
+        _record_reopened_source_reload(
+            snapshot, staged_saved_requirements=saved_requirements is not None,
+        )
         st.session_state.pop("invalidated_requirements_pr", None)
         st.session_state["snapshot"] = snapshot
         st.session_state["candidate_files"] = candidate_files
@@ -2084,6 +2148,20 @@ if fetch_action_placeholder.button(
             ),
             "criteria_source_confirmer": "",
         }
+        if previous_provenance is not None and previous_provenance.source_revision:
+            reference = previous_provenance.source_uri.casefold()
+            if reference.startswith(f"https://github.com/{snapshot.repository.casefold()}/issues/"):
+                assert head_check_state is not None
+                pending_issue = source_authority_guard().pending_issue(head_check_state)
+                if pending_issue:
+                    # A cached preview is not a fresh read through this PR.
+                    st.session_state.pop("issue_preview", None)
+                st.session_state["staged_issue_identity"] = IssueBaseline(
+                    pending_issue=pending_issue,
+                    reference=reference, revision=previous_provenance.source_revision,
+                    body_sha256=previous_provenance.source_text_sha256,
+                    saved_review_sha256=st.session_state["saved_review_fingerprint"],
+                )
         st.session_state.update(source_draft)
         st.session_state["criteria_source_draft"] = source_draft
         _reset_analysis()
@@ -2133,6 +2211,7 @@ render_source_attachment(
     research_mode=alpha_feedback_mode,
 )
 
+render_session_capture(current_review_state.bundle if current_review_state else None)
 visible_saved_review_ids = saved_review_ids
 saved_discovery_entries = {}
 with st.expander("Resume a saved review", expanded=False):
@@ -2141,8 +2220,16 @@ with st.expander("Resume a saved review", expanded=False):
         st.text(str(review_store.directory))
     if review_store_available:
         visible_saved_review_ids, saved_discovery_entries = render_saved_discovery(
-            review_store, saved_review_ids,
+            review_store, saved_review_ids, target_pr=target_pr,
         )
+    inbox_request = (
+        render_review_inbox(review_store, blocked=replacement_blocked or protect_draft)
+        if review_store_available and saved_discovery_entries else None
+    )
+    inbox_target = inbox_request.review_id if inbox_request else None
+    if inbox_target in visible_saved_review_ids:
+        saved_review_target_changed()
+        st.session_state["saved_reopen_review_id"] = inbox_target
     direct_reopen = st.session_state.get("saved_discovery_direct_id", False)
     if not review_store_available:
         reopen_id = ""
@@ -2189,9 +2276,10 @@ with st.expander("Resume a saved review", expanded=False):
                 f"saved:{reopen_id}:{expected_saved_fingerprint}", staged_text, staged_criteria,
             ),
         )
-    if st.button(
+    reopen_requested = st.button(
         "Reopen local review", key="reopen_review", disabled=reopen_blocked,
-    ) and not reopen_blocked:
+    )
+    if (reopen_requested or inbox_target == reopen_id) and not reopen_blocked:
         try:
             reopened_state = load_discovered_review(
                 review_store, reopen_id, expected_fingerprint=expected_saved_fingerprint,
@@ -2208,6 +2296,34 @@ with st.expander("Resume a saved review", expanded=False):
         else:
             reset_scope_file_selection()
             _hydrate_reopened_review(reopened_state)
+            if inbox_request and inbox_target == reopen_id and expected_saved_fingerprint:
+                if (
+                    inbox_request.returned
+                    and inbox_request.returned.fingerprint == expected_saved_fingerprint
+                ):
+                    # Opening an inbox return selects it over any separately prepared
+                    # worksheet. Keep that worksheet and its edits available in the editor.
+                    if editor := st.session_state.get("observation_editor"):
+                        editor.reviewing = False
+                    st.session_state["handoff_return"] = inbox_request.returned
+                    if inbox_request.finish:
+                        st.session_state["finish_return_request"] = (
+                            inbox_request.returned, inbox_request.criterion_id,
+                        )
+                    st.session_state["decision_reviewer"] = inbox_request.returned.reviewer
+                    st.session_state["show_verification_session"] = True
+                if (
+                    inbox_request.inspection
+                    and inbox_request.inspection.fingerprint == expected_saved_fingerprint
+                ):
+                    st.session_state["handoff_inspection"] = inbox_request.inspection
+                    st.session_state["decision_reviewer"] = inbox_request.inspection.reviewer
+                if inbox_request.launch:
+                    st.session_state["handoff_launch"] = inbox_request.launch
+                if inbox_request.criterion_id:
+                    _request_inspection(
+                        _review_state_fingerprint(reopened_state), inbox_request.criterion_id,
+                    )
             st.session_state["review_reopen_notice"] = (
                 "Review reopened from local storage after validation."
             )
@@ -2350,6 +2466,10 @@ if (
             stage_description(description_update)
             _reset_analysis()
             st.rerun()
+        if keep_saved_issue_wording(description_update, staged_text, revision_key):
+            stage_description(description_update, keep_wording=True)
+            _reset_analysis()
+            st.rerun()
 
 requirements_text = st.text_area(
     "Product requirements or acceptance criteria",
@@ -2391,9 +2511,40 @@ checklist_mode = bool(requirements_text.strip()) and not requirements_are_prepar
         "numbers, Markdown tasks or Jira # list items. Keep each item on one line."
     ),
 )
+extra_lines = []
 if checklist_mode:
     try:
-        checklist_preview = parse_checklist(requirements_text)
+        ticket_preview = preview_checklist(requirements_text)
+        options = {row.number: row for row in ticket_preview.other_lines}
+        if ticket_preview.beyond_preview:
+            st.warning(
+                f"{ticket_preview.beyond_preview} additional lines exceed preview limits. "
+                "Check the full ticket for omitted wording."
+            )
+        if options:
+            st.caption(
+                f"{len(options)} other source lines outside the checklist. "
+                "Review the surrounding text. Headings, examples in code blocks, comments "
+                "and crossed-out lines are excluded from these choices."
+            )
+            cues = [row.label() for row in options.values() if row.cue]
+            if cues:
+                st.caption("Check these lines for restrictions. Keyword matches only.")
+                st.code("\n".join(cues), language=None, wrap_lines=True)
+            if len(ticket_preview.listed) < 100:
+                render_scope_questions(ticket_preview)
+                extra_lines = st.multiselect(
+                    "Include other source lines", list(options),
+                    key=f"ticket_lines_{ticket_preview.source_text_sha256}",
+                    format_func=lambda n: options[n].label(),
+                    max_selections=100 - len(ticket_preview.listed),
+                    help="Append selected lines in source order. Check each before confirmation.",
+                )
+            else:
+                st.caption("This checklist already contains the maximum of 100 items.")
+        checklist_preview = ticket_preview.prepare(
+            source_text_sha256(requirements_text), extra_lines,
+        )
     except ValueError as error:
         st.warning(str(error))
     else:
@@ -2428,8 +2579,9 @@ prepare_disabled = (
 if st.button(
     "Prepare listed criteria" if checklist_mode else "Prepare criteria",
     key=(
-        f"prepare_list_{source_text_sha256(requirements_text)}" if checklist_mode
-        else "prepare_criteria"
+        f"prepare_list_{source_text_sha256(requirements_text)}"
+        + ("_" + source_text_sha256(json.dumps(extra_lines)) if extra_lines else "")
+        if checklist_mode else "prepare_criteria"
     ),
     disabled=prepare_disabled,
 ) and not prepare_disabled:
@@ -2445,7 +2597,8 @@ st.header("2 · Confirm Criteria")
 criteria: list[Criterion] = st.session_state["criteria"]
 edited_criteria = criteria
 criteria_edits_pending = False
-stale_pr_revision = False
+stale_requirements = False
+stale_issue = None
 analysis_continuation_placeholder = None
 if not criteria:
     st.info("Load the demo or prepare at least one criterion to continue.")
@@ -2498,9 +2651,13 @@ else:
             "Confirmation binds the exact source text and ordered normalized criteria to "
             "this source snapshot."
         )
-    stale_pr_revision = loaded_snapshot is not None and pr_description_changed(
-        loaded_snapshot, criteria_source_reference, criteria_source_revision,
-    )
+    if loaded_snapshot is not None:
+        stale_issue = changed_issue_number(
+            loaded_snapshot, criteria_source_reference, criteria_source_revision,
+        )
+        stale_requirements = stale_issue is not None or pr_description_changed(
+            loaded_snapshot, criteria_source_reference, criteria_source_revision,
+        )
     criteria_summary_placeholder = st.empty()
     criteria_validation_placeholder = st.container()
     confirm_action_placeholder = st.empty()
@@ -2578,12 +2735,12 @@ else:
                 else "Draft requirement"
             )
             if original_item := checklist_sources.get(criterion.criterion_id):
-                origin_label = f"Prepared checklist · {original_item.source_span}"
-                if original_item.text == criterion.text:
+                origin_label, original_text = original_item
+                if original_text == criterion.text:
                     requirement_label += f" · {origin_label}"
                 else:
                     st.caption(origin_label)
-                    st.text(original_item.text)
+                    st.text(original_text)
             st.caption(requirement_label)
             st.text(criterion.text)
             text_column, priority_column, level_column, actions_column = st.columns(
@@ -2693,7 +2850,7 @@ else:
             bool(blank_criterion_ids)
             or has_pending_requirements_draft
             or explicit_draft_resolution_required
-            or stale_pr_revision
+            or stale_requirements
             or not criteria_source_reference
             or not criteria_source_confirmer
             or (
@@ -2721,7 +2878,7 @@ else:
         st.rerun()
     if (
         confirm_clicked and not explicit_draft_resolution_required
-        and not has_pending_requirements_draft and not stale_pr_revision
+        and not has_pending_requirements_draft and not stale_requirements
     ):
         state: ReviewState | None = st.session_state["review_state"]
         alpha_case = None
@@ -2822,7 +2979,13 @@ alpha_case_notice = st.session_state.pop("alpha_case_notice", None)
 if alpha_case_notice is not None:
     st.success(alpha_case_notice)
 
-if stale_pr_revision:
+if stale_issue is not None:
+    st.warning(
+        f"Confirmation and analysis are paused. Reopen issue #{stale_issue} above and review "
+        "the update, or supply a different requirements source and its revision. "
+        "Your edits and earlier confirmation are preserved."
+    )
+elif stale_requirements:
     st.warning(
         "Confirmation and analysis are paused. Review the updated PR description above "
         "or supply a different requirements source and its revision. Your edits are preserved."
@@ -2867,7 +3030,7 @@ if active_criteria_source is not None:
 
 analysis_disabled = not (
     st.session_state["snapshot"] is not None
-    and not stale_pr_revision
+    and not stale_requirements
     and st.session_state["criteria_confirmed"]
     and bool(st.session_state["criteria"])
     and not criteria_edits_pending
@@ -2963,10 +3126,18 @@ saved_comparison, saved_comparison_selection, saved_definitions = render_saved_c
     store=review_store,
     saved_review_ids=visible_saved_review_ids,
     discovery_entries=saved_discovery_entries,
+    launch=handoff_launch,
     current_is_saved=(
         review_matches_local_save and review_store_available and not source_observation_conflict
     ),
 )
+handoff_comparison = None
+if handoff_launch is not None:
+    if handoff_launch.requirements_only:
+        if handoff_launch.selection == st.session_state.get("saved_requirements_selection"):
+            handoff_comparison = saved_definitions
+    elif handoff_launch.selection == saved_comparison_selection:
+        handoff_comparison = saved_comparison
 if bundle is None:
     with review_header:
         render_intake_guide(
@@ -3012,13 +3183,29 @@ else:
     if comparison is None and comparison_base is not None:
         try:
             comparison = compare_reviews(comparison_base, bundle)
-        except ValueError:
+        except ValueError as error:
             st.session_state["comparison_base_bundle"] = None
-            st.warning(
-                "The previous review cannot be compared with this analysis because the pull "
-                "request, exact head identity, confirmed criteria, or criteria source changed. "
-                "No prior decisions were carried forward."
+            refresh = st.session_state.pop("refresh_source", None)
+            pair = (
+                refresh.changed_definitions(comparison_base, review_state, error)
+                if refresh and review_state else None
             )
+            if pair:
+                st.session_state["refreshed_requirements_pair"] = pair
+            else:
+                st.warning(
+                    "The previous review cannot be compared with this analysis because the pull "
+                    "request, exact head identity, confirmed criteria, or criteria source changed. "
+                    "No prior decisions were carried forward."
+                )
+    if review_state is not None:
+        offer_refreshed_requirements(
+            review_store, review_state,
+            available=(
+                review_matches_local_save and review_store_available
+                and not source_observation_conflict
+            ),
+        )
     comparison_visible = (
         comparison is not None and not source_observation_conflict
         and not st.session_state["review_save_conflict"]
@@ -3596,6 +3783,7 @@ else:
             st.caption(f"Decision impact: {decision_guidance(decision)}")
         elif not final_acceptance_recorded:
             st.caption("Select a decision to see its deterministic gate impact.")
+        decision_brief_slot = st.container()
         resolution_note = st.text_area(
             "Reviewer note", key="resolution_note", disabled=final_acceptance_recorded,
         )
@@ -3659,6 +3847,9 @@ else:
                     st.session_state["review_state"] = review_state
                     st.session_state["bundle"] = review_state.bundle
                     bundle = review_state.bundle
+                    continue_return_after_decision(
+                        inspection_fingerprint, review_state, selected_id, decision_reviewer,
+                    )
                     st.session_state["resolution_form_reset_pending"] = True
                     st.session_state["resolution_save_notice"] = (
                         "Human resolution appended to the local review history."
@@ -3947,7 +4138,7 @@ else:
         change_observation = current_change_observation(bundle, selected_id)
         with st.expander(
             EXTERNAL_VERIFICATION_LABEL,
-            expanded=change_observation is not None,
+            expanded=change_observation is not None or _runtime_draft_pending(),
         ):
             runtime_form_id = st.session_state["runtime_verification_form_id"]
             runtime_key = partial(_runtime_widget_key, form_id=runtime_form_id)
@@ -3980,14 +4171,55 @@ else:
                     key=f"start_runtime_recheck_{recheck_context}",
                     disabled=not can_recheck,
                 ) and can_recheck:
-                    # Rotate the form before seeding it, retiring any old submit payload.
-                    _clear_runtime_evidence_draft()
-                    new_form = st.session_state["runtime_verification_form_id"]
-                    st.session_state[_runtime_widget_key("runtime_scenario", new_form)] = (
-                        change_observation.scenario
+                    _seed_runtime_setup(change_observation)
+                    st.rerun()
+            # Editing the observation retires the comparison UI. Keep its two exact pins
+            # on the new form until an explicit decision or discard.
+            repeat_draft = st.session_state.get("repeat_build_draft")
+            repeat_valid = True
+            repeat_prior = None
+            if repeat_draft is not None:
+                if (
+                    can_suggest_verification and decision_reviewer_ready
+                    and repeat_draft.selection.current_fingerprint == inspection_fingerprint
+                    and repeat_draft.criterion_id == selected_id
+                    and repeat_draft.reviewer == decision_reviewer.strip()
+                    and repeat_draft.form_id == runtime_form_id
+                    and not has_pending_requirements_draft and not has_pending_criteria_draft
+                    and not has_pending_criteria_authoring_draft and not has_pending_criteria_source
+                ):
+                    repeat_prior, _ = render_failure_setup(review_store, repeat_draft, active=True)
+                repeat_valid = repeat_prior is not None
+                if not repeat_valid:
+                    st.warning(
+                        "The baseline, target or reviewer no longer matches this draft. "
+                        "Keep your notes and restore the context or discard the draft."
                     )
-                    st.session_state[_runtime_widget_key("runtime_environment", new_form)] = (
-                        change_observation.environment
+                if st.button("Discard baseline draft", key=f"discard_repeat_{runtime_form_id}"):
+                    _clear_runtime_evidence_draft()
+                    st.rerun()
+            elif (
+                saved_comparison_selection is not None and saved_comparison is not None
+                and saved_comparison_selection.history_index is None
+                and can_suggest_verification and decision_reviewer_ready
+                and not inspection_paused and not final_acceptance_recorded
+                and runtime_resolution is None and not _runtime_draft_pending()
+                and any(
+                    r.criterion_id == selected_id
+                    and r.previous_decision is HumanDecision.CHANGE_REQUIRED
+                    for r in saved_comparison.changed_human_resolutions
+                )
+            ):
+                setup, use_setup = render_failure_setup(
+                    review_store, RepeatDraft(
+                        saved_comparison_selection, selected_id, decision_reviewer.strip(),
+                        runtime_form_id,
+                    ), active=False,
+                )
+                if use_setup and setup is not None:
+                    st.session_state["repeat_build_draft"] = RepeatDraft(
+                        saved_comparison_selection, selected_id, decision_reviewer.strip(),
+                        _seed_runtime_setup(setup),
                     )
                     st.rerun()
             runtime_artifact = st.text_input(
@@ -4002,9 +4234,10 @@ else:
                 "Environment (required)", key=runtime_key("runtime_environment"),
                 disabled=final_acceptance_recorded,
             )
-            if change_observation is not None:
+            previous_check = repeat_prior or change_observation
+            if previous_check is not None:
                 for caution in recheck_cautions(
-                    change_observation, artifact_reference=runtime_artifact,
+                    previous_check, artifact_reference=runtime_artifact,
                     scenario=runtime_scenario, environment=runtime_environment,
                 ):
                     st.warning(caution)
@@ -4061,12 +4294,13 @@ else:
                 )
             enabled_verification = None
             if (
-                not missing_runtime_fields and not final_acceptance_recorded
+                repeat_valid and not missing_runtime_fields and not final_acceptance_recorded
                 and not source_observation_conflict and not _junit_audit_draft_pending()
             ):
                 # A click on an E3 form cannot also promote its contents to E4.
                 enabled_verification = (
                     inspection_fingerprint, selected_id, runtime_form_id, runtime_level,
+                    repeat_draft,
                     source_text_sha256(json.dumps((required_runtime_fields, runtime_limitations))),
                 )
                 st.session_state["enabled_runtime_verification"] = enabled_verification
@@ -4118,7 +4352,7 @@ else:
                             ],
                         )
                         if request_changes:
-                            review_state = append_runtime_change_request(
+                            proposed = append_runtime_change_request(
                                 review_state, runtime_evidence,
                                 comment=f"Changes requested. {runtime_result.strip()}",
                             )
@@ -4131,12 +4365,22 @@ else:
                                 runtime_evidence_id=runtime_form_id,
                                 reviewer=normalized_runtime_reviewer,
                             )
-                            review_state = append_external_verification(
+                            proposed = append_external_verification(
                                 review_state, runtime_evidence, verification_event
                             )
+                        if repeat_draft is not None:
+                            proposed = repeat_draft.save(review_store, proposed)
+                            st.session_state["saved_review_fingerprint"] = (
+                                _review_state_fingerprint(proposed)
+                            )
+                        review_state = proposed
                         st.session_state["review_state"] = review_state
                         st.session_state["bundle"] = review_state.bundle
                         bundle = review_state.bundle
+                        continue_return_after_decision(
+                            inspection_fingerprint, review_state, selected_id,
+                            normalized_runtime_reviewer,
+                        )
                         _clear_runtime_evidence_draft()
                         st.session_state["runtime_evidence_save_notice"] = (
                             "Observation saved and changes requested. Final acceptance is blocked."
@@ -4144,8 +4388,11 @@ else:
                             "External verification and reviewer decision recorded together."
                         )
                         st.rerun()
-                    except ValueError:
+                    except (OSError, ValueError):
                         st.error(
+                            "Could not save this repeat check. Recheck both saved builds and "
+                            "your observation. Your draft is still available."
+                            if repeat_draft is not None else
                             "Change request could not be saved. "
                             "Check required fields and select E3."
                             if request_changes else
@@ -4681,6 +4928,7 @@ else:
             visible_positions = _history_positions(
                 review_state, inspection_fingerprint, decision_reviewer.strip(),
             )
+            timeline_panel = st.empty()
             for position, event, fields in resolution_history_rows(review_state):
                 if visible_positions is not None and position not in visible_positions:
                     continue
@@ -4745,6 +4993,16 @@ else:
             expired_by_acceptance_note=acceptance_export_expired.is_set,
             expired_by_review_draft=draft_export_expired.is_set,
         )
+        if (
+            review_state and review_state.resolution_events and expected_export_fingerprint
+            and export_has_provenance and not has_pending_current_review
+            and not review_truth_conflict
+        ):
+            with timeline_panel.container():
+                render_requirement_timeline(
+                    review_state, visible_positions, decision_reviewer.strip(),
+                    expected_export_fingerprint, prepare_review_download, review_export_expired,
+                )
         if comparison_visible and not has_pending_current_review:
             if saved_comparison_selection is not None:
                 prepare_comparison = partial(
@@ -4791,9 +5049,23 @@ else:
                 store_available=review_store_available,
                 has_pending_inputs=actual_pending_review_input or has_pending_scope_draft,
             )
+        inbox_return = st.session_state.get("handoff_return")
+        if inbox_return and (
+            review_truth_conflict or inbox_return.fingerprint != expected_export_fingerprint
+            or inbox_return.reviewer != decision_reviewer.strip()
+        ):
+            st.session_state.pop("handoff_return", None)
+            inbox_return = None
+        inspection = st.session_state.get("handoff_inspection")
+        if inspection and (
+            review_truth_conflict or inspection.fingerprint != expected_export_fingerprint
+            or inspection.reviewer != decision_reviewer.strip() or inbox_return
+        ):
+            detach_ci_inspection()
+            inspection = None
         st.markdown("### Verification")
         ci_view = render_criterion_ci_status(
-            bundle, before_note=before_note,
+            bundle, before_note=before_note, inbox_return=inbox_return, inspection=inspection,
             available=not review_truth_conflict,
             draft_context=acceptance_note_context if not record_blocked else None,
             prepare_download=(
@@ -4805,7 +5077,7 @@ else:
         )
         definitions = tuple(item for item in (
             retained_definitions,
-            DefinitionBaseline(saved_definitions) if saved_definitions else None,
+            saved_definitions,
         ) if item is not None)
         queue_key = queue_context(
             review_fingerprint, decision_reviewer, comparison, ci_view, definitions,
@@ -4828,12 +5100,58 @@ else:
                     allow_trace=before_note is not None and not has_pending_current_review,
                 )
             with queue_panel:
+                if (
+                    can_suggest_verification and not final_acceptance_recorded
+                    and expected_export_fingerprint is not None and export_has_provenance
+                    and decision_reviewer_ready
+                ):
+                    returned = render_verification_session(
+                        bundle, selected_id=selected_id, reviewer=decision_reviewer,
+                        context=queue_key, pending=inspection_paused, view=ci_view,
+                        start_from=handoff_comparison,
+                        inbox_sheet=inbox_return.payload if inbox_return else None,
+                        reference_notes=inbox_return.reference_notes if inbox_return else (),
+                        finish_inbox=bool(
+                            inbox_return and finish_request == (inbox_return, selected_id)
+                        ),
+                        comparisons=(
+                            *((comparison,) if comparison else ()),
+                            *definitions,
+                        ),
+                        inspect=partial(
+                            _request_inspection, inspection_fingerprint, context=queue_key,
+                        ),
+                        prepare=partial(
+                            prepare_review_download,
+                            expired_by_review_change=review_export_expired.is_set,
+                            baseline=saved_comparison_selection or (
+                                st.session_state.get("saved_requirements_selection")
+                                if saved_definitions is not None else None
+                            ),
+                        ),
+                    )
+                    if returned and not _criterion_detail_draft_pending():
+                        _clear_runtime_evidence_draft()
+                        new_form = st.session_state["runtime_verification_form_id"]
+                        for field, text in returned.model_dump().items():
+                            widget = _runtime_widget_key(f"runtime_{field}", new_form)
+                            st.session_state[widget] = text
+                        st.session_state[_runtime_widget_key("runtime_reviewer", new_form)] = (
+                            decision_reviewer.strip()
+                        )
+                        st.rerun()
                 queue_rows = render_review_queue(
                     bundle, comparison=comparison, definitions=definitions,
                     ci_view=ci_view, coverage=coverage_by_id,
                     actions=next_action_by_id, pending=inspection_paused, context=queue_key,
                     inspect=partial(_request_inspection, inspection_fingerprint, context=queue_key),
                 )
+        if (
+            can_suggest_verification and not review_truth_conflict and decision_reviewer_ready
+            and expected_export_fingerprint is not None and export_has_provenance
+        ):
+            with decision_brief_slot:
+                render_decision_brief(bundle, selected_id, queue_key, ci_view)
         if (
             can_suggest_verification and not review_truth_conflict
             and st.session_state["deleted_review_save_fingerprint"] is None
@@ -5254,7 +5572,7 @@ has_source = st.session_state["snapshot"] is not None
 has_criteria = bool(st.session_state["criteria"])
 criteria_are_confirmed = (
     st.session_state["criteria_confirmed"]
-    and not stale_pr_revision
+    and not stale_requirements
     and not criteria_edits_pending
     and not has_pending_criteria_source
     and not has_missing_active_provenance

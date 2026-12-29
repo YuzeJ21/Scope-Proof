@@ -257,6 +257,88 @@ def test_worksheet_can_include_only_the_active_ci_positions_without_touching_the
     assert saved.read_bytes() == data
 
 
+def test_explain_disputed_requirement_beside_a_draft_matches_offline(workbench, capsys):
+    from scopeproof_core.cli import main
+
+    app, storage, state, previous, current = workbench
+    record = storage / f"{state.review.review_id}.json"
+    before = record.read_bytes()
+    now = json.loads(current)
+    now["runs"][1]["outcomes"]["category_filter"] = "passed"
+    current = json.dumps(now).encode()
+    _upload(_enable(_upload(app, current)), previous, previous=True)
+    app.text_area(key="resolution_note").set_value("Private draft").run()
+
+    def briefs():
+        assert not app.exception
+        return [t.value for t in app.code if t.value.startswith("Decision brief · ")]
+
+    assert not briefs()
+    toggle, = (t for t in app.toggle if t.label == "Explain this requirement")
+    toggle.set_value(True).run()
+    text, = briefs()
+    assert text.startswith("Decision brief · AC-01")
+    assert "Finding · partial · E1 · Required E3" in text and "export_query.py L1" in text
+    assert "Evidence at required level E3" in text
+    assert "Conflicting results on this commit · Unknown" in text
+    assert "Report rows · #1 Other commit (Passed) · #2 Passed · #3 Explicitly skipped" in text
+    assert sha256(previous).hexdigest() in text and sha256(current).hexdigest() in text
+    assert all(word not in text for word in ("Private draft", "https://", "category_filter"))
+    for name, data in (("old", previous), ("new", current)):
+        (storage.parent / name).write_bytes(data)
+    capsys.readouterr()
+    assert main([
+        "explain", state.review.review_id, "--criterion", "AC-01", "--storage-dir", str(storage),
+        "--manifest", str(storage.parent / "new"),
+        "--previous-manifest", str(storage.parent / "old"),
+    ]) == 0
+    assert capsys.readouterr().out.strip() == text
+    app.text_input(key="decision_reviewer").set_value("Another reviewer").run()
+    assert not briefs()
+    assert app.text_area(key="resolution_note").value == "Private draft"
+    assert app.selectbox(key="resolution_decision").value is None
+    assert app.session_state["review_state"] == state and record.read_bytes() == before
+
+
+def test_optional_explanation_questions_are_local_and_expire_with_the_ci(workbench):
+    app, storage, state, previous, current = workbench
+    record = storage / f"{state.review.review_id}.json"
+    before = record.read_bytes()
+    now = json.loads(current)
+    now["runs"][1]["outcomes"]["category_filter"] = "passed"
+    _upload(_enable(_upload(app, json.dumps(now).encode())), previous, previous=True)
+    app.text_area(key="resolution_note").set_value("Private reasoning").run()
+
+    def enable(label):
+        next(t for t in app.toggle if t.label == label).set_value(True).run()
+        assert not app.exception
+
+    enable("Explain this requirement")
+    enable("Ask a local assistant which assumptions to question")
+    prompt, = (t.value for t in app.code if "assumptions" in t.value)
+    assert all(word not in prompt for word in (
+        "Private reasoning", "Local reviewer", state.review.head_sha, "category_filter",
+        "AC-01", "export_query", "E3", "Passed", "Conflicting",
+    ))
+    request = json.loads(prompt.splitlines()[-1])
+    raw = json.dumps({
+        "context": request["context"],
+        "questions": [{"sentence": 1, "assumption": "consistency"}],
+    })
+    field, = (t for t in app.text_area if t.label == "Decision questions (JSON)")
+    field.set_value(raw).run()
+    assert not app.exception
+    text, = (t.value for t in app.code if "Optional question" in t.value)
+    assert "Previous input · AC-01 #1" in text and "Current input · AC-01 #1" in text
+    assert "conflicting results" in text
+    assert "Private reasoning" not in text
+    _upload(app, current)
+    assert not any("Optional question" in t.value for t in app.code)
+    assert app.text_area(key="resolution_note").value == "Private reasoning"
+    assert app.selectbox(key="resolution_decision").value is None
+    assert app.session_state["review_state"] == state and record.read_bytes() == before
+
+
 def test_unrelated_failure_and_missing_retest_remain_visible_beside_conflicts(workbench):
     app, storage, state, _, original = workbench
     record = storage / f"{state.review.review_id}.json"
@@ -2139,11 +2221,262 @@ def test_link_only_comparison_keeps_outcomes_and_saved_decision_clear(workbench,
     assert table.value["Context change"].tolist() == ["Source"] * 3
 
 
-def test_missing_attempt_is_visible_in_upload_and_reopened_history(workbench, monkeypatch):
+@pytest.mark.parametrize("mode", ["manifest", "comparison", "conflict", "saved"])
+def test_recover_inspected_job_into_the_original_ci_without_another_lookup(
+    tmp_path, monkeypatch, mode,
+):
+    from unittest.mock import patch
+
+    from scopeproof_core.github.discovery import inspect_jobs, inspect_recovery_attempt
+    from tests.verification.test_recovery_checklist import (
+        attempt_api,
+        gap_sources,
+        public_recovery_state,
+    )
+
+    state = public_recovery_state()
+    store = JsonReviewStore(tmp_path / "reviews")
+    record = store.save(state)
+    before = record.read_bytes()
+    monkeypatch.setenv(WORKBENCH_STORAGE_ENV, str(store.directory))
+    monkeypatch.delenv(CI_MANIFEST_DIR_ENV, raising=False)
+    app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    app = _reopen(app, state.review.review_id)
+    current = json.loads(gap_sources()[2])
+    current["runs"] = current["runs"][:2]
+    for run in current["runs"]:
+        run["source_url"] = run["source_url"].split("#")[0]
+    current["runs"][0]["outcomes"]["category_filter"] = "passed"
+    payload = json.dumps(current).encode()
+    earlier = json.loads(payload)
+    earlier["runs"].pop()
+    if mode == "conflict":
+        earlier["runs"][0]["outcomes"]["category_filter"] = "failed"
+    if mode == "saved":
+        from scopeproof_core.reviews.ci_comparison import compare_ci_status
+        from scopeproof_core.reviews.ci_continuation import export_ci_continuation
+
+        pair = compare_ci_status(state.bundle, json.dumps(earlier).encode(), payload)
+        _upload_resume_file(_resume(app), export_ci_continuation(pair).encode())
+    else:
+        _upload(app, payload)
+        if mode in ("conflict", "comparison"):
+            _upload(_enable(app), json.dumps(earlier).encode(), previous=True)
+    calls = []
+    transport = attempt_api(state, calls, 2, matrix=True)
+    downloads = _capture_downloads(monkeypatch, "Download prepared manifest")
+    comparison_files = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
+    app.checkbox(key="show_verification_session").check().run()
+    next(m for m in app.multiselect if m.label == "Checks to take offline").set_value(
+        ["AC-01"],
+    ).run()
+    next(t for t in app.toggle if t.label == "Plan CI recovery").set_value(True).run()
+
+    def click(label):
+        next(b for b in app.button if b.label == label).click().run()
+        assert not app.exception
+
+    with (
+        patch("apps.web.ci_discovery.inspect_recovery_attempt",
+              side_effect=lambda *a: inspect_recovery_attempt(*a, transport=transport)),
+        patch("apps.web.ci_discovery.inspect_jobs",
+              side_effect=lambda *a: inspect_jobs(*a, transport=transport)),
+    ):
+        click("Inspect recovery evidence · Run 77 · Attempt 2")
+        click("Check cited jobs")
+        click("Check next 20 jobs")
+        assert len(calls) == 12
+    launch = "Prepare the selected job report"
+    if mode == "conflict":
+        assert not any(b.label == launch for b in app.button)
+        assert any("does not retain all previous runs" in t.value for t in app.caption)
+        assert not downloads and record.read_bytes() == before
+        return
+    selector = next(s for s in app.selectbox if s.label == "Job that produced the missing report")
+    assert selector.value is None and not any(s.startswith("41 ·") for s in selector.options)
+    selector.select(selector.options[0]).run()
+    click(launch)
+    assert not any(b.label == "Refresh GitHub runs" for b in app.button)
+
+    def upload_report(raw, name="test.json"):
+        field = next(u for u in app.file_uploader if u.label == "Missing attempt results")
+        field.set_value((name, raw, "application/octet-stream")).run()
+        assert not app.exception
+
+    def confirmations():
+        return [c for c in app.checkbox if c.label.startswith("I confirm the tested commit")]
+
+    source = f"https://github.com/{state.review.repository}/actions/runs/77/attempts/2/job/1"
+    report = dict(
+        current["runs"][0], run_id="found", source_url=source,
+        outcomes={"category_filter": "failed"},
+    )
+    if mode == "manifest":
+        xml = b'<testsuite name="x"><testcase name="csv_header"/></testsuite>'
+        upload_report(xml, "report.xml")
+        fields = {t.label: t.value for t in app.text_input}
+        assert fields["Missing attempt tested commit"] == ""
+        assert fields["Missing attempt HTTPS attempt URL"] == source
+        assert not confirmations()
+        wrong = dict(report, source_url=source[:-1] + "2")
+        upload_report(json.dumps(dict(current, runs=[wrong])).encode())
+        assert not confirmations() and any("selected job" in e.value for e in app.error)
+    upload_report(json.dumps(dict(current, runs=[report])).encode())
+    assert not downloads and not confirmations()[0].value
+    confirmations()[0].check().run()
+    assert not app.exception
+    download = downloads[-1]
+    rows = json.loads(download())["runs"]
+    assert rows == [current["runs"][0], report, current["runs"][1]]
+    assert any("Conflicting" in str(d.value) for d in app.dataframe)
+    from scopeproof_core.reviews.ci_continuation import load_ci_continuation
+
+    comparison_file = comparison_files[-1]
+    result = load_ci_continuation(state.bundle, comparison_file().encode())
+    assert result.previous_payload == payload and result.current_payload == download().encode()
+    assert app.button(key="add_final_acceptance_note").disabled
+    if mode == "saved":
+        click("Return to original CI")
+        assert comparison_files[-1]() == export_ci_continuation(pair)
+    elif mode == "manifest":
+        app.text_input(key="decision_reviewer").set_value("Another reviewer").run()
+    else:
+        _upload(app, payload + b" ")
+    assert not any(u.label == "Missing attempt results" for u in app.file_uploader)
+    _expired(download)
+    _expired(comparison_file)
+    assert record.read_bytes() == before and len(calls) == 12
+
+
+def test_inspect_the_cited_job_from_a_recovery_checklist(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    from scopeproof_core.github.discovery import (
+        inspect_jobs,
+        inspect_more_artifacts,
+        inspect_recovery_attempt,
+    )
+    from tests.verification.test_recovery_checklist import (
+        attempt_api,
+        partial_jobs,
+        public_recovery_state,
+    )
+
+    state = public_recovery_state()
+    store = JsonReviewStore(tmp_path / "reviews")
+    record = store.save(state)
+    before = record.read_bytes()
+    monkeypatch.setenv(WORKBENCH_STORAGE_ENV, str(store.directory))
+    monkeypatch.delenv(CI_MANIFEST_DIR_ENV, raising=False)
+    app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+    app = _reopen(app, state.review.review_id)
+    _, previous, current = partial_jobs()
+    calls = []
+    transport = attempt_api(state, calls, 1, matrix=True)
+    downloads = _capture_downloads(monkeypatch, "Download CI recovery checklist")
+    with (
+        patch("apps.web.ci_discovery.inspect_recovery_attempt",
+              side_effect=lambda *a: inspect_recovery_attempt(*a, transport=transport)),
+        patch("apps.web.ci_discovery.inspect_jobs",
+              side_effect=lambda *a: inspect_jobs(*a, transport=transport)),
+        patch("apps.web.ci_discovery.inspect_more_artifacts",
+              side_effect=lambda *a: inspect_more_artifacts(*a, transport=transport)),
+    ):
+        app = _upload(_enable(_upload(app, current)), previous, previous=True)
+        app.checkbox(key="show_verification_session").check().run()
+        next(m for m in app.multiselect if m.label == "Checks to take offline").set_value(
+            ["AC-01"],
+        ).run()
+        next(t for t in app.toggle if t.label == "Plan CI recovery").set_value(True).run()
+        assert not calls and not app.exception
+        original = downloads[-1]()
+        label = "Inspect recovery evidence · Run 77 · Attempt 1"
+        next(b for b in app.button if b.label == label).click().run()
+        assert not app.exception and len(calls) == 4
+        assert any("Run 77 · attempt 1" in t.value for t in app.text)
+        next(b for b in app.button if b.label == "Check cited jobs").click().run()
+        assert not app.exception and len(calls) == 8
+        assert any("Job 41" in w.value and "not yet listed" in w.value for w in app.warning)
+        next(b for b in app.button if b.label == "Check next 20 jobs").click().run()
+        assert not app.exception and len(calls) == 12
+        next(b for b in app.button if b.label == "Check next 20 artifacts").click().run()
+        assert not app.exception and len(calls) == 16
+        frame, = [d.value for d in app.dataframe if "Artifact ID" in d.value]
+        assert frame["Artifact ID"].tolist()[-1] == "#21"
+        assert any("AC-01" in w.value and "Job 41" in w.value and "skipped" in w.value
+                   for w in app.warning)
+        assert downloads[-1]() == original
+        app.text_input(key="decision_reviewer").set_value("Another reviewer").run()
+        assert not any("jobs" in b.label for b in app.button)
+        assert len(calls) == 16
+    assert record.read_bytes() == before
+
+
+def test_recovery_shows_lost_job_despite_no_missing_attempt(
+    workbench, tmp_path, monkeypatch, capsys,
+):
+    from tests.verification.test_recovery_checklist import partial_jobs, recovery_output
+
+    app, storage, state, _, _ = workbench
+    _, previous, current = partial_jobs()
+    downloads = _capture_downloads(monkeypatch, "Download CI recovery checklist")
+    app = _upload(_enable(_upload(app, current)), previous, previous=True)
+    app.checkbox(key="show_verification_session").check().run()
+    checks = next(m for m in app.multiselect if m.label == "Checks to take offline")
+    checks.set_value(["AC-01"]).run()
+    next(t for t in app.toggle if t.label == "Plan CI recovery").set_value(True).run()
+    assert not app.exception
+    assert any(
+        "AC-01" in t.value and "No longer reported" in t.value
+        and "Run 77" in t.value and "Job 41" in t.value for t in app.text
+    )
+    download = downloads[-1]
+    expected = recovery_output(storage, state, previous, current, tmp_path, capsys)
+    assert download().strip() == expected
+    next(m for m in app.multiselect if m.label == "Checks to take offline").set_value(
+        ["AC-03"],
+    ).run()
+    _expired(download)
+    assert not json.loads(downloads[-1]()).get("lost_observations")
+    assert JsonReviewStore(storage).load(state.review.review_id) == state
+
+
+def test_recovery_checklist_matches_cli_and_expires_after_input_changes(
+    workbench, tmp_path, monkeypatch, capsys,
+):
+    from tests.verification.test_recovery_checklist import gap_sources, recovery_output
+
+    app, storage, state, _, replacement = workbench
+    _, previous, current = gap_sources()
+    downloads = _capture_downloads(monkeypatch, "Download CI recovery checklist")
+    app = _upload(_enable(_upload(app, current)), previous, previous=True)
+    app.checkbox(key="show_verification_session").check().run()
+    next(m for m in app.multiselect if m.label == "Checks to take offline").set_value(
+        ["AC-01"],
+    ).run()
+    assert not downloads
+    next(t for t in app.toggle if t.label == "Plan CI recovery").set_value(True).run()
+    assert not app.exception
+    assert any("Run 77" in t.value and "2 through 3" in t.value for t in app.text)
+    assert any("Previous report 2" in t.value and "attempt 2" in t.value for t in app.text)
+    download = downloads[-1]
+    expected = recovery_output(storage, state, previous, current, tmp_path, capsys)
+    assert download().strip() == expected
+    _upload(app, replacement)
+    _expired(download)
+    assert JsonReviewStore(storage).load(state.review.review_id) == state
+
+
+@pytest.mark.parametrize("with_skips", [False, True])
+def test_missing_attempt_is_visible_in_upload_and_reopened_history(
+    workbench, monkeypatch, with_skips,
+):
     downloads = _capture_downloads(monkeypatch, _RESUME_FILE_DOWNLOAD)
     app, _, _, previous, current = workbench
     payload = json.loads(current)
     payload["runs"][-1]["run_id"] = "77/attempts/3"
+    if not with_skips:
+        payload["runs"][-1]["outcomes"] = {"row_entitlement": "failed"}
     notice = "Run 77 is missing attempts 1 through 2 for this commit."
     app = _upload(app, json.dumps(payload).encode())
     assert any(notice in w.value for w in _panel(app).get("warning"))
@@ -2156,7 +2489,13 @@ def test_missing_attempt_is_visible_in_upload_and_reopened_history(workbench, mo
     assert not app.exception
     rows, = [frame.value for frame in app.dataframe if "Next action" in frame.value.columns]
     affected = rows["Next action"].str.contains(notice, regex=False)
-    assert rows.loc[affected, "Requirement"].tolist() == ["AC-02"]
+    # The incomplete workflow includes explicit skips even when another report
+    # supplies an effective pass or failure for the same test on this commit.
+    expected = ["AC-01", "AC-02", "AC-03"] if with_skips else ["AC-02"]
+    assert rows.loc[affected, "Requirement"].tolist() == expected
+    assert rows.set_index("Requirement")["Reported CI"].to_dict() == {
+        "AC-01": "Failed", "AC-02": "Failed", "AC-03": "Passed",
+    }
     assert downloads[-1]().encode() == saved
 
 
@@ -4385,7 +4724,22 @@ def test_reattached_zip_members_preserve_local_provenance_and_recheck_decisions(
             _upload(_enable(app), first, previous=True)
     _by_label(app.checkbox, "Check saved run reports").check().run()
     _by_label(app.multiselect, "Runs to check").set_value(["retry", "private_job_id"]).run()
-    _reattach_zip_member(app, "retry", raw, "private-b.json")
+    if mode == "manifest":
+        _by_label(app.file_uploader, "Report for retry").set_value(
+            ("jobs.zip", raw, "application/zip"),
+        ).run()
+        _by_label(app.text_input, "Prior report SHA-256 for retry").set_value(
+            sha256(second).hexdigest().upper(),
+        ).run()
+        picker = _by_label(app.selectbox, "Report in ZIP for retry")
+        assert picker.value is None and any(t.value == "private-b.json" for t in app.text)
+        assert "private-a.json" in picker.options and not _has_download(app)
+        _by_label(app.text_input, "Prior ZIP SHA-256 for retry").set_value("0" * 64).run()
+        assert not any(t.value == "private-b.json" for t in app.text)
+        _by_label(app.text_input, "Prior ZIP SHA-256 for retry").set_value("").run()
+        _by_label(app.selectbox, "Report in ZIP for retry").select("private-b.json").run()
+    else:
+        _reattach_zip_member(app, "retry", raw, "private-b.json")
     assert not _has_download(app)
     _reattach_zip_member(app, "private_job_id", raw, "private-a.json")
     warning = "Report rows 1, 2 share the same ZIP"
@@ -5321,7 +5675,7 @@ def test_replacing_history_does_not_clear_missing_attempt_guidance(workbench, do
     assert record.read_bytes() == before
 
 
-@pytest.mark.parametrize("loss", ["absent", "partial", "skip"])
+@pytest.mark.parametrize("loss", ["absent", "partial", "skip", "unversioned-job"])
 def test_lost_attempt_results_stay_visible_after_reopening(
     workbench, monkeypatch, downloads, loss,
 ):
@@ -5341,6 +5695,11 @@ def test_lost_attempt_results_stay_visible_after_reopening(
         two["outcomes"] = {"csv_header": "passed"}
         current.append(dict(two, outcomes={"csv_header": "skipped"}))
         notice = "Run 77 attempt 2 (retry) now reports only a skip for csv_header."
+    elif loss == "unversioned-job":
+        two["source_url"] = "https://github.com/constructed/export/actions/runs/78/job/41"
+        two["outcomes"] = {"csv_header": "passed", "category_filter": "passed"}
+        current.append(dict(two, run_id="trimmed", outcomes={"category_filter": "passed"}))
+        notice = "Run 78 job 41 (retry) no longer reports csv_header."
     elif loss == "partial":
         two["outcomes"]["category_filter"] = "passed"
         current.append(dict(two, outcomes={"category_filter": "passed"}))
@@ -5912,7 +6271,21 @@ def test_saved_job_summary_recheck_binds_attempt_archive_and_original_xml(workbe
         return archive, summary
 
     payload, text = archive_and_summary(2, second.payload)
-    _reattach_zip_member(app, run, payload, "other.xml")
+    _by_label(app.file_uploader, f"Report for {run}").set_value(
+        ("run.zip", payload, "application/zip"),
+    ).run()
+    summary_check = "Check GitHub job summary for " + run
+    _by_label(app.checkbox, summary_check).check().run()
+    wrong = text.replace(base + "2", base + "1")
+    _by_label(app.text_area, run + " job summary").set_value(wrong).run()
+    assert not any(t.value == "private.xml" for t in app.text)
+    assert any("exact saved run" in e.value for e in app.error)
+    _by_label(app.text_area, run + " job summary").set_value(text).run()
+    assert not _has_download(app) and any(t.value == "private.xml" for t in app.text)
+    assert _by_label(app.selectbox, "Report in ZIP for").value is None
+    _by_label(app.checkbox, summary_check).uncheck().run()
+    assert not any(t.value == "private.xml" for t in app.text)
+    _by_label(app.selectbox, "Report in ZIP for").select("other.xml").run()
     original = downloads[-1]
     _by_label(app.checkbox, "Check GitHub job summary for " + run).check().run()
     assert not _has_download(app)
@@ -5925,7 +6298,6 @@ def test_saved_job_summary_recheck_binds_attempt_archive_and_original_xml(workbe
     assert _has_download(app) and not app.exception
     checked = downloads[-1]
     assert "4567321" not in checked() and sha256(payload).hexdigest() not in checked()
-    wrong = text.replace(base + "2", base + "1")
     _by_label(app.text_area, run + " job summary").set_value(wrong).run()
     assert not _has_download(app) and any("exact saved run" in e.value for e in app.error)
     _expired(checked)
@@ -5964,6 +6336,7 @@ def test_replay_receipt_checks_all_hashes_and_keeps_github_claims_separate(workb
     with ZipFile(stream, "w") as archive:
         archive.writestr("one.xml", second.payload)
         archive.writestr("two.xml", second.payload.replace(b">private<", b">other<"))
+        archive.writestr("copy.xml", second.payload)
     raw = stream.getvalue()
     report, receipt = prepare_junit_with_fingerprints(raw, member="one.xml", opaque_ids=True)
     second = second.model_copy(update={"payload": report.encode()})
@@ -5975,11 +6348,30 @@ def test_replay_receipt_checks_all_hashes_and_keeps_github_claims_separate(workb
     run = "77/attempts/2"
     _by_label(app.multiselect, "Runs to check").set_value([run]).run()
     _by_label(app.checkbox, "Use JUnit preparation receipt").check().run()
-    _reattach_zip_member(app, run, raw, "two.xml")
-    assert not _has_download(app)
+    _by_label(app.file_uploader, f"Report for {run}").set_value(
+        ("run.zip", raw, "application/zip"),
+    ).run()
     label = "Preparation receipt for"
+
+    def candidates():
+        return [t.value.splitlines() for t in app.text if "one.xml" in t.value]
+
+    assert not _has_download(app) and not candidates()
     _by_label(app.text_area, label).set_value(receipt.model_dump_json()).run()
-    assert not _has_download(app) and any(t.value == "one.xml" for t in app.text)
+    assert candidates() == [["one.xml", "copy.xml"]]
+    picker = _by_label(app.selectbox, "Report in ZIP for")
+    assert picker.value is None and "two.xml" in picker.options and not _has_download(app)
+    wrong = receipt.model_copy(update={"archive_sha256": "0" * 64})
+    _by_label(app.text_area, label).set_value(wrong.model_dump_json()).run()
+    assert not candidates() and not _has_download(app)
+    assert any("ZIP" in error.value for error in app.error)
+    _by_label(app.text_input, "Prior report SHA-256").set_value("1" * 64)
+    _by_label(app.text_area, label).set_value(receipt.model_dump_json()).run()
+    assert not candidates() and any("conflict" in error.value for error in app.error)
+    _by_label(app.text_input, "Prior report SHA-256").set_value(receipt.report_sha256).run()
+    assert candidates() == [["one.xml", "copy.xml"]] and not _has_download(app)
+    _by_label(app.selectbox, "Report in ZIP for").select("two.xml").run()
+    assert not _has_download(app) and candidates() == [["one.xml", "copy.xml"]]
     _by_label(app.selectbox, "Report in ZIP for").select("one.xml").run()
     assert _has_download(app) and not any("Rebuild opaque" in c.label for c in app.checkbox)
     old = downloads[-1]
@@ -6098,7 +6490,18 @@ def test_original_archive_recheck_requires_selection_and_expires_identical_membe
     assert not app.exception and not _has_download(app)
     picker = "Report in ZIP for"
     assert _by_label(app.selectbox, picker).value is None
-    _by_label(app.text_input, "Prior report SHA-256").set_value(report_hash)
+    _by_label(app.text_input, "Prior report SHA-256").set_value(report_hash).run()
+    possible = ["first/check.xml", "retry/check.xml"]
+    assert any(t.value.splitlines() == possible for t in app.text) == (not opaque)
+    assert not _has_download(app)
+    if opaque:
+        assert any("rebuild" in c.value and "report SHA-256" in c.value for c in app.caption)
+        _by_label(app.text_input, "Prior original XML SHA-256").set_value(
+            sha256(raw.payload).hexdigest(),
+        ).run()
+        assert any(t.value.splitlines() == possible for t in app.text)
+        assert _by_label(app.selectbox, picker).value is None and not _has_download(app)
+        _by_label(app.text_input, "Prior original XML SHA-256").set_value("")
     _by_label(app.selectbox, picker).select("first/check.xml").run()
     if opaque:
         assert not _has_download(app) and not any("private" in e.value for e in app.error)
@@ -6128,7 +6531,10 @@ def test_original_archive_recheck_requires_selection_and_expires_identical_membe
         assert not _has_download(app)
         assert _by_label(app.text_input, "Prior original XML").value == xml_hash
         assert any(f"{run} · Original XML SHA-256 mismatch" in t.value for t in app.text)
-        assert "first/check.xml\nretry/check.xml" in [t.value for t in app.text]
+    else:
+        _by_label(app.selectbox, picker).select("other.xml").run()
+        assert not _has_download(app)
+    assert any(t.value.splitlines() == possible for t in app.text)
     _by_label(app.selectbox, picker).select("retry/check.xml").run()
     _expired(first_download)
     if opaque:

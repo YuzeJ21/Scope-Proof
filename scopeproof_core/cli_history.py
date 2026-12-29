@@ -10,10 +10,12 @@ from scopeproof_core.reporting.criteria_comparison import (
     export_criteria_comparison_json,
     export_criteria_comparison_markdown,
 )
+from scopeproof_core.reporting.final_decision import export_final_decision
 from scopeproof_core.reporting.historical_analysis import (
     export_historical_json,
     export_historical_markdown,
 )
+from scopeproof_core.reporting.requirement_timeline import export_requirement_timeline
 from scopeproof_core.reviews.criteria_comparison import (
     locked_criteria_comparison,
     prepare_criteria_comparison,
@@ -49,6 +51,33 @@ def _decision_history(args: argparse.Namespace) -> int:
     store = JsonReviewStore(Path(args.storage_dir))
     with store.locked_load(args.review_id) as state:
         _require_owner(args.review_id, state.review.review_id)
+        if args.output is not None:
+            output = Path(args.output)
+            if (
+                (not args.criterion and args.decision_event is None)
+                or not args.expected_state_fingerprint or output.suffix.lower() != ".html"
+            ):
+                raise ValueError(
+                    "Choose --criterion or a final --decision-event, "
+                    "--expected-state-fingerprint and a new .html file."
+                )
+            if args.decision_event is not None:
+                rendered = export_final_decision(
+                    state, decision_event=args.decision_event,
+                    expected_state_fingerprint=args.expected_state_fingerprint,
+                    include_note=args.include_note,
+                )
+            else:
+                rendered = export_requirement_timeline(
+                    state, criterion_id=args.criterion,
+                    expected_state_fingerprint=args.expected_state_fingerprint,
+                    include_note=args.include_note,
+                )
+            store.require_export_destination(output)
+            atomic_create_text_with_receipt(output, rendered)
+            return 0
+        if args.include_note is not None:
+            raise ValueError("--include-note requires an HTML --output")
         catalog = build_decision_history(
             state, criterion_id=args.criterion, final_only=args.final_only,
             decision_event=args.decision_event,
@@ -130,6 +159,13 @@ def register_history_commands(commands: argparse._SubParsersAction) -> None:
     )
     decisions.add_argument(
         "--expected-state-fingerprint", help="Refuse changes since history or decision-history",
+    )
+    decisions.add_argument(
+        "--output", help="Save a criterion timeline or final decision brief as offline HTML.",
+    )
+    decisions.add_argument(
+        "--include-note", type=int, metavar="EVENT",
+        help="Include this one private saved note in the HTML. Check it before sharing.",
     )
     decisions.set_defaults(handler=_decision_history)
     export = commands.add_parser(

@@ -229,6 +229,9 @@ def test_ideas_keep_immediate_negation_with_the_quoted_action(request_plan, qual
     ("Never silently enable retries", "enable retries"),
     ("No guest may export invoices", "guest may export invoices"),
     ("No external user can read invoices", "read invoices"),
+    ("No guest is allowed to export invoices", "allowed to export invoices"),
+    ("No read-only users are permitted to export invoices", "export invoices"),
+    ("NO external user IS PERMITTED TO edit or delete", "delete"),
 ])
 def test_negative_actions_keep_the_qualifier_across_intervening_words(
     request_plan, sentence, fragment,
@@ -253,6 +256,7 @@ def test_negative_actions_keep_the_qualifier_across_intervening_words(
 @pytest.mark.parametrize("sentence", [
     "Guests must not automatically export or email files.",
     "Never delete the original.", "No external user can read invoices.",
+    "No guest is allowed to export invoices.", "No contractors are permitted to delete.",
     "The app shouldn\u2019t retry after cancellation.",
     "Guests cannot delete files unless approved.",
 ])
@@ -285,6 +289,8 @@ def test_prohibition_check_keeps_the_whole_instruction_and_requires_a_control(
 
 @pytest.mark.parametrize("wording", [
     "Guests may export.", "No more than 2 items.", "Do not.", "Not now.",
+    "Guests are allowed to export.", "No more than 2 are allowed to export.",
+    "No fewer than three are permitted to export.", "No guest is required to export.",
     "Users must not only save but also refresh.", "Allow exports. Never delete. Never delete!",
     "Save if ready; do not retry.", "Never retry or never submit.", "Show `Never retry.`",
 ])
@@ -303,6 +309,7 @@ def test_prohibition_selector_leaves_ambiguous_or_unrelated_text_to_the_reviewer
     ("If a token is not valid, show a warning.", "If a token is not valid"),
     ("Show a warning when a token is not valid.", "Show a warning"),
     ("Retry while the queue isn't empty.", "Retry"),
+    ("If no guest is allowed to export, show a warning.", "show a warning"),
 ])
 def test_negative_conditions_do_not_turn_a_required_response_into_a_prohibition(
     request_plan, sentence, partial,
@@ -625,6 +632,15 @@ def test_unquoted_checks_locate_only_constraints_outside_this_selection(
      [(3, "boundary", 1), (4, "boundary", 2)]),
     ("Save only after review unless locked.", []),
     ("Never delete the original.", [(2, "prohibition", None)]),
+    ("Guests cannot delete when the account is locked.",
+     [(2, "condition", None), (2, "prohibition", None)]),
+    ("No guest is allowed to export if access expires.",
+     [(2, "condition", None), (2, "prohibition", None)]),
+    ("Do not retry while offline.", [(2, "condition", None), (2, "prohibition", None)]),
+    ("Show a warning when the guest cannot export.", []),
+    ("Do not retry if the user cannot sign in.", []),
+    ("Guests cannot delete unless approved. Never resend.",
+     [(2, "condition", None), (2, "prohibition", None), (3, "prohibition", None)]),
     ("Save only after approval. Save only after approval.", []),
     ("Allow at most 1.5 calls per minute.", []),
     ("Save only if signed. Save only if paid. Save only if approved. "
@@ -649,9 +665,15 @@ def test_manual_shortcuts_come_only_from_unquoted_supported_sentences(
 
 @pytest.mark.parametrize("sentence,focus,expected", [
     ("Never retry.", "repeat", ["prohibition"]),
+    ("No guest is allowed to export invoices.", "permission", ["prohibition"]),
     ("Never retry.", "prohibition", []),
     ("Guests cannot delete unless approved.", "permission", ["condition", "prohibition"]),
     ("Guests cannot delete unless approved.", "condition", ["prohibition"]),
+    ("Guests cannot delete when locked.", "prohibition", ["condition"]),
+    ("Guests cannot delete when locked.", "condition", ["prohibition"]),
+    ("Do not resend until approved.", "repeat", ["condition", "prohibition"]),
+    ("No guest is permitted to export if locked.", "permission", ["condition", "prohibition"]),
+    ("Show a warning whenever the guest cannot export.", "permission", []),
     ("Save only after approval.", "recovery", ["condition"]),
     ("Allow 5 calls per minute.", "boundary", ["rate"]),
     ("Allow 5 calls per minute.", "rate", []),

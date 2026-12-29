@@ -150,7 +150,8 @@ def render_junit_mapping_draft(
         if target and selected and draft.selections:
             remaining = _select_unassigned(draft, parsed, target, selected, actor)
         suggested = render_import_guidance(
-            state.bundle, draft, artifact_bytes, parsed, target, remaining or selected, actor=actor,
+            state, draft, artifact_bytes, parsed, target, remaining or selected, actor=actor,
+            can_search=bool(reviewer and importer.strip()),
         )
         requested = remaining or suggested
         if requested and set(requested).issubset(scope_ids):

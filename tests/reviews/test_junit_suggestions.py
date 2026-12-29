@@ -375,6 +375,37 @@ def test_go_skip_must_immediately_follow_the_cited_test_header(preceding, follow
         }))
 
 
+@pytest.mark.parametrize("inline", [False, True])
+@pytest.mark.parametrize("body,marker", [
+    ('privateCase.Skip("private reason")', "Skip"),
+    ('if testing.Short() { privateCase.Skipf("%s", privateArg) }', "Skipf"),
+    ("privateCase.SkipNow()", "SkipNow"),
+    ("t.SkipNow()", None), ("logger.SkipNow()", None),
+    ("other.privateCase.SkipNow()", None), ("privateCase.SkipLater()", None),
+    ("// privateCase.SkipNow()", None), ('note := "privateCase.SkipNow()"', None),
+    ("func TestOther(privateCase *testing.T) { privateCase.SkipNow() }", None),
+])
+def test_named_go_test_skip_requires_the_declared_receiver(inline, body, marker):
+    from scopeproof_core.reviews.related_source import cited_test_declarations, saved_test_cautions
+    from tests.reviews.test_related_source import changed
+
+    header = "func Test_category_filter(privateCase *testing.T) {"
+    lines = [header + " " + body + " }"] if inline else [header, "\t" + body, "}"]
+    state = _go_review(changed("pkg/orders_test.go", *lines))
+    before = state.model_dump_json()
+    item, = cited_test_declarations(state.bundle)["Test_category_filter"]
+    warnings = saved_test_cautions(item)
+    if marker:
+        warning, = warnings
+        assert f"testing.T.{marker} can indicate" in warning and "private" not in warning
+        assert "original Go test report" in warning
+    else:
+        assert not warnings
+    if not inline:
+        assert not saved_test_cautions(item.model_copy(update={"context_excerpt": None}))
+    assert state.model_dump_json() == before
+
+
 def test_go_junit_source_keeps_each_exact_top_level_declaration():
     from scopeproof_core.importers.ci_attempt import parse_ci_attempt
     from scopeproof_core.reviews.junit_suggestions import saved_test_declarations

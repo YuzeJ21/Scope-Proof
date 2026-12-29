@@ -38,13 +38,8 @@ from scopeproof_core.reviews.criteria_comparison import (
     analysis_criteria_snapshot,
     criteria_snapshot_fingerprint,
 )
-from scopeproof_core.reviews.junit_audit import (
-    ActiveJUnitResult,
-    JUnitCaseReference,
-    active_junit_results,
-    repeated_label_passes,
-)
-from scopeproof_core.reviews.lifecycle import below_required_manual_verification_ids
+from scopeproof_core.reviews.inbox import SavedSignals
+from scopeproof_core.reviews.junit_audit import ActiveJUnitResult, JUnitCaseReference
 from scopeproof_core.reviews.related_source import saved_test_cautions
 from scopeproof_core.reviews.selected_reference_comparison import REFERENCE_RECHECK_REASON
 from scopeproof_core.schemas.models import HumanDecision, ReviewBundle
@@ -60,7 +55,10 @@ def queue_context(
         fingerprint, reviewer.strip(),
         sha256(comparison.model_dump_json(exclude_computed_fields=True).encode()).hexdigest()
         if comparison is not None else None,
-        tuple(criteria_snapshot_fingerprint(item.diff.previous) for item in definitions),
+        tuple((
+            criteria_snapshot_fingerprint(item.diff.previous), item.saved_fingerprint,
+            sorted((item.historical_decisions or {}).items()),
+        ) for item in definitions),
         ci_input_identity(view),
     )
     return sha256(json.dumps(identity).encode()).hexdigest()
@@ -168,15 +166,12 @@ def queue_entries(
                     if change.kind in ("fields_changed", "only_current"):
                         edited[change.criterion_id].append((baseline, change))
     ci = _ci_issues(ci_view)
-    repeated = repeated_label_passes(bundle)
-    imported: dict[str, list[ActiveJUnitResult]] = defaultdict(list)
-    for group in active_junit_results(bundle):
-        if group.criterion_id is not None and (group.first_issue or group.report_check):
-            imported[group.criterion_id].append(group)
+    signals = SavedSignals.from_bundle(bundle)
+    imported, repeated = signals.imports, signals.repeated
     decisions = {d.criterion_id: d for d in bundle.resolutions}
-    below = set(below_required_manual_verification_ids(bundle))
+    below = signals.below
     gaps = {f.criterion_id for f in bundle.findings if f.missing_evidence}
-    conflicts = {f.criterion_id for f in bundle.findings if f.contradictions}
+    conflicts = signals.conflicts
     blockers = set(bundle.gate.blocking_criteria)
     rows = []
     for criterion in bundle.criteria:
@@ -199,22 +194,7 @@ def queue_entries(
                 "Definition differs from baseline" if any(c.previous for _, c in edited[cid])
                 else "Only in current requirements"
             )
-        if cid in conflicts:
-            reasons.append("Recorded contradiction")
-        if any(group.counts_differ for group in imported[cid]):
-            reasons.append("Check JUnit report totals")
-        if any(group.zero_assertion_cases for group in imported[cid]):
-            reasons.append("Saved JUnit pass with zero assertions")
-        if any(group.unknown_zero_case for group in imported[cid]):
-            reasons.append("Check assertion counts in the saved JUnit report")
-        if any(group.failures for group in imported[cid]):
-            reasons.append("Saved JUnit failure")
-        if any(group.errors for group in imported[cid]):
-            reasons.append("Saved JUnit error")
-        if any(group.skipped for group in imported[cid]):
-            reasons.append("Saved JUnit skip")
-        if cid in repeated:
-            reasons.append("Check repeated JUnit label")
+        reasons.extend(signals.concerns(cid))
         if reasons and cid in gaps:
             reasons.append("Evidence gap")
         if reasons or changes[cid] or ci[cid]:
@@ -241,7 +221,7 @@ def _focus(rows: tuple[QueueEntry, ...], bundle: ReviewBundle, context: str) -> 
         "Awaiting decision": lambda r: "Awaiting decision" in r.reasons,
         "Requirement changes": lambda r: bool(r.definitions),
         "Verification": lambda r: bool(r.ci or r.changes or r.imports or r.repeated_passes),
-        "Decision rechecks": lambda r: "Recheck decision" in r.reasons,
+        "Decision rechecks": lambda r: "Awaiting decision" not in r.reasons,
     }
     options = [k for k, match in groups.items() if any(map(match, rows))]
     if len(options) == 1:
@@ -264,10 +244,6 @@ def _focus(rows: tuple[QueueEntry, ...], bundle: ReviewBundle, context: str) -> 
         return ordered
     matches = [row for row in ordered if selected in row.ci]
     st.caption(f"{selected} · {len(matches)} of {len(rows)} requirements in the queue")
-    for row in matches:
-        if "Awaiting decision" not in row.reasons:
-            cid = row.criterion_id
-            st.markdown(f"[Recheck {cid}](#recheck-{cid.lower()})")
     return sorted(ordered, key=lambda row: selected not in row.ci)
 
 
@@ -364,7 +340,7 @@ def _show_definition(
     worksheet_key: str | None = None,
 ) -> None:
     diff = baseline.diff
-    retained = baseline.historical_decisions is not None
+    retained = baseline.saved_fingerprint is None and baseline.historical_decisions is not None
     label = "Retained" if retained else "Baseline"
     st.caption(
         f"{label} revision {diff.previous.revision_number} · "
@@ -439,9 +415,9 @@ def render_review_queue(
         st.info("Save or discard pending edits before opening another requirement.")
     ordered = _focus(rows, bundle, context)
     for row in ordered:
-        if "Awaiting decision" in row.reasons:
-            cid = row.criterion_id
-            st.markdown(f"[Review {cid}](#review-{cid.lower()})")
+        action = "Review" if "Awaiting decision" in row.reasons else "Recheck"
+        cid = row.criterion_id
+        st.markdown(f"[{action} {cid}](#{action.lower()}-{cid.lower()})")
     findings = {f.criterion_id: f for f in bundle.findings}
     scope = comparison.file_scope if comparison else None
     file_links = scope.changed_criterion_links() if scope else {}

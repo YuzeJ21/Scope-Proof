@@ -891,6 +891,42 @@ def test_previous_input_needs_a_pair_and_preserves_source_direction(tmp_path, ca
         assert "job 42" in text and "Previous · run 76" in text and "Current · run 77" in text
 
 
+def test_missing_actions_attempts_use_only_the_selected_input_and_reviewed_commit(tmp_path, capsys):
+    state, manifest, *_ = ci_comparison_inputs()
+    record = JsonReviewStore(tmp_path / "reviews").save(state)
+    before = record.read_bytes()
+
+    def attempt(number, *, old=False):
+        return manifest.runs[-1].model_copy(update={
+            "run_id": f"job-{number}",
+            "source_url": f"https://github.com/{manifest.repository}/actions/runs/77/attempts/"
+                          f"{number}/job/{number + 10}",
+            "head_sha": "f" * 40 if old else state.review.head_sha,
+            "outcomes": {"csv_header": "passed"},
+        })
+
+    def make(*runs):
+        return manifest.model_copy(update={"runs": list(runs)}).model_dump_json().encode()
+
+    one, two, three = attempt(1), attempt(2), attempt(3)
+    old = make(one, attempt(2, old=True), three, attempt(2000000000))
+    current = make(one, two, three)
+    path = tmp_path / "pair.json"
+    path.write_text(export_ci_continuation(compare_ci_status(state.bundle, old, current)))
+    args = ["list-ci-runs", state.review.review_id, "--saved-comparison", str(path),
+            "--storage-dir", str(record.parent), "--missing-attempts"]
+    assert main(args) == 0
+    assert "No numbered GitHub Actions gaps" in capsys.readouterr().out
+    assert main([*args, "--input", "previous", "--criterion", "AC-03"]) == 0
+    result = capsys.readouterr().out
+    assert "Run 77 · Missing attempt 2" in result and "AC-03" in result
+    assert "4 through 1999999999" in result and len(result) < 1200
+    assert "passed" not in result and "csv_header" not in result
+    assert main([*args, "--input", "previous", "--criterion", "AC-02"]) == 0
+    assert "No numbered GitHub Actions gaps" in capsys.readouterr().out
+    assert record.read_bytes() == before
+
+
 def test_list_ci_runs_separates_other_commits_and_unknown_criteria(tmp_path, capsys):
     state, manifest, _, previous, _ = ci_comparison_inputs()
     record = JsonReviewStore(tmp_path / "reviews").save(state)

@@ -13,7 +13,7 @@ Pages workflow.
 These engineering outcomes do not create customer validation. Stage 3 is dormant and gated.
 The owner is not pursuing personal testing or qualifying participant reviews.
 
-## Current priorities — 2026-12-26
+## Current priorities — 2026-12-27
 
 | Area | Verified scope | Next decision or check |
 | --- | --- | --- |
@@ -24,7 +24,201 @@ The owner is not pursuing personal testing or qualifying participant reviews.
 | Acceptance and CI | In constructed reviews with the installed development wheel at `9c5c84f`, Streamlit AppTest flagged insufficient verification beside recorded acceptance and paused fingerprint comparisons when a CI file was rejected. Reanalysis downloads expired together on a storage conflict or draft. The [offline CLI](docs/evaluation-guide.md#check-a-decision-note-offline-in-development) matched the grouped workbench report byte for byte, distinguished reversed inputs and checked decision history without changing the saved record. | Verify draft recovery after a failed save, correcting a rejected upload and download expiry in a supported browser. |
 | Source attribution | In Streamlit AppTest, the installed development wheel from `c2bd574` loaded public PR #317 at `de7b830` without confirming criteria or starting analysis. The client matched [run 49728880018](https://github.com/YuzeJ21/Scope-Proof/actions/runs/49728880018) to the head. Its artifact exceeded the 4 MiB ZIP limit. With constructed ZIPs, the installed wheel at `5687f82` checked [job summaries](docs/evaluation-guide.md#prepare-a-comparison-from-separate-results-in-development) and numbered job links. The CLI kept a pass/fail conflict **Unknown**. Streamlit AppTest refreshed a [decision draft](docs/evaluation-guide.md#inspect-ci-while-writing-an-acceptance-note-in-development) with historical GitHub metadata and retained the conflicting attempt hint. | Verify a public ZIP from the [report-only example](examples/github-actions/junit-report.yml) or an equivalent attempt within the limit. Confirm the tested commit separately. Check draft refresh and download expiry in a supported browser. |
 | Owner pilot | The hosted pilot tests exercised restart and recovery using constructed data. | The Mac still needs persistent installation, an owner-controlled TLS choice and an encrypted off-machine recovery destination. |
-| Retrieval | The workbench locates omitted implementation lines even when tests or documentation cite the name. Names cited in documentation or contracts also stay searchable in supported test files inspected during analysis. Lookup prioritizes whole identifiers and exact Python test declarations. In Python, JavaScript and TypeScript it can suggest a camelCase call or declaration with the same ordered words for either missing source type. An exact test citation still allows a separate implementation suggestion, including simple PascalCase classes in all three languages and JavaScript or TypeScript components declared with a function body or a function binding, including simple TypeScript annotations such as `React.FC<Props>` or `(id: string) => void` and generic functions, methods and arrows with simple constraints such as `T extends Models.Order`. For Go implementations, lookup can suggest matching function and method names when the body starts on the same line. Names found only in recognized comments remain searchable, including inline JavaScript and TypeScript block comments. For plain-language requirements, a citation in one source type leaves the other searchable when the analysis inspected it. A last-resort suggestion can explain a singular or plural spelling (such as category and categories) when the same line also matches a separate word exactly. For simple JavaScript and TypeScript tests, a title or disabled declaration can prompt a search for both the implementation and an assertion. Reports flag these matches and comment-only test mentions even when implementation candidates are missing. These reading suggestions leave the eight-candidate limit and gate unchanged. R-003 criteria are confirmed. The proposed 2,116 labels are separate. | Await owner approval of those labels before scoring. Preserve the frozen thresholds. |
+| Retrieval | The workbench locates omitted implementation lines even when tests or documentation cite the name. Names cited in documentation or contracts also stay searchable in supported test files inspected during analysis. Lookup prioritizes whole identifiers and exact Python test declarations. In Python, JavaScript and TypeScript it can suggest a camelCase call or declaration with the same ordered words for either missing source type. An exact test citation still allows a separate implementation suggestion, including simple PascalCase classes in all three languages and JavaScript or TypeScript components declared with a function body or a function binding, including simple TypeScript annotations such as `React.FC<Props>` or `(id: string) => void` and generic functions, methods and arrows with simple constraints such as `T extends Models.Order`. For Go implementations, lookup can suggest matching function and method names when the body starts on the same line. In Go tests, a matching exported call takes priority over the test name alone. Names found only in recognized comments remain searchable, including inline JavaScript and TypeScript block comments. For plain-language requirements, a citation in one source type leaves the other searchable when the analysis inspected it. A last-resort suggestion can explain a singular or plural spelling (such as category and categories) when the same line also matches a separate word exactly. For simple JavaScript and TypeScript tests, a title or disabled declaration can prompt a search for both the implementation and an assertion. Reports flag these matches and comment-only test mentions even when implementation candidates are missing. These reading suggestions leave the eight-candidate limit and gate unchanged. R-003 criteria are confirmed. The proposed 2,116 labels are separate. | Await owner approval of those labels before scoring. Preserve the frozen thresholds. |
+
+### Stage 2 reviewer workflow goals
+
+The next evaluation should answer one question. Can a returning reviewer
+identify what changed, locate the evidence and explain a fresh decision
+without reconstructing the earlier review by hand?
+
+Use these prompts in order when choosing an independent engineering change.
+Start with the first scenario that still fails. Preserve the existing approval
+boundaries and use constructed reviews for automated checks.
+
+1. **Return to a PR.** Start with the PR URL and a page of similar saved
+   reviews. Find every exact match in one local lookup. Let the reviewer
+   choose a head. Compare saved wording with an explicitly reread issue,
+   preserve draft edits and require fresh confirmation before a new analysis.
+2. **Reassess a decision.** Start with a recorded decision and a partial
+   rerun. Point to the first affected requirement, the precise report rows
+   and what remains unknown. Follow a disputed test across a changed mapping.
+   Preserve earlier decisions and prevent stale downloads from becoming current.
+3. **Plan only the missing checks.** Give the local assistant one confirmed
+   requirement. Challenge a reply that omits a restriction or quotes it for
+   another purpose. Offer distinct, reviewer-selected questions for each
+   supported rule. Keep results blank and the evidence record unchanged.
+4. **Verify the handoff.** Run the return journey against an installed wheel.
+   Compare the workbench and CLI exports byte for byte. Verify expired
+   downloads and unchanged original records. Track browser results separately.
+
+The installed development wheel at `91444cd5` passed a constructed return
+journey in Streamlit AppTest. The PR head and issue wording changed. After
+fresh confirmation, all four earlier downloads stayed expired, the original
+record was unchanged and HTML, Markdown, CSV and JSON matched the CLI.
+The GitHub responses were simulated. Live retrieval and browser navigation
+remain separate checks.
+
+### Next reviewer journey in development
+
+Start with a [local inbox and verification session](docs/evaluation-guide.md#work-through-the-reviewer-queue-in-development).
+Find the recorded decision that needs attention across saved PRs, inspect its
+evidence and choose open checks for offline verification. Return a partial
+sheet with the original CI report and a rerun. Compare the reported outcomes,
+stage one observation and record a human decision. Leave unrelated work open.
+
+Group open checks by a shared source citation or current CI mapping. Use
+the guided form in the same workbench or resume a partial file without
+loading the PR. Compare optional local assistant questions with the full
+confirmed wording and evidence. Carry selected questions through the session
+while keeping each result and decision separate.
+
+Explore overlapping rules, exceptions and order effects between two open
+checks, even without a shared citation. Review a manually selected pair
+or a local assistant suggestion, then take separate blank checks offline.
+
+Take multiple reviewer-selected scenarios for one requirement into an
+offline session. Compare actual outcomes with the original wording during
+capture and return. On a new build, select unfinished matches or individual
+checks and regenerate chosen cases when the confirmed criteria still match.
+Every fresh observation starts blank.
+
+Compare two saved builds of a PR and plan a session from changes. Inspect
+affected decisions alongside other open checks. When requirements differ,
+review the changed wording separately. No earlier decision carries forward.
+
+Hand off work across selected PRs from the inbox or CLI. Open a specific
+check, keep different heads and unassigned results separate, then compare
+a returned handoff with the selected local records. When the selection
+changes, keep the retained decisions visible, account for added and omitted
+builds and explicitly choose a local pair for fresh checks.
+
+Prepare blank worksheets across selected PRs in one private ZIP. Keep each
+review's chosen checks and scenarios separate and revalidate every record
+at download. Reissue missing checks with the selected cases intact.
+Inspect the supplied CI across reviews and plan eligible follow-ups with
+the original file fingerprints. Open the assignment ZIP offline, inspect
+the original reports beside each check and return separate drafts in one
+ZIP or as individual JSON files. Keep the original plan to identify missing,
+repeated, changed and unrequested checks across the selected reviews.
+Before decisions, reissue absent checks from the original plan. After
+decisions, compare the issued ZIP with all returns and plan only missing
+checks still open on the same build. Restore original CI inputs in order.
+
+Check the selected public PRs once on request. For numbered Actions runs,
+look for later attempts even when the supplied reports passed. Inspect the
+listed attempts on the affected review and confirm the actual reports.
+Revisit recorded decisions
+after head, base or tracked PR description changes. Keep unavailable
+metadata, untracked issue text and CI separate from this comparison.
+Compare a dated issue with saved requirements across selected PRs citing
+it. Check its closing reference before and after the explicit read. Distinguish
+a newer revision from local edits. Keep the discrepancy visible after a PR
+reload until a fresh issue comparison and explicit reconfirmation.
+
+Follow one requirement across selected builds. Inspect reused and absent
+IDs beside separate matches for identical wording. When wording and IDs
+both change, select the two checks explicitly. Compare their saved citations
+and decisions side by side. Search for a rewritten rule across another
+build even if the old ID still exists. Inspect local suggestions before
+choosing a sentence and issuing a blank check. Keep source text and
+decision notes out of the comparison download.
+
+Reassess recorded decisions across the selected PRs. Compare saved snapshots
+of the same PR even when only test mappings changed. Inspect accepted targets
+separately or open blank affected checks on an undecided target. After a
+public PR check, use a stale build as history and start fresh checks on a
+selected saved target that matches the observed head and base.
+
+Restore several missing CI attempts or parallel job reports in one pass.
+If a later attempt is already saved, choose **Add parallel jobs to a saved
+attempt** in the manifest or reopened comparison. Select the original run and
+attempt, then supply distinct numbered job links. A whole-attempt report
+cannot stand in for an individual job. On a public PR, **Check jobs for this
+attempt** lists 20 jobs at a time beside matching saved rows. Choose
+**Check next 20 jobs** to inspect more while retaining earlier skip warnings.
+The preview holds up to 300 jobs per attempt. Load up to 300 artifacts
+from the whole run separately, 20 at a time. Search loaded file names,
+IDs and live ZIP digests locally. For a ZIP with multiple reports, locate
+mapped tests across the saved requirements before choosing a member.
+Offline, search one worksheet at a time. Compare skips, missing positions
+and contradictions with the original mappings while keeping drafts intact.
+Copy a job link
+to JUnit results and verify the checkout separately. A listing does not
+establish which jobs produced reports.
+Review a combined preview against the saved baseline. Check sources, tested
+commits, conflicts and assignments before confirming.
+
+Find missing Actions attempts from a saved history offline or inspect a
+matching public run on request. If the cited run is outside the first
+page, look up that run directly. Verify the original job and tested commit
+before relying on its report.
+
+When adding reruns, check each cited Actions run for later attempt numbers
+even when saved reports have no gaps. Link earlier report rows and mapped
+criteria without treating public metadata as a new test result.
+
+For selected open checks, take a separate CI recovery checklist offline.
+Locate earlier rows citing a missing attempt on the reviewed commit and
+inspect their jobs without assuming those rows cover the same tests.
+Trace dropped observations and skips to earlier test positions and current
+report rows even when a different job still reports a pass. From that
+checklist, inspect a specific public attempt and compare cited job IDs
+with its job listing. Keep results blank until the reports are verified.
+
+Choose the target review from two heads or two requirements revisions
+on the same commit. Inspect the earlier decision beside its own definition,
+then open the target with affected checks selected and results blank.
+
+Replan an offline checklist or a multi-PR return ZIP when builds change.
+Pair each earlier file with a selected target. Inspect matches, changed
+wording and closed requirements. Carry only selected current checks into a
+fresh session and leave every observation on the build where it was made.
+
+Search across eligible loaded files for a symbol or phrase. Compare static
+implementation and test matches, then inspect the first matching line outside
+the requirement's automatic citations without changing retrieval or gates.
+Explore an alternate name manually or choose a local assistant suggestion
+anchored to a full confirmed sentence. Compare spellings across loaded
+implementation and test files before inspecting a specific line.
+
+Inspect a requirement beside the human decision or with `scopeproof explain`.
+Compare cited sources, linked observations and reported results without
+including draft notes or changing a decision.
+
+Match returned verification sheets across selected PRs. Inspect separate
+checks for the same review together when their contexts agree. Preserve
+the original file positions, restore planned CI and stage each observation
+individually. When two sheets repeat a check, inspect differing fields and
+prepare a blank repeat without choosing either result.
+
+Resume an unfinished check directly from the inbox with matching CI inputs.
+Keep completed observations intact or export only the unfinished checks
+and partial drafts for follow-up.
+
+Challenge a decision explanation with manual questions or let a local
+assistant suggest which sentences to compare. Inspect conflicting results
+by input and test position without putting evidence or notes in the prompt.
+
+Match a selection of original CI manifests to returned sheets by exact
+bytes. Inspect only the complete inputs in the order planned for each PR.
+Changing the reviewer retires the open return and its downloads.
+
+Continue through a returned sheet after individual decisions. Move to the
+next matching observation or continue just the unchanged checks, keeping
+partial work and the original CI context.
+
+Review the source around a PR or issue checklist before confirmation. Select
+additional lines with their source positions in the workbench or CLI.
+Compare likely omissions with checklist wording or use an optional offline
+assistant to choose questions about specific source lines. Only an explicit
+selection adds original wording to the draft.
+
+Preview additions and moves in a revised checklist. Preserve reviewer edits,
+IDs and required evidence levels for unique matches in the workbench or CLI.
+When an item disappears or changes, review the earlier edits, explicitly
+retire each unmatched ID from the draft and add any new surrounding lines.
+Confirm the revised source before analysis.
 
 ### Product focus
 
@@ -168,6 +362,10 @@ The confirmation preview, verification plan, queue and decision draft show
 which requirements cite a matching declaration at the reviewed commit.
 They distinguish a missing match from an unchecked name and flag declarations
 cited only for another requirement.
+During mapping and queue inspection, use the uploaded title to look for
+uncited declarations in eligible loaded test files. Inspect nearby assertions
+at the reviewed commit and keep ambiguous locations separate from mappings.
+
 The queue, dispute panel and decision draft use the original name match from
 a confirmed or reattached report. They distinguish a match on a Python function
 from an exact case title and flag the weaker match available from a saved label.
@@ -203,6 +401,13 @@ criterion across revisions (including removed IDs), or a specific event number.
 Comparisons still refer to the original history. The read-only
 `decision-history` CLI exposes the same filters across revisions without note
 text and requires a matching saved-state fingerprint for event lookup.
+To share one requirement offline, filter a saved review to that ID and choose
+**Download requirement timeline**, or add `--criterion AC-01`,
+`--expected-state-fingerprint SHA256` and `--output decision.html` to
+`decision-history REVIEW_ID`. This includes earlier wording where retained,
+decision changes and available current evidence, including paths and test
+references. Notes are omitted unless one is selected (`--include-note EVENT`).
+Inspect its contents before sharing. Historical events do not identify a tested commit.
 A complete CI reference identifies which original files and mapping
 sources to locate without copying their identifiers into this listing.
 For a known retained revision, `check-ci-note` can compare the original
@@ -264,6 +469,8 @@ against an XML or JSON report, including one selected inside a report-only ZIP.
 They compare each test ID and outcome separately from prior report and archive
 hashes. Reviewers can rebuild JUnit reports in memory with original names or
 opaque IDs and check the original digest separately from the prepared report.
+The workbench and `inspect-ci-artifact` can locate ZIP candidates by an earlier
+HTML report hash or original XML hash. Reviewers choose the path explicitly.
 For a numbered GitHub attempt, the five example summary fields bind both file
 checks to the saved source. Reviewers still verify the producing job.
 Reattached reports restore file types and report fingerprints in HTML.

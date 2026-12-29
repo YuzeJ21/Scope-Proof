@@ -1,0 +1,185 @@
+"""Keep the decision brief next to the human draft, with no write path."""
+
+from collections.abc import Callable
+from functools import partial
+from threading import Event
+
+import streamlit as st
+
+from apps.web.check_ideas import ci_rechecks
+from apps.web.ci_comparison import CIStatusView
+from apps.web.deferred_exports import _leased_download
+from scopeproof_core.reporting.final_decision import export_final_decision, final_decision_brief
+from scopeproof_core.reporting.requirement_timeline import export_requirement_timeline
+from scopeproof_core.schemas.models import ReviewBundle, ReviewState, source_text_sha256
+from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES
+from scopeproof_core.verification.decision_brief import DecisionBrief, decision_brief
+from scopeproof_core.verification.decision_questions import (
+    ASSUMPTIONS,
+    QuestionReports,
+    challenge_text,
+)
+
+
+def render_decision_brief(
+    bundle: ReviewBundle, cid: str, context: str, view: CIStatusView | None,
+) -> None:
+    if not st.toggle(
+        "Explain this requirement", key=f"decision_brief_{context}_{cid}",
+        help="Inspect the saved finding, observations and supplied results beside your own note.",
+    ):
+        return
+    if view and (
+        view.source_check_pending or view.pending_rerun or view.previous_warning
+        or not view.inputs or any(not item.covers(bundle.review.head_sha) for item in view.inputs)
+    ):
+        st.info("Finish checking the CI inputs for this commit before opening the brief.")
+        return
+
+    def recheck(selected: str) -> str:
+        assert view is not None
+        row = next((item for item in view.reviews if item.criterion_id == selected), None)
+        if not row:
+            raise ValueError("Missing CI row.")
+        return "\n".join((
+            row.input_transition or row.reported_ci, row.evidence,
+            ci_rechecks(view, selected, bundle.review.head_sha),
+        ))
+
+    try:
+        brief = decision_brief(bundle, cid, recheck=recheck if view else None)
+    except ValueError:
+        st.info("Check the saved analysis, confirmed revision, exact commit and supplied results.")
+        return
+    st.caption("Local inspection only. The brief excludes your draft and saved reviewer notes.")
+    st.code(brief.text(), language=None, wrap_lines=True)
+    _offer_questions(brief, context, view)
+
+
+def _offer_questions(brief: DecisionBrief, context: str, view: CIStatusView | None) -> None:
+    key = f"{context}_{brief.criterion_id}"
+    reports = QuestionReports(
+        view.inputs[-1].criteria, view.inputs[0].criteria if len(view.inputs) == 2 else (),
+        view.disagreements,
+    ) if view else QuestionReports()
+    if not st.toggle(
+        "Ask a local assistant which assumptions to question", key=f"challenge_{key}",
+        help="Preview only the confirmed wording and a context code. ScopeProof sends nothing.",
+    ):
+        manual = st.selectbox(
+            "Question the evidence", ASSUMPTIONS, index=None, key=f"manual_challenge_{key}",
+            format_func=str.title, placeholder="Choose an assumption without an assistant",
+        )
+        if manual:
+            st.code(challenge_text(brief, reports, manual=manual), language=None, wrap_lines=True)
+        return
+    st.caption(
+        "Check the wording for sensitive details before copying. Use a local assistant with "
+        "tools disabled. It can select sentences and topics only. Keep your draft private."
+    )
+    try:
+        prompt = challenge_text(brief, reports, context=context)
+        st.code(prompt, language=None, wrap_lines=True)
+        raw = st.text_area(
+            "Decision questions (JSON)", key=f"challenge_reply_{key}",
+            max_chars=MAX_REPLY_BYTES + 1,
+        )
+        if raw.strip():
+            text = challenge_text(brief, reports, context=context, reply=raw)
+            st.code(text, language=None, wrap_lines=True)
+    except ValueError as error:
+        st.warning(str(error))
+
+
+def _show_final_decision(
+    state: ReviewState, number: int, reviewer: str, fingerprint: str,
+    prepare: Callable[..., Callable[[], str]], review_expired: Event,
+) -> None:
+    try:
+        brief = final_decision_brief(
+            state, decision_event=number, expected_state_fingerprint=fingerprint,
+        )
+    except ValueError:
+        st.caption("The original confirmed revision is unavailable for this decision.")
+        return
+    st.text(brief.heading())
+    st.caption("Last decision per requirement before this event, by saved order in its revision.")
+    for row in brief.basis:
+        st.text(row.label())
+    st.text(f"After event {number}")
+    for line in brief.follow_up():
+        st.text(line)
+    st.caption(
+        f"{brief.boundary} This private HTML includes requirement wording, recorded actions "
+        "and timestamps. Check any selected note for sensitive content before sharing."
+    )
+    note = None
+    if state.resolution_events[number - 1].comment.strip() and st.checkbox(
+        f"Include the note for event {number}",
+        key=f"final_note_{fingerprint}_{source_text_sha256(reviewer)}_{number}",
+    ):
+        note = number
+    lease = st.session_state["timeline_download_lease"] = Event()
+    prepared = prepare(
+        partial(
+            export_final_decision, decision_event=number,
+            expected_state_fingerprint=fingerprint, include_note=note,
+        ),
+        expired_by_review_change=review_expired.is_set,
+    )
+    st.download_button(
+        "Download final decision brief",
+        _leased_download(prepared, lease, "Decision brief expired. Choose the current event."),
+        file_name=f"scopeproof-pr-{state.review.pr_number}-decision-{number}.html",
+        mime="application/octet-stream", on_click="ignore",
+    )
+
+
+def render_requirement_timeline(
+    state: ReviewState, visible: set[int] | None, reviewer: str, fingerprint: str,
+    prepare: Callable[..., Callable[[], str]], review_expired: Event,
+) -> None:
+    """Only a specific final event or a single requirement can be exported."""
+    events = state.resolution_events
+    ids = {
+        event.criterion_id for i, event in enumerate(events, 1)
+        if visible is None or i in visible
+    }
+    if ids == {None} and len(visible if visible is not None else events) == 1:
+        number = next(iter(visible)) if visible else 1
+        _show_final_decision(state, number, reviewer, fingerprint, prepare, review_expired)
+        return
+    if len(ids) != 1 or None in ids:
+        st.caption("Filter to one requirement or one final decision event for offline HTML.")
+        return
+    cid = ids.pop()
+    notes = {
+        f"Event {i}": i for i, event in enumerate(events, 1)
+        if event.criterion_id == cid and event.comment.strip() and (visible is None or i in visible)
+    }
+    st.caption(
+        f"Offline HTML includes all saved decisions for {cid} across revisions, requirement "
+        "text and available current evidence, including file paths and test references. "
+        "A note may contain private information. Check it before sharing."
+    )
+    note = None
+    if notes:
+        selection = st.selectbox(
+            "Include one saved note", ["Omit notes", *notes],
+            key=f"timeline_{fingerprint}_{source_text_sha256(reviewer)}_{cid}",
+        )
+        note = notes.get(selection)
+    lease = st.session_state["timeline_download_lease"] = Event()
+    prepared = prepare(
+        partial(
+            export_requirement_timeline, criterion_id=cid,
+            expected_state_fingerprint=fingerprint, include_note=note,
+        ),
+        expired_by_review_change=review_expired.is_set,
+    )
+    st.download_button(
+        "Download requirement timeline",
+        _leased_download(prepared, lease, "Timeline expired. Use the current selection."),
+        file_name=f"scopeproof-pr-{state.review.pr_number}-{cid}-timeline.html",
+        mime="application/octet-stream", on_click="ignore",
+    )

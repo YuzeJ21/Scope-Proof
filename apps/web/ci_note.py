@@ -412,7 +412,10 @@ def offer_note_refresh(
     """Submit the draft together with an explicit request for the displayed manifests."""
     origin = st.session_state.get("ci_note_origin", "")
     if (
-        not (origin in {"manual", "local"} or origin.startswith(("prepared:", "draft-pair:")))
+        not (
+            origin in {"manual", "local"}
+            or origin.startswith(("prepared:", "draft-pair:", "returned:"))
+        )
         or view.source_check_pending or view.pending_rerun or view.previous_warning
         or not view.inputs or not view.inputs[-1].covers(head)
     ):
@@ -753,7 +756,10 @@ def _render_note_test_trace(
         st.dataframe(rows, hide_index=True)
     else:
         st.caption("No run outcomes supplied.")
-    inspect_test_source(bundle, [selected], uploaded=snapshot.uploaded_cases)
+    inspect_test_source(
+        bundle, [selected], uploaded=snapshot.uploaded_cases,
+        trace_key=f"draft_{_note_view_key(snapshot)}",
+    )
 
 
 def _render_draft_cases(bundle: ReviewBundle, draft: str, state: ReviewState | None) -> None:

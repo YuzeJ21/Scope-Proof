@@ -98,13 +98,439 @@ snapshot provenance is recorded in the [walkthrough guide](examples/ci-handoff/R
 
 ### Work through the reviewer queue in development
 
+Start with **Resume a saved review** → **Load saved review details**. The
+**Review inbox** shows the next action on each saved PR on this page. Filter
+by **Revisit acceptance** to find recorded decisions with unresolved evidence.
+Choose **Open AC-…** to inspect the affected requirement. An unassigned JUnit
+failure stays with the review until a reviewer establishes its mapping.
+Loading details reads up to ten records of at most 1 MiB each. Reload after
+edits. Opening checks the saved record again. This view excludes live GitHub
+updates and temporary CI uploads.
+
+To compare builds saved on different pages, use the PR URL to find matches
+on one page and choose **Keep matches from this page**. Repeat on another
+page or pick IDs under **Reviews across pages**. Choose **Load selected inbox**
+to read just those records together, then **Use visible selection for handoff**.
+The list holds up to ten IDs in this session and resets if the saved inventory
+changes. Check for unavailable details before preparing the handoff.
+
+Use `scopeproof inbox --review-id first --review-id latest` to load specific
+IDs together from the CLI. The local CLI shows the same priorities with `scopeproof inbox --page 1`.
+Use `--storage-dir` for a custom folder and `--query` for a repository, PR URL
+or head on that page. A null work item means the details were unavailable.
+The existing `scopeproof list` command still lists only IDs and the storage path.
+
+To hand off several PRs, choose **Saved reviews to hand off** in the inbox.
+Read each head and revision separately, including exceptions, unassigned JUnit
+issues and prerequisites for a decision. Use **Requirement to inspect** to open
+any listed check. **Download review handoff** validates every selected record
+again and saves one JSON summary. A changed or missing record blocks the whole
+download. Reload details before making a fresh selection.
+
+Use **Prepare blank worksheets** to choose open checks across several
+saved PRs. Review the exact wording, then opt in to a private ZIP with one
+JSON worksheet per chosen review. Open the original ZIP in **Fill a
+verification file** with the same reviewer. Under **Worksheets in this ZIP**,
+switch between reviews and check unfinished counts. **Prepare return ZIP**
+includes partial observations across all worksheets. Review the list before
+opting in. Reopen that ZIP to continue later. Switching worksheets keeps
+observations separate, including checks with the same ID.
+
+Use **Jump to a worksheet check** to find missing fields and compare cases
+that share an artifact reference. The inbox and CLI also flag matching
+reference text on eligible returns. Only file numbers, check IDs and
+difference flags are shared. Verify the build and execution for each check.
+One report can legitimately cover several cases. Different result text
+alone does not establish a contradiction.
+
+Choose that return ZIP under **Returned verification sheets** or supply
+`--return-sheet scopeproof-returns.zip` in the CLI. Only original ScopeProof
+ZIPs are supported. If you unpack the files, return the individual JSON
+worksheets together. Keep each worksheet under 512 KiB. ZIP checks confirm
+the file structure only. Check the sender and source separately.
+
+The original assignment ZIP contains questions and review identifiers. It omits prior observations,
+evidence excerpts and CI files. To include CI context, select status
+manifests together and inspect the matches by PR, commit and confirmed
+requirements. For two reports on a worksheet, identify the current one.
+Review missing results and conflicts before assigning the checks.
+
+In both CLI commands below, optionally add `--plan-ci REVIEW_A current.json`
+or `--plan-ci REVIEW_A earlier.json --plan-ci REVIEW_A current.json`. Repeat
+for other reviews as needed. Worksheets, the plan and missing-check reissues
+carry only the ordered CI fingerprints. Keep the exact files separately
+to match with `--manifest` when inspecting returned observations.
+
+In the CLI, omit `--choose` to list available checks first. Review the file
+list with the selected IDs and repeat with its `preview_sha256` to create
+a new archive. A change to any selected record requires another preview.
+
+```sh
+scopeproof handoff REVIEW_A REVIEW_B --plan-checks --reviewer QA \
+  --choose REVIEW_A AC-01 --choose REVIEW_B AC-02
+scopeproof handoff REVIEW_A REVIEW_B --plan-checks --reviewer QA \
+  --choose REVIEW_A AC-01 --choose REVIEW_B AC-02 \
+  --sheet-zip PREVIEW_SHA256 --output worksheets.zip
+```
+
+Keep **Download worksheet plan** separately or save the CLI preview as
+`plan.json`. The plan includes IDs and fingerprints. Use **Compare with
+worksheet plan** before recording decisions, with the original reviewer and
+the same unchanged records. Check missing, incomplete, changed, repeated and
+unexpected work separately. Only missing checks appear in the optional new
+ZIP. Keep partial returns and use the original plan again for the full set.
+A matching plan cannot authenticate a sender or verify an observation.
+
+```sh
+scopeproof handoff REVIEW_A REVIEW_B --reviewer QA --worksheet-plan plan.json \
+  --return-sheet returned-a.json
+scopeproof handoff REVIEW_A REVIEW_B --reviewer QA --worksheet-plan plan.json \
+  --return-sheet returned-a.json --missing-zip PREVIEW_SHA256 --output missing.zip
+```
+
+**Check selected public PRs** (CLI `handoff REVIEW_A REVIEW_B --check-public`)
+requests metadata once per eligible public PR, without credentials. Use it
+to find changed heads, bases and tracked PR descriptions. Only confirmed
+reviews originally loaded from public GitHub are eligible. A listing failure
+leaves the source unknown. The result is a point-in-time comparison. Check
+linked issues, fresh CI and files separately. Reopen conflicting records to
+refresh their source before preparing new work. Earlier decisions stay saved.
+
+For a dated GitHub issue, choose **Check a linked issue through this PR**
+then **Compare linked issue with saved requirements**. The CLI equivalent
+is `handoff REVIEW_A REVIEW_B --check-issue-source REVIEW_A`. The selected
+PR must reference the issue in the current closing-reference preview. Other
+selected reviews of that issue appear for comparison without fetching their
+PRs. The report distinguishes a newer timestamp from a wording difference
+that could reflect local edits. Reopen the review, refresh the PR and confirm
+the requirements again. Matching code cannot resolve an issue discrepancy.
+A closed issue or exact phrase match cannot establish a test outcome.
+
+Use **Follow one requirement across builds** to compare multiple saved
+analyses with one selected build. Choose the requirement on that build.
+Check changed fields and missing IDs. Identical wording under another ID
+is shown independently even when an old ID has been reused. Open any
+listed requirement to inspect its own record. The comparison download
+omits wording, names and notes. Build order does not imply chronology.
+
+If wording and IDs both changed, choose **Other build to inspect** and
+select the second requirement yourself. Read the decisions and citations
+side by side. **Show saved source excerpts** reveals the local text at each
+cited location. A missing location could mean moved code or a different
+evidence selection. The download omits paths, source text and reviewer notes.
+Use `scopeproof handoff A B --compare-checks A AC-01 B AC-03` for the same
+summary. The comparison never carries a decision from A to B.
+
+If you don’t know where a rule moved, choose **Find related rules across
+this build** before selecting the other requirement. Read the sentences
+that match literally or share at least two words. The list can show one
+sentence in several requirements. Selecting a lead opens the evidence
+comparison and verification questions. No selection or decision transfers.
+Use `scopeproof handoff A B --trace A AC-01 --find-rules B` for a private
+list with the corresponding comparison commands.
+
+For rewrites, **Ask a local assistant about rewrites** offers a request
+containing the anchor and all confirmed wording from the other build.
+Inspect it before copying. Use a local assistant with tools disabled.
+The CLI accepts `--reviewer QA --rule-request` and `--reviewer QA
+--rule-reply reply.json` on the same search. Suggestions can point only to
+listed sentences. The list shows up to 20 leads. Larger builds and rules
+without a lead can still be compared manually.
+
+Use **Compare individual rules** to choose one sentence on each side, even
+when the order and other rules changed too. Compare proposed checks against
+both complete requirements. In the CLI, add `--rule-pair 1 2` to compare the
+first sentence in A with the second in B. These private guides stay local.
+
+Choose **Build for this rule** to prepare a fresh worksheet for one open
+check. It includes that build’s full requirement and the cases generated
+for its selected sentence. The other side stays out of the ZIP. A single
+rule may leave other parts of the requirement unverified. If no specific
+cases are available, plan the full check separately. In the CLI add
+`--reviewer QA --plan-side other` (or `anchor`) to the `--rule-pair`
+command. Keep the redacted plan and repeat the command with
+`--sheet-zip PREVIEW_SHA256 --output rule.zip` using its preview digest.
+
+For optional help choosing sentences, turn on **Suggest sentence pairs locally**.
+Review both texts before copying the request to a local assistant with tools
+disabled. Paste the JSON reply and choose which pair to inspect. The CLI
+equivalents are `--reviewer QA --rule-request` and `--reviewer QA --rule-reply
+pairs.json`. Suggestions can only point to existing sentence numbers.
+ScopeProof generates the questions locally and sends nothing to a model.
+
+Choose **Check new CI across reviews**. You can reuse a JSON file from
+**Download CI comparison file** for its original review alongside reports
+for other PRs. Check the previous and current fingerprints in saved order.
+For two separate manifests, choose the current file explicitly. In the CLI,
+`--plan-ci REVIEW_A comparison.json` replaces both files for that review.
+Use `--manifest comparison.json` on return if both planned inputs match
+in that order. For inputs shared across reviews, supply the individual
+manifests instead. Each embedded manifest still has a 1 MiB limit.
+
+Each **Inspect** button opens that requirement with the
+selected review's inputs. A reported pass can still appear here after
+a mapping disappears or a parallel job skips the test. Compare any changes
+with the original decision. No saved acceptance or gate changes on inspection.
+
+For live public PRs, choose **Check for later Actions attempts** to compare
+numbered runs in current reports with the first page of GitHub metadata.
+This explicit request includes the public repository, PR number and head
+commit. An unmatched run can be outside the page or linked to another build.
+**Inspect later attempts** opens the selected review with its reports and
+the checked listing. Verify the job, tested commit and actual results before
+revisiting acceptance. Run the same check from the CLI by replacing
+`--triage-ci` with `--check-attempts` in the command below.
+
+Choose **Recover attempts from this inbox report** in the opened review to
+add a rerun, recover a missing attempt or supply a parallel job. The current
+input becomes the baseline. Recovery is unavailable if that would lose
+earlier observations on this commit, changed mappings or conflicting job
+citations. Check the tested commit and mappings before confirming. Turn off
+recovery to return to the original inputs. Keep the new comparison separately.
+
+The CLI lists follow-ups without copying notes, test names or URLs.
+Supply earlier then current for a pair. Selected records without reports
+are listed separately.
+
+```sh
+scopeproof handoff REVIEW_A REVIEW_B --triage-ci \
+  --plan-ci REVIEW_A earlier.json --plan-ci REVIEW_A current.json \
+  --plan-ci REVIEW_B other.json
+```
+
+Use **Prepare checks from CI follow-ups** to preview the eligible open
+checks across all pages. Remove any you do not want to assign. The batch
+retains the reviewer, report order and fingerprints. Previously accepted
+reviews stay available for inspection. To use the same selection in the
+CLI, replace `--triage-ci` above with `--plan-checks --from-ci --reviewer QA`.
+Narrow it with `--choose` and review the preview before creating the ZIP.
+
+Use **Find decisions to reassess** to compare confirmed snapshots within
+each selected PR, even on the same commit. Each baseline has a recorded
+decision. If both records contain decisions, check the direction before
+opening either one. The list order does not establish chronology. Review
+the reason for each flag and inspect the target's saved report counts.
+Different requirements allow only a comparison of definitions. Check
+unassigned reports and live CI separately.
+
+For several PRs, choose **Prepare reassessment worksheets**. Pick each
+baseline and target, check the reasons and narrow the proposed open checks.
+Each target gets a separate blank worksheet. Keep the plan with the baseline
+IDs and reasons for checking returns. In the CLI, repeat
+`--from-reassessment BASELINE TARGET` with `--plan-checks --reviewer QA`.
+Use `--choose TARGET AC_ID` for each check to narrow the selection.
+
+To add an optional question before downloading a ZIP, select **Consider
+local AI questions** and choose a worksheet. Review its wording before
+copying the request to a local assistant with tools disabled. Inspect each
+question against the original and choose which to include. The plan keeps
+the topic and sentence number. The worksheet includes the actual question.
+
+For the CLI, keep the same planning arguments and add `--idea-request TARGET`.
+Preview a reply with `--idea-reply TARGET FILE` in place of the request.
+Keep the reply argument and add `--use-question TARGET AC_ID REPLY_SHA256`
+for each selected question. Preview the new plan before exporting its ZIP.
+Changing the selected reviews, checks, reviewer or CI reports invalidates
+the request. ScopeProof never sends the request.
+
+Turn on **Choose worksheet scenarios** to include several case guides for a
+requirement. Each worksheet has its own menu. Review the cases against the
+confirmed wording before approving the private ZIP. The plan stores case
+IDs so a missing check can be reissued with the same guides. Each check
+keeps one blank observation for recording the results of all its cases.
+
+For the CLI, finish any optional question selection first. Add
+`--preview-scenarios TARGET` to see the available guides for one worksheet.
+Replace that option with `--scenario TARGET AC-01.1 MENU_SHA256` for each
+chosen guide. Keep those arguments when exporting the new plan with
+`--sheet-zip`. Changes to another worksheet also require a fresh preview.
+
+**Check evidence shared across builds** finds matching active JUnit files
+and identical artifact references on current observations. Inspect the
+tested commit for each citation. Multiple uses can refer to one execution.
+
+**Start fresh checks on target** opens the affected checks without copying
+observations. A target with recorded final acceptance is inspection only
+in this queue. The CLI prints the same comparisons with saved IDs and
+fingerprints. Reviewer notes and raw reports stay out of the summary.
+
+When the selection includes different heads of the same PR, choose **Build
+to verify** and check **Compare against**. The workbench shows both commits
+and the affected requirements before you open either record. **Open affected
+checks** revalidates both local records and opens an editable verification
+session on the target build. It preselects only affected open checks. If the
+requirements changed, only definition differences inform this selection.
+Old results and decisions stay with the earlier record.
+
+Return to the same saved IDs and use **Check a previous handoff**. A match
+covers the local saved record only. If scope changes, inspect the full review.
+When a record changes without a change to the listed checks, inspect its
+history for details such as edited notes. The supplied file cannot restore
+decisions or open records on its own. The CLI uses the same explicit IDs.
+
+```sh
+scopeproof handoff REVIEW_A REVIEW_B REVIEW_C --trace REVIEW_C AC-01
+scopeproof handoff REVIEW_A REVIEW_B --reassess
+scopeproof handoff REVIEW_A REVIEW_B --shared-evidence
+scopeproof handoff REVIEW_A REVIEW_B > handoff.json
+scopeproof handoff REVIEW_A REVIEW_B --check handoff.json
+```
+
+When one PR moves to a different build, select the records you want to
+compare and turn on **Reconcile a changed selection**. The differences
+report keeps changed decisions on retained reviews visible. It lists
+omitted and newly selected reviews separately. An omitted record may still
+exist. No decision is revoked.
+
+```sh
+scopeproof handoff REVIEW_A2 REVIEW_B --reconcile-handoff handoff.json
+```
+
+If you also select REVIEW_A and it still matches the original summary, use
+**Earlier review and new build** to pick a comparison. Confirm both builds
+before opening affected checks. Only selected local records supply evidence.
+A possible match in the uploaded summary cannot choose a build for you.
+
+After recording a decision, use **Track progress after decisions** to
+compare the original blank ZIP with the selected saved records and any
+returned files. Read the response and current check columns separately.
+An observation can arrive after a requirement closes. Choose **Compare a
+return with a saved decision** to see the returned fields beside a linked
+observation. Check the inputs and limitations before revisiting acceptance.
+The CLI shows differing field names and missing fields, omitting values.
+Repeated or altered assignments stay separate. A matching observation
+cannot prove the test ran again. Open the saved decision directly without
+staging the return or reissuing a stale plan.
+
+```sh
+scopeproof handoff REVIEW_A REVIEW_B --reviewer QA --track-worksheets issued.zip --received returns.zip
+```
+
+To prepare a separate follow-up ZIP, include all received files and choose
+**Plan still-missing checks**. Only checks with no response that remain open
+on the same build are eligible. Restore any original CI manifests in the
+same order or omit those checks. Review the original questions and scenarios
+and confirm the new download. Keep the fresh plan alongside the ZIP.
+
+In the command above, replace `--track-worksheets issued.zip` with
+`--plan-checks --from-assignment issued.zip`. Keep the same `--received`
+arguments. Narrow the checks with `--choose REVIEW_ID AC_ID` and restore CI
+with `--plan-ci REVIEW_ID FILE`. Preview the new plan before adding
+`--sheet-zip PREVIEW_SHA256 --output outstanding.zip`. A later response or
+saved decision requires a fresh preview.
+
+If a build changed while the worksheets were out, select the replacement
+reviews. Under **Returned verification sheets**, choose **Plan fresh checks
+from earlier returns**. Pair each earlier file with a target. Check changed
+wording and select any additional checks explicitly. The new worksheets
+start blank. Review the earlier observations against their original records.
+
+With the CLI, preview the possible targets using
+`scopeproof handoff NEW_A NEW_B --plan-checks --reviewer QA --from-returns earlier.zip`.
+Then add `--repeat-on 1 NEW_A --repeat-on 2 NEW_B` for the desired pairs.
+Add `--unfinished-only` to limit repeats to matching unfinished checks or use
+`--choose TARGET AC_ID` for each specific check. Preview the plan before
+exporting the new ZIP.
+
+Use **Returned verification sheets** to inspect several PRs together.
+Choose up to ten files, up to 512 KiB each. Enter the original reviewer name.
+Matching uses the review ID and saved context even when
+filenames or criterion IDs repeat. **Open return** takes the selected sheet
+into its own review. Restore any planned CI inputs, inspect the observation
+and stage it separately. Keep the original files until you finish.
+
+```sh
+scopeproof handoff REVIEW_A REVIEW_B --reviewer QA \
+  --return-sheet first.json --return-sheet second.json
+```
+
+The summary lists progress and missing fields without observation text.
+A mismatched reviewer or changed revision cannot supply a draft. A duplicate,
+invalid or unselected file stops the batch.
+
+You can return separate checks for the same review together. **Open combined
+return** keeps the original file order and shows the file number for each
+check. Use disjoint checks from the same review, reviewer, revision, commit
+and ordered CI inputs. The combined sheet must fit 50 checks and 512 KiB.
+Inspect changed plans separately.
+
+When files repeat a check, select one saved review, provide the original
+CI inputs and choose **Compare overlapping checks**. Compare field names
+first. **Show observations** reveals the selected notes side by side.
+Identical notes cannot establish that a test ran. **Download blank recheck**
+keeps one matching plan, including its case selections and CI fingerprints.
+Neither earlier observation is staged.
+
+For the same comparison in the CLI, add `--compare-returns` to the handoff
+command for one review. The summary excludes private field values.
+Add `--repeat-overlap AC-03 --overlap-sha256 PREVIEW_SHA256` with the
+selected ID and the displayed digest to print its blank sheet.
+
+For a private combined file, preview the sheets with `handoff` and a single
+review ID. Supply any planned manifests. Review the file numbers and check
+assignments, then repeat with `--combine-returns COMBINE_SHA256` from that
+preview. This second command prints the full combined file, including
+observations. Redirect it to a new private file. It leaves the original
+files and saved decisions unchanged.
+
+If any sheet calls for CI inputs, select the original files together under
+**Match original CI manifests**. The inbox matches exact bytes, checks the
+reviewed commit and criteria, and lists the file numbers in planned order.
+Even a formatting change requires the original file. Supply identical files
+only once. A partial pair stays unavailable. **Open return with CI** loads
+the complete set for inspection. **Use different CI inputs** keeps the
+sheet open and rechecks the evidence before offering to stage anything.
+
+```sh
+scopeproof handoff REVIEW_A REVIEW_B --reviewer QA \
+  --return-sheet first.json --return-sheet second.json \
+  --manifest current.json --manifest previous.json --manifest other.json
+```
+
+Choose up to two files per sheet, 1 MiB each. The CLI summary lists
+unmatched manifest positions separately. A fingerprint match cannot
+authenticate the source, validate a test mapping or approve a result.
+
+Choose **Finish return** beside a partial or blank check in the inbox.
+Restore all planned manifests first. With a worksheet open, close it before
+starting another. Navigation in the resumed worksheet skips completed entries
+and keeps their observations in the private return. Only unchanged, open
+checks continue. Choose **Prepare return file**, then **Review these
+observations** to inspect the work before staging each observation.
+
+For a smaller private file, use **Prepare unfinished checks only**. This
+includes partial notes and omits completed entries. In the CLI, repeat
+`verification-session --inspect` with the same inputs and add
+`--unfinished PREVIEW_SHA256` using the displayed `unfinished_sha256`.
+
+After saving a decision on a returned check, use **Next returned
+observation** to inspect the next complete draft. The workbench rechecks
+each item and skips unfinished, changed and closed checks. It never stages
+a result on navigation. **Prepare remaining checks** lets you finish the
+unchanged entries here or download them. This file includes private
+partial and complete observations. Keep the original for earlier entries.
+
+For the same subset offline, inspect the sheet first. When the output
+includes `remaining_sha256`, repeat that command with
+`--remaining PREVIEW_SHA256`, substituting the displayed value. Keep the
+same reviewer, review, file and CI options. Only this second command
+prints the remaining sheet with observation drafts.
+
+Keep the handoff private. It includes repository and record identifiers,
+heads, decision labels, check summaries and fingerprints. It excludes raw
+reports, names of reviewers, requirement wording and decision notes. Choose
+up to ten records, at most 1 MiB per record and 1 MiB for the handoff.
+
 After analysis, open **Reviewer queue** on the dashboard. Blocking requirements
 come first. Use **Show first** to bring evidence gaps or verification changes to
 the top while keeping every follow-up accessible. Each requirement appears once.
 When there are several CI issues, choose **Verification** and **Prioritize a CI issue**
 to move the affected requirements first. The count refers to the current queue.
 Switching reviewers or changing the CI inputs clears this choice.
-A requested change still needs attention even though it counts as a recorded decision.
+The dashboard’s **Inspect** link goes directly to the first blocker. Use
+**Decision rechecks** to bring recorded decisions with outstanding follow-ups
+to the top, including requests for changes. The links take you to the evidence
+for each requirement without changing the active decision form.
 
 Choose **Compare saved requirements** for another saved review of the same PR.
 The queue identifies current definitions that differ from the baseline, including
@@ -115,6 +541,10 @@ For an earlier revision in the same review, open **Inspect retained analysis**,
 choose the revision, then select **Inspect selected historical analysis** and
 **Compare with saved current criteria**. The queue labels the earlier decision
 as historical when available. It never counts toward the current decision total.
+If an earlier ID is absent, check its recorded decision, time and wording above
+the comparison. Confirm that the omission was intentional. Matching wording
+under a new ID carries no decision forward. Criteria downloads still contain
+requirements only.
 
 If a final note cites CI inputs, choose its event under **Check historical CI
 fingerprints**. Attach the original manifest, both manifests in their original
@@ -127,6 +557,237 @@ A changed links fingerprint also requires the
 reports or mapping template that supplied those links. Inspect any conflicting
 results even when the fingerprints match. These files stay separate from the
 current review and its downloads.
+
+For several checks, save the confirmed review locally. Choose **Plan or resume
+a verification session** above the queue. **Checks that may share a setup**
+lists open requirements that cite the same source lines or map to the same
+test with reported results on the reviewed commit. Inspect the citations and
+wording before adding a group. You can change the selection afterward.
+The CLI option `verification-session REVIEW_ID --reviewer NAME --related`
+shows the same groups. Supply the current manifest to include test mappings.
+
+To plan from two saved builds of the same PR, open the build you want to
+check, select the baseline and choose **Compare selected saved analysis**.
+In the verification session, **Plan from changes** explains which requirements
+changed and which earlier decisions need another look. **Add affected open
+checks** adds only eligible checks to your selection. Other open requirements
+still need attention. Changing either saved record expires the download.
+
+Use `scopeproof compare PREVIOUS_ID CURRENT_ID --format rechecks` for the
+same breakdown. Pass the chosen IDs with `--criterion` to `verification-session`.
+The order is yours. ScopeProof does not infer which build is newer. If the
+criteria or their source differ, use **Compare saved requirements** in the
+workbench. Two selected reviews of the same commit can also be compared
+from **Review handoff** when the requirements or their source differ.
+Choose a target and compare the earlier and current wording before opening
+the affected checks. A revision change alone can warrant another review of
+unchanged wording. Earlier decisions apply only to their original definitions.
+A shared ID cannot establish continuity. Evidence is not compared across
+different requirements. The new verification session starts with blank results.
+
+With at least two open checks selected, **Explore interactions** compares
+a pair in order. Choose overlap, order or exception. An optional local
+assistant can suggest up to five pairs using only the selected wording and
+a fingerprint. Inspect the wording first, keep tools disabled and skip
+sensitive requests. A suggestion cannot establish a conflict. Save the
+private guide beside the worksheet. Choose **Use only this pair for the
+session** to narrow the sheet, then record each observation separately.
+
+In `verification-session`, add `--pair order` to two selected checks for a
+manual preview. Alternatively, use `--pair-request` with two or more checks,
+then replace that flag with `--pair-reply FILE`. Repeat the preview command
+with `--use-pair 1 --pair-sha256 PREVIEW_SHA256` to export two blank checks.
+Keep the same reviewer, original selection and CI inputs.
+
+Choose up to 50 open requirements. Optionally turn on **Plan these checks
+with a local AI assistant**. Review the selected wording before copying the
+prompt to a local assistant with tools disabled. Skip this step for sensitive
+wording. ScopeProof makes no model call. Only the ordered wording and an opaque
+fingerprint accompany the instructions.
+
+Paste the JSON reply to compare each proposal with its requirement, the
+original question, cited sources and missing evidence. The assistant can
+choose one complete sentence and a topic per check. ScopeProof supplies the
+question. Review any omitted restrictions and select each additional question
+you want. A malformed or stale reply contributes nothing. Unselected checks
+retain their original questions. The sheet includes each chosen quote and
+topic so ScopeProof can reconstruct the question during capture and return.
+Use the same development version on both sides when carrying extra questions.
+
+For the CLI, add `--idea-request` to the session creation command below.
+Replace that option with `--idea-reply reply.json` for a local preview.
+To produce the sheet, repeat the preview command with `--use-question AC-02`
+for each selection and `--expected-reply-sha256 HASH` from the preview.
+Redirect only the completed session into the return workflow.
+
+With CI supplied, select the open checks and turn on **Plan CI recovery**.
+Download a separate JSON checklist, or add `--recovery-plan` to
+`verification-session` with the same checks and manifests. The checklist
+locates missing numbered Actions attempts and flags unresolved current tests
+by position. For a pair, look at the previous report rows cited for the same
+run, attempt and reviewed commit. A row from a parallel job may have no
+selected tests. A v2 checklist also identifies observations dropped or replaced
+by skips within a previously reported attempt. Use the numbered test positions
+in the previous requirement mapping and compare the listed current rows.
+An independent pass does not explain the missing execution. Inspect the
+original report before using it.
+
+For a public review, **Inspect recovery evidence** checks one numbered
+attempt from the checklist. Review the run-wide artifacts separately from
+the attempt. **Check cited jobs** compares the first 20 jobs with earlier
+citations. Use **Check next 20 jobs** until you locate the job or reach
+the 300-job limit. Each page rechecks the PR and attempt. If the listing
+is partial, inspect remaining jobs on GitHub. Confirm the actual checkout,
+report and test mappings before using results. This checklist cannot supply results. It includes PR, commit, run and requirement identifiers
+and manifest fingerprints. Keep it private.
+
+For a missing attempt, choose the producing job, then **Prepare the selected
+job report**. Under **CI status by criterion**, supply the report for that
+job. Check the actual checkout before entering the tested commit for JUnit.
+The workbench reuses the inspected job and original manifest or comparison.
+Skipped jobs are excluded. Preparation is unavailable if replacing the earlier
+input would drop a conflicting run or mapping. Review the combined results
+and confirm explicitly. Keep the new comparison file before switching reviews
+or choosing **Return to original CI**.
+
+**Add scenario guides** works with or without an assistant. Choose cases for
+limits, conditions, rate windows or prohibitions. Inspect each source sentence,
+the proposed inputs and the observation method. The suggestions cover at most
+the first five rule reminders for each requirement up to 4,096 characters long.
+Define expected results yourself. Include each outcome in the observation and
+list untested cases under limitations. Each requirement has one observation
+and one human decision.
+
+From the CLI, add `--preview-scenarios` to the selected session command.
+Replace it with `--scenarios-sha256 PREVIEW_SHA256` and one `--scenario` per
+chosen key, for example `--scenario AC-01.1 --scenario AC-01.2`. Keep the
+reviewer, checks, CI inputs and any selected assistant questions unchanged.
+Sheets with guides use version 2. Use the same development build for capture
+and return. Without guides the original version 1 format remains available.
+
+Choose **Fill these checks here**. Record what you checked, where, the
+artifact reference and what you observed. Leave unperformed checks blank. If the next check used the same environment,
+choose **Reuse environment**. Scenarios, artifacts, results and limitations
+stay separate.
+Choose **Prepare return file** and then **Review these observations** to
+inspect the draft in the same workbench. Nothing is saved automatically.
+
+To work separately, download the verification session instead. It contains
+the selected wording and questions. Keep it private. Under **Start Review**
+choose **Fill a verification file** and enter the same reviewer. This works
+without opening the PR or its saved review. **Prepare return file** and
+**Download return file** preserve partial observations for later. Reopen the
+file to continue at the first unfinished check. Keep files under 512 KiB.
+Download your changes before closing the workbench.
+
+For a worksheet ZIP, supply all original manifests or saved comparisons
+once under **Original CI files for this ZIP**. Use **Jump to a worksheet
+check** to inspect a conflict, gap or lost observation. Switching worksheets
+keeps the report selection and your drafts separate. A missing input hides
+that worksheet’s results until the full set matches. An altered or unknown
+file blocks the selection. No report files travel in the return ZIP.
+
+Use the same files in the offline CLI. The first command lists follow-ups
+across the ZIP. The second shows the report rows for one check.
+
+```sh
+scopeproof worksheet-ci checks.zip --reviewer QA \
+  --manifest comparison.json --manifest other.json
+scopeproof worksheet-ci checks.zip --reviewer QA --sheet-number 2 --criterion AC-01 \
+  --manifest comparison.json --manifest other.json
+```
+
+For a session planned with CI, open **Inspect original CI** beside the
+offline check. Select the original manifest files in either order. Use the
+test positions and report rows to locate conflicts, skips and missing
+attempts. A matching file does not authenticate the worksheet or establish
+what a reviewer observed. These files stay out of the return. The equivalent
+offline command for two reports is
+
+```sh
+scopeproof worksheet-ci checks.json --reviewer QA --criterion AC-01 \
+  --manifest current.json --manifest earlier.json
+```
+
+To find a missing report, use **Find mapped tests in a report ZIP** or
+add `--candidate-zip artifact.zip` to the command above. Compare the
+member numbers with `scopeproof inspect-ci-artifact artifact.zip` in the
+original order. The workbench shows file names locally. Check skipped
+tests, duplicate reports and disagreements before choosing the report in
+the import flow. Confirm the original job, checkout and test mapping.
+The ZIP search leaves the worksheet and original CI history unchanged.
+
+Omit `--criterion` to scan all checks on one worksheet in a single pass.
+For example, use the first worksheet in a handoff with its pinned comparison.
+
+```sh
+scopeproof worksheet-ci checks.zip --reviewer QA --sheet-number 1 \
+  --manifest comparison.json --candidate-zip artifact.zip
+```
+
+Read each row against its own mapping. **Conflicts** flags pass and failure
+within the ZIP. **Opposes original** flags a ZIP outcome opposite to one
+on the matching head in the original file. **Skip only** means no pass or
+failure was found for that test in the ZIP. Missing positions and absent
+mappings are separate. Choose **Inspect ZIP members for** to trace another
+check without leaving your current draft. Check duplicate bytes and warnings
+before following a lead. A repeated test name in JUnit cannot identify a build.
+
+Return the file under the same review and decision reviewer. Check the head,
+revision and wording. Choose **Inspect** for a requirement and stage one
+observation at a time. Inspect the E3 draft before saving or requesting changes.
+A changed check must be planned again. A separate decision can close one check
+while others stay open. Importing a session grants no approval. E4 still
+requires a human decision. Session matches check context, not authorship.
+
+Use the same local review folder and reviewer in the CLI. The second command
+lists progress and missing field names without printing the observations.
+
+```sh
+scopeproof verification-session REVIEW_ID --reviewer "Local reviewer" --criterion AC-01 --criterion AC-02 > checks.json
+scopeproof verification-session REVIEW_ID --reviewer "Local reviewer" --inspect checks.json
+```
+
+If the build or confirmed revision changed while you were offline, return the
+old file on the new saved review of the same PR with the same reviewer. Under
+**Plan fresh checks for this build**, review the differences. Matching open
+IDs, wording, required levels and questions are preselected. Choose changed
+checks individually. **Download fresh verification session** starts with
+blank observations using the current requirements and any current CI inputs.
+Keep the original file to inspect its notes against the original build.
+
+The CLI previews the differences without showing private observations.
+Use the returned `preview_sha256` to repeat the matching open checks. To
+select different checks, start a new session with explicit `--criterion` IDs.
+
+```sh
+scopeproof verification-session NEW_ID --reviewer QA --replan old.json
+scopeproof verification-session NEW_ID --reviewer QA --replan old.json --repeat-matches PREVIEW_SHA256 > fresh.json
+```
+
+To narrow the second command, add `--repeat-unfinished` for missing or
+incomplete observations, or repeat `--repeat-check AC-01` for specific matches.
+The preview lists earlier cases that can be regenerated from the same confirmed
+criteria. Add `--repeat-case AC-01.3` for a listed case on a selected check.
+In the workbench use **Select unfinished matches** and **Cases to repeat on
+this build**. A filled observation says nothing about its outcome. All new
+checks start blank and case guides are opt-in.
+
+Use the same current CI options on both commands. A changed file, review or
+CI input requires a new preview. Replanning cannot stage a returned result.
+
+If you have supplied CI results, the session carries the manifest hashes in
+order. Keep those files separately. For a sheet planned against one report,
+open that report as **Previous** and the rerun as **Current**. For a sheet
+planned against a pair, restore that exact pair. Use **CI for returned check**
+to compare outcomes, inspect the cited attempts and resolve missing or disputed
+results. A later reported pass leaves the manual check open. Staging pauses
+when the planned inputs are missing or reversed.
+
+In the CLI add `--manifest original.json` when creating the sheet. On return,
+add `--previous-manifest original.json --manifest rerun.json` to the inspection
+command, or use `--saved-comparison comparison.json`. The inspection shows
+numbered tests and report rows without copying test names or observed results.
 
 Under **Criterion Review**, open **Plan this check** for an unresolved requirement
 on a fully loaded, confirmed commit. Copy the proposed check and inspect the
@@ -287,6 +948,8 @@ the questions. Compare each one with the full wording, especially exceptions
 and negative conditions. A matching phrase only locates text. It establishes
 no coverage. Keep negative instructions with the actions they qualify,
 including intervening words such as “must not automatically export”.
+Keep “No guest is allowed to export invoices” intact. Quoting only “allowed
+to export invoices” would reverse the rule.
 Quote the whole sentence for a list such as “Guests cannot edit or delete
 invoices”. A negative condition such as “If the token is not valid, show a
 warning” still needs review. It does not trigger a prohibition shortcut.
@@ -298,6 +961,11 @@ Under **Prepare a test worksheet**, select one question to copy proposed
 cases with the exact requirement, revision and reviewed commit. A **Manual**
 option beside a sentence number opens a separate check for a recognized
 condition, prohibition, count limit or rate outside the assistant’s quotes.
+One sentence can have more than one check. For “Guests cannot delete unless
+approved”, compare approved and unapproved cases, then check separately
+that a denied request leaves the item intact. For “Do not retry when offline”,
+compare online and offline behavior and check for delayed retries. The rule
+alone does not say that an online retry is required.
 **Also check** offers another focus for a rule already quoted. For example,
 a repetition question about “Never retry” still leaves a prohibition check.
 The CLI preview lists equivalent flags under **Other checks for quoted wording**. Use them in place of `--idea-reply FILE`
@@ -323,6 +991,9 @@ Report rows restart at 1 for each input. A pass can appear beside an
 explicit skip or a row with no result. Check those rows in the original
 reports before relying on the pass. The checklist flags repeated sources,
 missing or unconfirmed attempts and changed results for the same job.
+If an attempt number is absent, two unique citations of the same GitHub
+job, run and commit can still show a lost observation. Check the previous
+report row even when another job reports a pass for that test.
 A source warning unique to the previous input appears under its hash.
 When original reports are attached, it can also flag identical report
 bytes and ZIP source warnings. Reopening a manifest alone cannot recreate
@@ -364,6 +1035,26 @@ requirement and the reason the suggestion was withheld.
 The model ignores outcomes and leaves both pickers empty. Duplicate test
 identities, redacted names, inconsistent counts or more than 512 cases can
 prevent name comparison. You can still map a valid import manually.
+
+If a developer used different terminology, enter the reviewer and importer,
+choose a mapping target and leave the case picker empty. Open **Explore
+alternate test names**. For example, try `idempotency_key` when a requirement
+describes avoiding duplicate submissions. The search checks adjacent words
+in unstaged case titles and ignores class names, suite names and parameter
+values. Inspect the original wording warnings and assertion. Choosing one
+case fills the picker. Stage and confirm the mapping separately.
+
+```sh
+scopeproof find-junit REVIEW_ID results.xml --criterion-id AC-02 \
+  --reviewer QA --importer QA --term idempotency_key
+```
+
+Optionally replace `--term idempotency_key` with `--name-request`. Review
+the wording before copying to a trusted offline assistant with tools disabled.
+Use `--name-reply reply.json` for a private result with matching case IDs.
+The request contains the confirmed wording and an opaque context code.
+Skip sensitive wording. Changes to the report, review, target or people
+require a new request. Workbench requests also depend on staged mappings.
 
 Use **Inspect cited source by case ID** to check the saved test declarations
 for an uploaded name. Compare all listed locations, any skip or expected-failure
@@ -495,6 +1186,43 @@ part of an ID. Open **Test IDs for follow-up** to copy the visible IDs once each
 in table order. Unmapped requirements have no ID to copy. Compare JUnit IDs with
 the original test cases before choosing a runner command. Changing the filter
 leaves the full comparison download and recorded decisions unchanged.
+
+### Explain one requirement in development
+
+Open **Explain this requirement** beside **Reviewer note** in a complete
+saved review. Compare the confirmed wording and cited source lines with
+linked observations, active JUnit assignments and any supplied CI results.
+For a disputed result, check the numbered reports in each input. A report
+supplied today does not establish which evidence a past reviewer saw.
+Write your own reasons in the note. Opening the brief saves nothing.
+
+The CLI accepts a current manifest, a pair, or a saved comparison.
+Omit CI options to inspect just the saved review.
+
+~~~sh
+scopeproof explain REVIEW_ID --criterion AC-01 --storage-dir ./reviews \
+  --manifest current.json --previous-manifest previous.json
+~~~
+
+Choose **Question the evidence** for a manual prompt about coverage,
+scope, execution or consistency. For an optional second perspective,
+preview **Ask a local assistant which assumptions to question**. Only the
+confirmed wording and an opaque context code appear in the request.
+Inspect it for sensitive text before copying it into a local assistant with
+tools disabled. No model connection is made. Paste the JSON under
+**Decision questions**. The assistant can select sentence numbers and topics
+only. ScopeProof connects those choices to the local evidence and shows
+which wording was left out. Review the complete brief before deciding.
+
+```sh
+scopeproof explain REVIEW_ID --criterion AC-01 --challenge consistency
+scopeproof explain REVIEW_ID --criterion AC-01 --reviewer QA --challenge-request
+scopeproof explain REVIEW_ID --criterion AC-01 --reviewer QA --challenge-reply reply.json
+```
+
+Supply the same CI options for the request and reply. Changing the review,
+reviewer, requirement or input files requires a new request. Keep CLI
+requests in the CLI and workbench requests in that workbench.
 
 ### Inspect CI while writing an acceptance note in development
 
@@ -669,10 +1397,53 @@ The preview flags crossed-out wording by item ID and line. Preparation retains
 the text. Edit or remove withdrawn requirements before confirming the set.
 The original ticket stays attached even if you revise a criterion.
 
+Check eligibility rules and edge cases outside the list before preparing it.
+**Include other source lines** appends only the lines you choose, in source
+order. Keyword cues highlight some restrictions. Read the surrounding text
+as well. The picker offers up to 200 additional printable lines of at most
+4,096 characters each and skips headings, indented code, fenced examples,
+comments and crossed-out wording. The combined list still allows 100 items.
+
+**Check for overlooked requirements** compares numbers, conditions and
+shared words. A tie leaves the whole list in view as the comparison target.
+Review each original line before adding it. The comparison can miss rules.
+
+Run `preview-checklist --compare-lines` with the requirements file for the
+same questions locally. For optional offline AI assistance, select one
+listed item and up to 20 surrounding lines you are comfortable copying.
+Inspect the exact request first. ScopeProof sends nothing. The assistant
+can choose positions and question topics only.
+
+```sh
+scopeproof preview-checklist --requirements ticket.md --against AC-01 --consider-line 2 --idea-request
+scopeproof preview-checklist --requirements ticket.md --against AC-01 --consider-line 2 --idea-reply reply.json
+```
+
+The reply must match the ticket and selections. Use the original source
+line number to include a suggestion, never its position in the request.
+
+For the same draft offline, inspect `other_lines` in the preview. Substitute
+the displayed `source_text_sha256` and the line numbers you choose.
+
+```sh
+scopeproof preview-checklist --requirements ticket.md
+scopeproof prepare-criteria --requirements ticket.md --output draft.json \
+  --checklist-sha256 SOURCE_SHA256 --include-line 2 --include-line 9
+```
+
+A changed file requires a new preview. Preparation leaves the draft
+unconfirmed. No line selection establishes that a requirement was tested.
+
 A ticket may include fenced examples and standalone HTML comments outside its
 **Acceptance Criteria** section. Preview keeps the original line numbers. The
 list must be flat, with one requirement per line. If a block interrupts the
 list, preview stops so you can check the missing context before preparing it.
+
+To revisit a PR, paste its URL into the PR field and open **Resume a saved review**.
+Choose **Find** for that PR to load just the selected page of up to ten local records.
+You can also paste the URL into the loaded page’s search box. Compare the matching
+heads and criteria revisions before selecting a review. This lookup does not
+contact GitHub or establish which head is current.
 
 The draft uses the PR URL and a fingerprint of the original description. Editing
 the PR can change that fingerprint even when the code commit stays the same.
@@ -724,6 +1495,40 @@ before using it. This updates the source lines and keeps local wording, priority
 and evidence levels. Confirm the revised draft before analysis. A checked box
 cannot supply a decision.
 
+When an update adds or moves items, inspect the proposed checklist and choose
+**Stage reconciled checklist**. Exact, unique wording keeps the earlier ID
+and edits. New items get new IDs in the revised list. A previously selected
+line outside the list must still match its wording and section. Check for new
+restrictions with **Include surrounding lines from update**. Finish pending
+additions or splits first. Duplicates and incomplete anchors still require
+manual comparison.
+
+For a removal or rewrite, compare the original wording with your earlier
+draft and review the proposed replacement. Choose **Earlier requirements to
+retire** for each unmatched ID you agree to leave out of this draft. Any
+change to the preview clears that selection. Rewrites start with a fresh
+ID and default evidence level. Check priority and evidence expectations
+before confirming. Staging clears confirmation and preserves saved reviews.
+
+For an offline draft, compare both ticket files and inspect the proposed
+source lines, IDs, wording and required evidence levels. To save, repeat
+with the displayed preview digest and a fresh output path.
+
+```sh
+scopeproof reconcile-checklist --requirements ticket.md --criteria draft.json \
+  --updated revised.md
+scopeproof reconcile-checklist --requirements ticket.md --criteria draft.json \
+  --updated revised.md --apply PREVIEW_SHA256 --output revised.json
+```
+
+Use `--include-line 6` on both commands to add line 6 of the updated ticket.
+If the preview lists unmatched rows, add `--retire AC-02` to the apply
+command for an unmatched AC-02. Repeat once per unmatched ID. You can
+leave the original draft in place by skipping the apply command.
+
+Changes to either ticket or the edited criteria require another preview.
+Confirm the new draft against the revised source before analysis.
+
 ### Check a linked issue for changes in development
 
 Before analysis, open **Preview requirements from a linked issue** on a public PR.
@@ -735,7 +1540,24 @@ Choose the same issue and select **Read public issue** to check its update time
 and state. For closed issues, check the closure reason before staging a draft.
 A completed issue cannot verify this PR. Reopen the preview and read the issue
 again to check for a change in status.
-Refreshing the PR alone leaves the recorded issue revision in place.
+Refreshing the PR alone leaves the recorded issue revision in place. If the
+draft’s issue is among the first five eligible references, the refreshed
+preview starts there. If it is outside that list, check the source separately
+before confirming. Absence from the preview does not establish removal.
+After reopening a saved review, choose **Check current head**, then read the
+linked issue explicitly. Differences at the saved timestamp may reflect local
+edits. Compare both versions before choosing **Keep saved wording for
+reconfirmation** or staging the issue description. Both choices leave the
+old review intact. A newer timestamp requires a revision update or a different
+source.
+
+After confirming the revised criteria, run analysis and save the fresh
+review. Choose **Reassess changed requirements** to compare the two saved
+definitions and open the affected checks. An earlier decision refers to the
+earlier wording. Review each new check against the refreshed build and
+record your own observations. If either record changed, reopen the saved
+reviews before comparing them.
+
 When you stage an issue in this session, the workbench also checks for a change
 in the original description at the same timestamp. Editing your local draft
 does not trigger this warning.
@@ -747,7 +1569,11 @@ confirm them before analysis. When the description matches the prepared text,
 **Update revision only** keeps the criterion edits and requires fresh confirmation.
 If you pasted the new description over an earlier draft, prepare the new text first
 or discard the paste to keep the original revision. Reading the issue alone leaves
-the draft and its confirmation unchanged.
+the draft and its confirmation unchanged. Once a change is observed, confirmation
+and analysis pause for that source, even if you preview another issue. Return to
+the changed issue to review the update. Typing its new timestamp alone cannot
+attach a changed description to the old draft. If the issue no longer contains
+requirements, supply another source and confirm the revised criteria.
 
 ### Prepare a comparison from separate results in development
 
@@ -819,6 +1645,33 @@ and tested commit. Check the preview and confirm. The new comparison keeps
 the original input as its baseline. A newly supplied failure that contradicts
 a pass leaves the result **Unknown**. Download the new file to keep this history.
 
+For a live public PR, choose **Refresh GitHub runs** in **Find GitHub Actions
+attempts** while filling a gap. The picker offers missing numbers from the
+saved input when the matching run on the reviewed head covers that range.
+If the saved run is outside the first page, choose **Look up cited run**.
+This requests one run by number and rechecks the PR before and after the
+lookup. A run excluded from that page for a conflicting association cannot
+be recovered this way. Refreshing the list clears the separate lookup.
+Choose **Inspect missing attempt** to check the public metadata. Review the
+producing job before uploading its report. After uploading JUnit, **Copy run**
+can fill the identifiers and source link. Verify and enter the tested commit
+yourself. GitHub can list artifacts from other attempts in the same run.
+
+When adding a rerun, **Refresh GitHub runs** also checks for higher attempt
+numbers on cited workflows. For example, if you saved attempt 1 and GitHub
+lists attempt 4, inspect attempts 2 through 4. The picker starts at 2.
+The listed requirements and rows belong to the saved file. A later attempt
+might run only a subset of those tests. Use **Inspect later attempt**, then
+check the producing job and tested commit before adding its report.
+Use **Look up cited run** if the workflow is outside the returned page.
+
+To locate gaps offline, run
+`scopeproof list-ci-runs REVIEW_ID MANIFEST.json --missing-attempts`.
+For a saved pair, replace the manifest with `--saved-comparison FILE` and
+optionally add `--input previous`. Use `--criterion AC-01` to focus on
+workflows with other reports linked to that requirement. This does not tell
+you which tests ran during the missing attempt.
+
 **If you saved only a prepared manifest**, choose **Prepare CI results from
 individual attempts** and **Start from a prepared manifest**. Attach the JSON
 you saved and supply just the new attempt. For a missing earlier number, select
@@ -833,6 +1686,18 @@ Check the retained run IDs and sources, then supply just the new result. Review
 the saved assignments, map any new tests and confirm the preview. A new download
 compares the saved current results with the extended history. Keep the original
 file to reproduce the earlier comparison.
+
+**To restore several reports together**, supply the first file and set
+**Additional reports**. For example, if the saved history includes attempts 1
+and 4, use the missing-attempt option and add attempts 2 and 3 in order. For
+parallel jobs in attempt 2, cite a distinct numbered GitHub job link for each.
+Use the same format for the new reports. The five-report limit includes the
+saved history. Use append mode for later reruns.
+
+Inspect each source, tested commit and mapping in the combined preview.
+Confirm once for the whole selection. A changed upload needs a new confirmation.
+The previous side of the new comparison is the exact saved current input.
+Keep the HTML alongside the comparison JSON for source fingerprints.
 
 If earlier test links changed, choose **Compare supplied test links** after
 opening a saved comparison or a prepared manifest. Reattach the reports or
@@ -1044,12 +1909,33 @@ Use **Inspect saved test declarations** to compare a visible test with cited
 Python source, a literal JavaScript or TypeScript test title, or a simple Go
 test declaration at the reviewed commit. For Go, inspect all cited locations
 with that name in `_test.go` files. A package or subtest cannot be identified
-from a parent name. A visible `t.Skip` call warrants checking the actual result.
+from a parent name. Check the original report for a visible `Skip`, `Skipf`
+or `SkipNow` call. The workbench also recognizes a named `*testing.T`
+parameter when its call appears on the declaration or immediately below it.
+A source marker alone cannot establish whether a test ran or was skipped.
 During JUnit preparation, an exact title takes priority. For a
 pytest-style name such as `test_filter[guest]`, the workbench can also show a
 cited Python function with the same base name. Check that case’s parameter
 and assertion separately. Matching a function never combines the results
 or links of its cases. This lookup stays in memory.
+
+With matching PR source loaded, use **Look for a reported test in loaded
+source** during mapping or in the queue. Choose a case from a checked report
+to search eligible test files beyond the saved citations. Inspect the file,
+line and nearby assertions on the reviewed commit. Multiple hits require a
+choice. The picker shows up to 20 locations. A Python function match alone
+leaves the individual parameter unresolved. Opaque IDs and normalized
+labels alone cannot start this search. The report may describe a different
+commit, so verify the producing job before relying on the result.
+
+For a dispute, missing retest or decision draft, use **Inspect loaded source
+for this case** on a test with a checked original name. During import you
+can choose **Inspect uncited case ID** even if the analysis missed its test.
+Use **Find possible implementations** to look for definitions matching calls
+near the test in loaded Python, Go or JavaScript and TypeScript source.
+Select a location to read its surrounding lines. Check module, receiver and
+inputs yourself. Lines can belong to another case. Name matches cannot show
+which code executed. Inspection leaves drafts, mappings and evidence unchanged.
 
 After assigning a case, use **Inspect linked test declarations** to check its
 source alongside the current requirement links, even when there are no unassigned
@@ -1179,9 +2065,11 @@ establish the tested commit or prove that a requirement passed.
 
 Add `--show-fingerprints` to `prepare-junit-report` for a local JSON receipt
 after the output is created. Keep the original XML digest if you need to
-distinguish files that differ only in discarded diagnostics. The workbench
-shows the original and prepared XML digests when preparing opaque IDs. The
-original digest stays out of the prepared manifest and HTML.
+distinguish files that differ only in discarded diagnostics. When preparing
+opaque IDs in the workbench, expand **JUnit preparation receipt** and copy
+the JSON. Keep it locally with the original XML or ZIP. Either receipt works
+with **Use JUnit preparation receipt** and the CLI's `--preparation-receipt`.
+The original digest stays out of the prepared manifest and HTML.
 
 To check a downloaded ZIP without extracting it, run
 `scopeproof inspect-ci-artifact artifact.zip`. The JSON lists the archive
@@ -1191,6 +2079,14 @@ Both commands accept `--archive-sha256` with the digest from the CI provider
 or the inspected ZIP. Using it during preparation rejects a replacement ZIP
 even when the selected filename is unchanged. A matching digest identifies
 the archive bytes and cannot establish which commit was tested.
+
+If you only have the **Report SHA-256** from an earlier HTML report, use
+`scopeproof inspect-ci-artifact artifact.zip --report-sha256 REPORT_DIGEST`
+to find matching XML or JSON paths. The workbench also shows them when you
+enter **Prior report SHA-256** before choosing a member. This looks for exact
+report bytes. If the earlier report was rebuilt, use its preparation receipt
+or search for the original XML with `--original-xml-sha256` instead. Select
+the intended member and check the saved run before relying on its results.
 
 ```sh
 scopeproof prepare-junit-report artifact.zip --member tests/results.xml --opaque-ids --output results.xml
@@ -1515,8 +2411,10 @@ manual hashes and GitHub summary must agree with it. Without a receipt, use
 **Prior original XML SHA-256** to check the original bytes separately.
 Leave rebuilding off when attaching an already prepared file.
 While that run stays selected, changing the file or ZIP member retains the
-expected hashes. If the original XML differs, check the matching paths shown
-for that archive. Rebuilding requires a fresh choice for each member. To
+expected hashes. Before choosing a member, paste the receipt, job summary
+or prior original XML hash to see matching paths in the ZIP. Identical copies
+can match. Verify the path in the producing job and choose it explicitly.
+Rebuilding requires a fresh choice for each member. To
 switch to a prepared report, clear any original-file hashes you no longer
 intend to check.
 HTML includes the checked report hash. ZIP hashes, paths and original XML
@@ -1591,9 +2489,17 @@ with `original_xml_sha256` from the preparation receipt. Changes to discarded
 output can leave the rebuilt XML unchanged. Omit both options when supplying
 the already prepared XML.
 
-If you kept the JSON from `prepare-junit-report --show-fingerprints`, use
-`--preparation-receipt receipt.json` in place of the rebuild flags and manual
-digests. It reproduces the naming mode and compares both XML hashes. A ZIP
+If you kept the JSON receipt from the workbench or CLI, find the original
+XML inside a ZIP without copying the hashes by hand.
+
+```sh
+scopeproof inspect-ci-artifact artifact.zip --preparation-receipt receipt.json
+```
+
+This checks any ZIP hash in the receipt and lists paths matching the original
+XML bytes. Choose the path from the producing job. In `check-ci-report`, use
+`--preparation-receipt receipt.json` in place of rebuild flags and manual
+digests to reproduce the naming mode and compare both XML hashes. A ZIP
 receipt also requires the original ZIP and `--member`. The receipt contains
 no job or commit identity. Check these separately.
 
@@ -1691,6 +2597,15 @@ To inspect one event, add
 `--decision-event N --expected-state-fingerprint HASH` to the unfiltered command
 using its original number and the listing's `state_fingerprint`. List again if
 the saved review changes.
+
+To see which decisions preceded one final action, choose its individual
+**Final acceptance** event in **Resolution history** and select **Download
+final decision brief**. In the CLI use `--decision-event N` with the saved
+fingerprint and `--output decision.html`. The private brief includes the
+confirmed wording for that revision. It uses saved order, lists later events
+separately and identifies changed, absent or newly added requirements.
+Use `--include-note N` only to include that final event’s own note. The brief
+cannot recover the exact evidence the reviewer saw or a historical checkout.
 
 The JSON keeps timestamps, revision numbers, comparison warnings and referenced
 IDs including JUnit import IDs. It omits reviewer names, full notes, evidence

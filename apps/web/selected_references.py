@@ -13,6 +13,7 @@ from scopeproof_core.reviews.reference_audit import (
     reference_status,
     withdraw_reviewer_selected_reference,
 )
+from scopeproof_core.reviews.reference_terms import NameRequest, compare_spellings
 from scopeproof_core.reviews.related_source import (
     automatic_implementation_gaps,
     automatic_test_gaps,
@@ -27,7 +28,9 @@ from scopeproof_core.reviews.selected_references import (
     MAX_REFERENCE_PAGE_LINES,
     MAX_REFERENCE_QUERY_CHARS,
     REVIEWER_SELECTED_REFERENCE_BOUNDARY,
+    LoadedFileMatches,
     append_reviewer_selected_reference,
+    search_loaded_references,
     search_reference_page,
     selectable_reference_sources,
 )
@@ -44,6 +47,7 @@ from scopeproof_core.schemas.models import (
     SelectableReferenceLine,
 )
 from scopeproof_core.storage.json_store import JsonReviewStore
+from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES
 from scopeproof_core.verification.plan import VerificationPlan
 
 _DRAFT_KEYS = (
@@ -332,9 +336,10 @@ def _render_related_source(
                 "(case-insensitive)."
             )
             if suffixes:
+                calls = " Include exported Go calls." if ".go" in suffixes else ""
                 st.caption(
                     "If exact test references are missing, look for a possible camelCase "
-                    "spelling in test source. Check the meaning before selecting a line."
+                    f"spelling in test source.{calls} Check the meaning before selecting a line."
                 )
     try:
         result = find_related_source(
@@ -381,6 +386,130 @@ def _render_related_source(
                 st.session_state[prefix + "selected_reference_page"] = hint.page_index
 
 
+def _show_loaded_matches(
+    results: tuple[LoadedFileMatches, ...], query: str, prefix: str, key: str,
+) -> None:
+    matches = {
+        _source_key(row.source.source_scope, row.source.file_path): row
+        for row in results if row.match_count
+    }
+    if not matches:
+        st.info("No matching eligible line in the loaded files. Other source may be unavailable.")
+        return
+    total = sum(row.match_count for row in matches.values())
+    missed = sum(row.uncited_count for row in matches.values())
+    st.caption(
+        f"{total:,} matching lines in {len(matches)} files · {missed:,} outside this "
+        "requirement's automatic citations. Test files show test intent only. Read comments "
+        "and assertions in context. Opening a page clears the line selection."
+    )
+
+    def label(source: str) -> str:
+        item = matches[source]
+        return (
+            f"{item.kind.value.title()} · {_source_label(source)} · "
+            f"{item.match_count} matches · {item.uncited_count} uncited"
+        )
+
+    pin = sha256(query.encode()).hexdigest()
+    source = st.selectbox(
+        "Matching file", list(matches), key=f"match_{key}_{pin}", format_func=label,
+    )
+    row = matches[source]
+    target = sha256(source.encode()).hexdigest()
+    open_file = st.button("Inspect matches in file", key=f"matches_{key}_{pin}_{target}")
+    jump = row.uncited_page is not None and st.button(
+        f"Inspect uncited line {row.first_uncited_line} in context",
+        key=f"uncited_{key}_{pin}_{target}_{row.first_uncited_line}",
+    )
+    if open_file or jump:
+        st.session_state[prefix + "selected_reference_source"] = source
+        _source_changed(prefix)
+        if jump:
+            st.session_state[prefix + "selected_reference_page"] = row.uncited_page
+        else:
+            st.session_state[prefix + "selected_reference_query"] = query
+
+
+def _alternate_names(
+    state: ReviewState, snapshot: PullRequestSnapshot, criterion_id: str,
+    unchanged_files: list[RetrievedFile] | None, key: str,
+) -> None:
+    if not st.toggle("Explore alternate names", key=f"alternate_{key}"):
+        return
+    st.caption(
+        "Look for a concept under different names. Counts are literal, case-insensitive "
+        "line matches including comments. Check relevance and assertions yourself. "
+        "A test file match does not show execution."
+    )
+    if st.toggle("Ask a local assistant for names", key=f"ask_names_{key}"):
+        reviewer = st.session_state.get("decision_reviewer", "Local reviewer")
+        try:
+            request = NameRequest.for_review(state, criterion_id, reviewer, key)
+        except ValueError:
+            st.caption("Choose a reviewer and a confirmed requirement, or enter a name manually.")
+            return
+        st.caption(
+            "Optional offline step. Inspect this requirement before copying to a trusted local "
+            "assistant. ScopeProof sends nothing. A suggested name is a search idea only."
+        )
+        st.code(request.prompt(), language=None, wrap_lines=True)
+        raw = st.text_area(
+            "Local name suggestions", key=f"names_{request.context}", max_chars=MAX_REPLY_BYTES,
+        )
+        if not raw:
+            return
+        try:
+            names = request.read(raw)
+        except ValueError as error:
+            st.warning(str(error))
+            return
+        if not names:
+            st.caption("No suggestions. You can still enter your own name.")
+            return
+        pin = sha256(raw.encode()).hexdigest()
+        for i, name in enumerate(names, 1):
+            st.text(f"{i} · {name.term}\nConfirmed wording · {name.quote}")
+        selected = st.selectbox(
+            "Proposed search", list(range(len(names))), index=None,
+            format_func=lambda i: names[i].term, key=f"candidate_{request.context}_{pin}",
+            placeholder="Select a name to compare spellings",
+        )
+        if selected is None:
+            return
+        term = names[selected].term
+    else:
+        term = st.text_input(
+            "Alternate name", key=f"manual_name_{key}", max_chars=80,
+            placeholder="idempotency_key",
+            help="Enter up to five lowercase words separated by underscores.",
+        )
+    if not term:
+        return
+    try:
+        counts = compare_spellings(state, snapshot, term, unchanged_files)
+    except ValueError:
+        st.warning("Check the loaded source and use a short lowercase name such as order_total.")
+        return
+    options = []
+    for row in counts:
+        st.text(
+            f"{row.spelling} · Implementation {row.implementation} · Tests {row.tests} "
+            f"· Other {row.other}"
+        )
+        if row.implementation or row.tests or row.other:
+            options.append(row.spelling)
+    if not options:
+        st.caption("No eligible lines matched these spellings. Other source may be unavailable.")
+        return
+    spelling = st.selectbox("Spelling to inspect", options, key=f"spelling_{key}_{term}")
+    if st.button(
+        "Inspect this spelling", key=f"inspect_spelling_{key}_{term}_{spelling}",
+        help="Replace the across-files search only. Choose a file and line separately.",
+    ):
+        st.session_state[f"across_{key}"] = spelling
+
+
 def _render_source_selection(
     state: ReviewState,
     snapshot: PullRequestSnapshot,
@@ -390,8 +519,24 @@ def _render_source_selection(
     prefix: str = "",
 ) -> SelectableReferenceLine | None:
     # Read-only inspection must never populate an editable reference draft.
+    context = st.session_state.get("selected_reference_context", criterion_id)
+    key = prefix + sha256(repr(context).encode()).hexdigest()
+    _alternate_names(state, snapshot, criterion_id, unchanged_files, key)
+    across = st.text_input(
+        "Search across loaded files", key=f"across_{key}", max_chars=MAX_REFERENCE_QUERY_CHARS,
+        help="Match literal text, ignoring case, on eligible loaded lines only.",
+    )
     try:
-        catalog = selectable_reference_sources(state, snapshot, unchanged_files=unchanged_files)
+        if across:
+            results = search_loaded_references(
+                state, snapshot, criterion_id, across, unchanged_files=unchanged_files,
+            )
+            catalog = [row.source for row in results]
+            _show_loaded_matches(results, across, prefix, key)
+        else:
+            catalog = selectable_reference_sources(
+                state, snapshot, unchanged_files=unchanged_files,
+            )
     except ValueError:
         st.warning("Matching inspectable source is unavailable for this confirmed review.")
         return None

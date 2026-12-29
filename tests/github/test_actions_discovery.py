@@ -430,6 +430,143 @@ def test_inspect_requires_a_consistent_open_pr_for_a_test_merge_hint(later):
         assert ("test_merge_sha" in attempt.model_dump()) == (not later)
 
 
+def attempt_jobs(*, number=2, calls=None, response=None, after=PR, run=RUN):
+    from scopeproof_core.github.discovery import inspect_jobs
+
+    example = dict(
+        id=41, name="Linux", run_id=77, head_sha=HEAD, status="completed", conclusion="success",
+        run_url="https://api.github.com/repos/sample/project/actions/runs/77",
+        steps=[{"name": "PRIVATE"}], runner_name="PRIVATE", html_url="PRIVATE",
+    )
+    jobs = [example, dict(example, id=42, name="Mac", conclusion="failure", run_attempt=number),
+            dict(example, id=43, name="Windows", conclusion="skipped")]
+    preview = _inspect_artifacts({"name": "report"})
+    if number != 2:
+        preview = preview.model_copy(update={
+            "attempt": preview.attempt.model_copy(update={"run_attempt": number}),
+        })
+    root = f"/actions/runs/77/attempts/{number}"
+    return inspect_jobs(public_review(), preview, transport=api(
+        ("/pulls/44", PR), (root, dict(run, run_attempt=number)),
+        (root + "/jobs", response or {"total_count": 38, "jobs": jobs}),
+        ("/pulls/44", after), calls=calls,
+    ))
+
+
+def matrix_attempt():
+    row = attempt_jobs().jobs.jobs[0].model_dump()
+    jobs = [dict(row, id=i, conclusion="skipped" if i == 1 else "success") for i in range(1, 21)]
+    return attempt_jobs(response={"total_count": 22, "jobs": jobs})
+
+
+def next_matrix_page(*, calls=None, total=22, last=22, after=PR):
+    row = matrix_attempt().jobs.jobs[0].model_dump()
+    jobs = [dict(row, id=21, conclusion="success"), dict(row, id=last)]
+    root = "/actions/runs/77/attempts/2"
+    return api(
+        ("/pulls/44", PR), (root, RUN),
+        (root + "/jobs", {"total_count": total, "jobs": jobs}), ("/pulls/44", after), calls=calls,
+    )
+
+
+def artifact_matrix():
+    digest = "sha256:" + "d" * 64
+    base = dict(name="log", size_in_bytes=123, expired=False, digest=digest)
+    files = [dict(base, id=i, name=f"job-{i}") for i in range(1, 21)]
+    files[0]["workflow_run"] = {"repository_id": 31}
+    return inspect_attempt(public_review(), workflow(), 2, transport=api(
+        ("/pulls/44", PR), ("/actions/runs/77/attempts/2", RUN),
+        ("/actions/runs/77/artifacts", {"total_count": 22, "artifacts": files}),
+        ("/pulls/44", PR),
+    ))
+
+
+def later_artifacts(*, calls=None, total=22, after=PR, **extra):
+    row = dict(id=21, name="junit-77-attempt-2", workflow_run={"id": 77, "repository_id": 31},
+               expired=False, size_in_bytes=222, digest="sha256:" + "e" * 64)
+    last = dict(row, id=22, name="unavailable", expired=True)
+    return api(
+        ("/pulls/44", PR), ("/actions/runs/77/attempts/2", RUN),
+        ("/actions/runs/77/artifacts", {"total_count": total, "artifacts": [row | extra, last]}),
+        ("/pulls/44", after), calls=calls,
+    )
+
+
+def test_later_artifacts_must_agree_across_pages_and_preserve_jobs():
+    from scopeproof_core.github.discovery import inspect_more_artifacts
+
+    preview = artifact_matrix()
+    jobs = attempt_jobs()
+    preview = preview.model_copy(update={
+        "jobs": jobs.jobs, "jobs_checked_at": jobs.jobs_checked_at,
+    })
+    assert not preview.unmatched_zip_digests("a" * 64)
+    calls = []
+    result = inspect_more_artifacts(
+        public_review(), preview, transport=later_artifacts(calls=calls),
+    )
+    assert calls[2].query == b"per_page=20&page=2" and len(calls) == 4
+    assert result.jobs == jobs.jobs and result.jobs_checked_at == jobs.jobs_checked_at
+    assert [a.id for a in result.matching_artifacts("e" * 64)] == [21]
+    assert len(result.unmatched_zip_digests("a" * 64)) == 21
+    assert len(preview.files.artifacts) == 20 and result.files.next_page is None
+    with pytest.raises(ValueError):
+        inspect_more_artifacts(public_review(), result, transport=api())
+    for changes in ({"id": 1}, {"total": 23}, {"workflow_run": {"repository_id": 32}},
+                    {"workflow_run": {"id": 78}}, {"workflow_run": {"head_sha": "b" * 40}}):
+        with pytest.raises((ValueError, GitHubIngestionError)):
+            inspect_more_artifacts(public_review(), preview, transport=later_artifacts(**changes))
+    with pytest.raises(ChangedPullRequest):
+        inspect_more_artifacts(public_review(), preview, transport=later_artifacts(
+            after=dict(PR, head={"sha": "b" * 40}),
+        ))
+
+
+def test_follow_jobs_with_exact_attempt_and_revalidated_source():
+    from scopeproof_core.github.discovery import inspect_jobs
+
+    first = matrix_attempt()
+    calls = []
+    final = inspect_jobs(public_review(), first, transport=next_matrix_page(calls=calls))
+    assert len(calls) == 4 and calls[2].query == b"per_page=20&page=2"
+    assert [j.id for j in final.jobs.jobs if j.was_skipped] == [1, 22]
+    assert len(first.jobs.jobs) == 20 and len(final.jobs.jobs) == 22
+    assert first.files == final.files and final.jobs.next_page is None
+    with pytest.raises(ValueError):
+        inspect_jobs(public_review(), final, transport=api())
+    with pytest.raises(ChangedPullRequest):
+        inspect_jobs(public_review(), first, transport=next_matrix_page(
+            after=dict(PR, head={"sha": "d" * 40}),
+        ))
+    for options in ({"total": 29}, {"last": 1}, {"last": 21}):
+        with pytest.raises((GitHubIngestionError, ValueError)):
+            inspect_jobs(public_review(), first, transport=next_matrix_page(**options))
+
+
+def test_attempt_jobs_are_bounded_and_require_the_exact_public_source():
+    calls = []
+    preview = attempt_jobs(calls=calls)
+    assert len(calls) == 4 and calls[2].query == b"per_page=20"
+    assert preview.files.artifacts[0].name == "report"
+    assert preview.jobs.total_count == 38
+    assert [j.id for j in preview.jobs.jobs] == [41, 42, 43]
+    assert "PRIVATE" not in preview.model_dump_json()
+    row = preview.jobs.jobs[0].model_dump()
+    for change in [
+        {"run_id": 81}, {"run_attempt": 1}, {"head_sha": "c" * 40}, {"id": True},
+        {"run_url": "https://api.github.com/repos/other/project/actions/runs/77"},
+    ]:
+        with pytest.raises((ValueError, GitHubIngestionError)):
+            attempt_jobs(response={"total_count": 1, "jobs": [{**row, **change}]})
+    for rows, count in [([row, row], 2), ([row], 0), ([dict(row, id=i+1) for i in range(21)], 21)]:
+        with pytest.raises((ValueError, GitHubIngestionError)):
+            attempt_jobs(response={"total_count": count, "jobs": rows})
+    with pytest.raises(ChangedPullRequest):
+        attempt_jobs(after=dict(PR, head={"sha": "a" * 40}))
+    with pytest.raises(GitHubIngestionError):
+        attempt_jobs(run=dict(RUN, id=78))
+
+
 def _inspect_artifacts(*entries):
     base = {"name": "report", "expired": False, "size_in_bytes": 123}
     files = [{"id": index, **base, **entry} for index, entry in enumerate(entries, start=1)]

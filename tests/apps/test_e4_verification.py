@@ -155,6 +155,56 @@ def test_accepted_review_locks_the_change_request_action(tmp_path, monkeypatch):
     assert not app.exception and record.read_bytes() == before
 
 
+@pytest.mark.parametrize("stale", [False, True])
+def test_repeat_failure_on_another_build(tmp_path, monkeypatch, stale):
+    from tests.reviews.test_repeat_build import repeat_builds
+
+    monkeypatch.setenv("SCOPEPROOF_WORKBENCH_STORAGE_DIR", str(tmp_path / "reviews"))
+    store = JsonReviewStore(tmp_path / "reviews")
+    baseline, target = repeat_builds(store)
+    app = reopen(target.review.review_id)
+    app.selectbox(key="saved_comparison_baseline").set_value(
+        f"saved:{baseline.review.review_id}"
+    ).run()
+    app.button(key="compare_saved_analysis").click().run()
+    assert not app.exception
+    assert not app.text_area(key=runtime_key(app, "runtime_scenario")).value
+    next(t for t in app.toggle if t.label == "Inspect failed setup from baseline").set_value(
+        True
+    ).run()
+    assert any("Export twice" in t.value for t in app.text)
+    next(b for b in app.button if b.label == "Use setup from baseline").click().run()
+    assert not app.exception
+    assert app.text_area(key=runtime_key(app, "runtime_scenario")).value == "Export twice"
+    assert app.text_input(key=runtime_key(app, "runtime_environment")).value == "QA lab"
+    for key in ("runtime_result", "runtime_artifact_reference", "runtime_reviewer"):
+        assert not app.text_input(key=runtime_key(app, key)).value
+    assert not app.text_area(key=runtime_key(app, "runtime_limitations")).value
+    assert store.load(target.review.review_id) == target
+    app.text_input(key=runtime_key(app, "runtime_result")).set_value("No duplicate rows")
+    app.text_input(key=runtime_key(app, "runtime_reviewer")).set_value("Fresh QA")
+    app.text_input(key=runtime_key(app, "runtime_artifact_reference")).set_value("new-run").run()
+    save = app.button(key=runtime_key(app, "save_runtime_evidence"))
+    assert not save.disabled
+    if stale:
+        baseline.review.tool_version = baseline.bundle.review.tool_version = "changed"
+        store.save(baseline)
+    save.click().run()
+    assert not app.exception and store.load(baseline.review.review_id) == baseline
+    result = store.load(target.review.review_id)
+    if stale:
+        assert result == target and app.session_state["review_state"] == target
+        assert app.button(key=runtime_key(app, "request_runtime_changes")).disabled
+        assert app.text_input(key=runtime_key(app, "runtime_result")).value == "No duplicate rows"
+        next(b for b in app.button if b.label == "Discard baseline draft").click().run()
+        assert not app.text_area(key=runtime_key(app, "runtime_scenario")).value
+    else:
+        check, = result.bundle.runtime_evidence
+        assert check.head_sha == target.review.head_sha
+        assert check.scenario == "Export twice" and check.reviewer == "Fresh QA"
+        assert not result.review.final_acceptance and "private_" not in result.model_dump_json()
+
+
 def _open_failed_check(tmp_path, monkeypatch):
     from scopeproof_core.reviews.lifecycle import append_runtime_change_request
     from tests.reviews.test_lifecycle import scoped_runtime_evidence
@@ -1111,6 +1161,81 @@ def test_open_reply_keeps_manual_limit_checks_separate_until_the_reply_changes(
     assert app.text_area(key="resolution_note").value == "Keep my draft"
     assert not app.text_input(key=runtime_key(app, "runtime_result")).value
     assert path.read_bytes() == before and app.session_state["review_state"] == state
+
+
+def test_omitted_permission_restriction_keeps_the_decision_draft(tmp_path, monkeypatch):
+    import json
+
+    from scopeproof_core.reviews.lifecycle import new_review_state
+    from tests.verification.test_plan import _fixture
+
+    rule = "No guest is allowed to export invoices."
+    state = new_review_state(_fixture(text="Preview invoices. " + rule))
+    monkeypatch.setenv("SCOPEPROOF_WORKBENCH_STORAGE_DIR", str(tmp_path))
+    path = JsonReviewStore(tmp_path).save(state)
+    original = path.read_bytes()
+    app = reopen(state.review.review_id)
+    app.text_area(key="resolution_note").set_value("Keep the draft").run()
+    next(t for t in app.toggle if t.label.startswith("Explore test ideas")).set_value(True).run()
+    prompt, = [c.value for c in app.code if "untrusted" in c.value]
+    context = json.loads(prompt.splitlines()[-1])["context"]
+
+    def reply(quote):
+        field = next(t for t in app.text_area if t.label == "Assistant reply (JSON)")
+        field.set_value(json.dumps({"context": context, "ideas": [
+            {"quote": quote, "focus": "permission"},
+        ]})).run()
+        assert not app.exception
+
+    reply("Preview invoices")
+    picker = next(s for s in app.selectbox if s.label == "Prepare a test worksheet")
+    option = "Manual · Sentence 2 · Prohibition"
+    picker.select_index(picker.options.index(option)).run()
+    assert any(f"Selected prohibition · Sentence 2 · {rule}" in c.value for c in app.code)
+    reply("allowed to export invoices")
+    assert any("complete phrase" in e.value for e in app.error)
+    assert not any("Selected prohibition" in c.value for c in app.code)
+    assert app.text_area(key="resolution_note").value == "Keep the draft"
+    assert not app.text_input(key=runtime_key(app, "runtime_result")).value
+    assert path.read_bytes() == original and app.session_state["review_state"] == state
+
+
+@pytest.mark.parametrize("condition", ["unless approved", "when the account is locked"])
+def test_unquoted_condition_and_prohibition_offer_independent_worksheets(
+    tmp_path, monkeypatch, condition,
+):
+    import json
+
+    from scopeproof_core.reviews.lifecycle import new_review_state
+    from tests.verification.test_plan import _fixture
+
+    wording = f"Never retry. Guests cannot delete {condition}. Never resend."
+    state = new_review_state(_fixture(text=wording))
+    monkeypatch.setenv("SCOPEPROOF_WORKBENCH_STORAGE_DIR", str(tmp_path))
+    path = JsonReviewStore(tmp_path).save(state)
+    before = path.read_bytes()
+    app = reopen(state.review.review_id)
+    app.text_area(key="resolution_note").set_value("Preserve this note").run()
+    next(t for t in app.toggle if t.label.startswith("Explore test ideas")).set_value(True).run()
+    prompt, = [c.value for c in app.code if "untrusted" in c.value]
+    request = json.loads(prompt.splitlines()[-1])
+    reply = {"context": request["context"], "ideas": [{"quote": "Never retry", "focus": "repeat"}]}
+    next(t for t in app.text_area if t.label == "Assistant reply (JSON)").set_value(
+        json.dumps(reply),
+    ).run()
+    for label, n, focus in (
+        ("Manual", 2, "Condition"), ("Manual", 2, "Prohibition"),
+        ("Manual", 3, "Prohibition"), ("Also check", 1, "Prohibition"),
+    ):
+        picker = next(s for s in app.selectbox if s.label == "Prepare a test worksheet")
+        option = f"{label} · Sentence {n} · {focus}"
+        assert picker.options.count(option) == 1
+        picker.select_index(picker.options.index(option)).run()
+        assert not app.exception
+        assert any(f"Selected {focus.lower()} · Sentence {n} ·" in c.value for c in app.code)
+        assert not app.text_input(key=runtime_key(app, "runtime_result")).value
+        assert app.text_area(key="resolution_note").value == "Preserve this note"
+    assert path.read_bytes() == before
 
 
 def test_assistant_highlights_unquoted_conditions_without_touching_the_draft(tmp_path, monkeypatch):

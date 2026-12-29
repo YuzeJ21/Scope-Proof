@@ -142,6 +142,39 @@ def _tests(
     return tests, {test: tuple(ids) for test, ids in criteria.items()}
 
 
+def report_conflicts(
+    previous: CIStatusManifest, current: CIStatusManifest, head: str,
+) -> tuple[ConflictingObservation, ...]:
+    """Compare reports already bound to the same reviewed head, including removed mappings."""
+    observed: dict[str, set[str]] = {}
+    for manifest in (previous, current):
+        for run in manifest.runs:
+            if run.head_sha == head:
+                for test, outcome in run.outcomes.items():
+                    if outcome != "skipped":
+                        observed.setdefault(test, set()).add(outcome)
+    conflicts = {test for test, outcomes in observed.items() if len(outcomes) > 1}
+    if not conflicts:
+        return ()
+    records = []
+    for side, manifest in (("previous", previous), ("current", current)):
+        criteria: dict[str, list[str]] = {}
+        for cid, tests in sorted(manifest.expected_tests.items()):
+            for test in tests:
+                criteria.setdefault(test, []).append(cid)
+        for run in manifest.runs:
+            if run.head_sha != head:
+                continue
+            for test, outcome in run.outcomes.items():
+                if test in conflicts and outcome != "skipped":
+                    records.append(ConflictingObservation(
+                        test_id=test, criterion_ids=tuple(criteria[test]), side=side,
+                        outcome=outcome, run_id=run.run_id, source_url=run.source_url,
+                    ))
+    # Stable ordering within each test preserves supplied file and run order.
+    return tuple(sorted(records, key=lambda item: item.test_id))
+
+
 class CIStatusComparison(BaseModel):
     """Validated inputs; all comparison rows are derived rather than trusted on import."""
 
@@ -213,33 +246,7 @@ class CIStatusComparison(BaseModel):
     def conflicting_observations(self) -> tuple[ConflictingObservation, ...]:
         """Keep conflicting assertions visible even if a replacement input drops one side."""
         previous, current = self._bound_manifests()
-        observed: dict[str, set[str]] = {}
-        for manifest in (previous, current):
-            for run in manifest.runs:
-                if run.head_sha == self.bundle.review.head_sha:
-                    for test, outcome in run.outcomes.items():
-                        if outcome != "skipped":
-                            observed.setdefault(test, set()).add(outcome)
-        conflicts = {test for test, outcomes in observed.items() if len(outcomes) > 1}
-        if not conflicts:
-            return ()
-        records = []
-        for side, manifest in (("previous", previous), ("current", current)):
-            criteria: dict[str, list[str]] = {}
-            for cid, tests in sorted(manifest.expected_tests.items()):
-                for test in tests:
-                    criteria.setdefault(test, []).append(cid)
-            for run in manifest.runs:
-                if run.head_sha != self.bundle.review.head_sha:
-                    continue
-                for test, outcome in run.outcomes.items():
-                    if test in conflicts and outcome != "skipped":
-                        records.append(ConflictingObservation(
-                            test_id=test, criterion_ids=tuple(criteria[test]), side=side,
-                            outcome=outcome, run_id=run.run_id, source_url=run.source_url,
-                        ))
-        # Stable ordering within each test preserves supplied file and run order.
-        return tuple(sorted(records, key=lambda item: item.test_id))
+        return report_conflicts(previous, current, self.bundle.review.head_sha)
 
     def run_changes(self) -> tuple[CIRunComparison, ...]:
         previous_manifest, current_manifest = self._bound_manifests()

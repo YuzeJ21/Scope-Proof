@@ -116,6 +116,90 @@ def numbered_attempt(run: CIStatusRun) -> tuple[tuple[str, str], int] | None:
     return None
 
 
+def _missing_intervals(observed: Iterable[int]) -> tuple[tuple[int, int], ...]:
+    """Bound the work by supplied report count, never by an untrusted attempt number."""
+    intervals = []
+    previous = 0
+    for number in sorted(set(observed)):
+        if previous + 1 < number:
+            intervals.append((previous + 1, number - 1))
+        previous = number
+    return tuple(intervals)
+
+
+class ActionsGap(BaseModel, frozen=True, extra="forbid"):
+    """Locate an absent report without assigning it tests, coverage or a result."""
+
+    run_id: str = Field(pattern=r"^[1-9][0-9]*$")
+    first: int = Field(gt=0)
+    last: int = Field(gt=0)
+    latest_saved: int = Field(gt=0)
+    reported_criteria: tuple[str, ...]
+
+    def describe(self) -> str:
+        numbers = (
+            f"attempt {self.first}" if self.first == self.last
+            else f"attempts {self.first} through {self.last}"
+        )
+        return f"Run {self.run_id} · Missing {numbers}"
+
+
+class SavedActionsRun(BaseModel, frozen=True, extra="forbid"):
+    """Citations from explicit numbered links, including contiguous histories."""
+
+    run_id: str = Field(pattern=r"^[1-9][0-9]*$")
+    attempts: tuple[int, ...] = Field(min_length=1)
+    report_rows: tuple[int, ...] = Field(min_length=1)
+    reported_criteria: tuple[str, ...]
+
+    @property
+    def latest_saved(self) -> int:
+        return max(self.attempts)
+
+
+def saved_actions_runs(
+    manifest: CIStatusManifest, reviewed_head: str,
+) -> tuple[SavedActionsRun, ...]:
+    """Only group direct public Actions citations on the selected commit and input."""
+    observed: dict[str, set[int]] = defaultdict(set)
+    rows: dict[str, list[int]] = defaultdict(list)
+    tests: dict[str, set[str]] = defaultdict(set)
+    for index, run in enumerate(manifest.runs, 1):
+        if run.head_sha != reviewed_head:
+            continue
+        identity = numbered_attempt(run)
+        if not identity or identity[0][0] != "github.com:443/actions":
+            continue
+        (_, run_id), number = identity
+        observed[run_id].add(number)
+        rows[run_id].append(index)
+        tests[run_id].update(run.outcomes)
+
+    return tuple(
+        SavedActionsRun(
+            run_id=run_id, attempts=tuple(sorted(numbers)), report_rows=tuple(rows[run_id]),
+            reported_criteria=tuple(sorted(
+                cid for cid, ids in manifest.expected_tests.items()
+                if not tests[run_id].isdisjoint(ids)
+            )),
+        )
+        for run_id, numbers in observed.items()
+    )
+
+
+def missing_actions_attempts(
+    manifest: CIStatusManifest, reviewed_head: str,
+) -> tuple[ActionsGap, ...]:
+    return tuple(
+        ActionsGap(
+            run_id=run.run_id, first=start, last=end, latest_saved=run.latest_saved,
+            reported_criteria=run.reported_criteria,
+        )
+        for run in saved_actions_runs(manifest, reviewed_head)
+        for start, end in _missing_intervals(run.attempts)
+    )
+
+
 def gaps_by_run_id(manifest: CIStatusManifest, reviewed_head: str) -> dict[str, str]:
     """Tie each missing interval to the supplied runs from that workflow and commit."""
     observed: dict[tuple[str, str], dict[str, int]] = defaultdict(dict)
@@ -134,14 +218,10 @@ def gaps_by_run_id(manifest: CIStatusManifest, reviewed_head: str) -> dict[str, 
 
     for key, runs in sorted(observed.items()):
         _, name = key
-        # The maximum reported attempt is untrusted. Walk only the supplied records.
-        previous = 0
-        missing = []
-        for number in sorted(set(runs.values())):
-            if previous + 1 < number:
-                start, end = previous + 1, number - 1
-                missing.append(str(start) if start == end else f"{start} through {end}")
-            previous = number
+        missing = [
+            str(start) if start == end else f"{start} through {end}"
+            for start, end in _missing_intervals(runs.values())
+        ]
         notes = []
         if missing:
             noun = "attempt" if len(missing) == 1 and missing[0].isdigit() else "attempts"
@@ -443,6 +523,8 @@ class AttemptHistory(BaseModel, frozen=True):
 
 class AttemptLoss(BaseModel, frozen=True):
     previous_row: int = Field(gt=0, strict=True)
+    current_rows: tuple[int, ...]
+    skip_only: bool = False
     notice: str
     missing_tests: frozenset[str]
     covered_by_current_gap: bool
@@ -453,6 +535,31 @@ def _short_names(items: set[str]) -> str:
     return f"{names} and {len(items) - 3} more" if len(items) > 3 else names
 
 
+def _unnumbered_job_losses(
+    previous: CIStatusManifest, current: CIStatusManifest, head: str,
+) -> dict[str, tuple[str, frozenset[str], int]]:
+    """Use the cited job when a link lacks an attempt. Never infer a retry number."""
+    earlier = _job_results(previous, head)
+    if not earlier:
+        return {}
+    losses = {}
+    positions = {run.run_id: i for i, run in enumerate(current.runs, 1)}
+    for job, (run, number, attempt) in _job_results(current, head).items():
+        if job not in earlier:
+            continue
+        prior, previous_number, previous_attempt = earlier[job]
+        if number != previous_number or (attempt is not None and previous_attempt is not None):
+            continue
+        missing = prior.outcomes.keys() - run.outcomes.keys()
+        if missing:
+            label = f"Run {number} job {job.job_id} ({prior.run_id})"
+            losses[prior.run_id] = (
+                f"{label} no longer reports {_short_names(missing)}.", frozenset(missing),
+                positions[run.run_id],
+            )
+    return losses
+
+
 def missing_attempt_results(
     previous: CIStatusManifest, current: CIStatusManifest, reviewed_head: str,
 ) -> tuple[AttemptLoss, ...]:
@@ -460,8 +567,12 @@ def missing_attempt_results(
     latest: dict[tuple[str, str], int] = {}
     reported: dict[tuple[tuple[str, str], int], set[str]] = defaultdict(set)
     executed: dict[tuple[tuple[str, str], int], set[str]] = defaultdict(set)
-    for run in current.runs:
-        if run.head_sha == reviewed_head and (identity := numbered_attempt(run)):
+    attempt_rows: dict[tuple[tuple[str, str], int], list[int]] = defaultdict(list)
+    for row, run in enumerate(current.runs, 1):
+        if run.head_sha != reviewed_head:
+            continue
+        if identity := numbered_attempt(run):
+            attempt_rows[identity].append(row)
             key, number = identity
             latest[key] = max(latest.get(key, 0), number)
             # One attempt can distribute its tests across several cited jobs.
@@ -470,13 +581,22 @@ def missing_attempt_results(
                 test for test, outcome in run.outcomes.items() if outcome != "skipped"
             )
 
+    job_losses = _unnumbered_job_losses(previous, current, reviewed_head)
     losses = []
     for position, run in enumerate(previous.runs, 1):
-        if run.head_sha != reviewed_head or not (identity := numbered_attempt(run)):
+        if run.head_sha != reviewed_head:
+            continue
+        job_loss = job_losses.get(run.run_id)
+        if job_loss:
+            notice, lost, current_row = job_loss
+            losses.append(AttemptLoss(
+                previous_row=position, notice=notice, missing_tests=lost,
+                current_rows=(current_row,), covered_by_current_gap=False,
+            ))
+        identity = numbered_attempt(run)
+        if identity is None or identity[0] not in latest:
             continue
         key, number = identity
-        if key not in latest:
-            continue
         label = f"Run {key[1]} attempt {number} ({run.run_id})"
         results = reported.get(identity)
         if results:
@@ -488,11 +608,17 @@ def missing_attempt_results(
             }
             if skipped:
                 losses.append(AttemptLoss(
-                    previous_row=position,
+                    previous_row=position, current_rows=tuple(attempt_rows[identity]),
+                    skip_only=True,
                     notice=f"{label} now reports only a skip for {_short_names(skipped)}.",
                     missing_tests=frozenset(skipped), covered_by_current_gap=False,
                 ))
         missing = run.outcomes.keys() - (results or set())
+        if job_loss:
+            # Do not count the same dropped observation again at attempt level.
+            missing.difference_update(job_loss[1])
+            if not missing:
+                continue
         if results is None:
             notice = f"{label} is absent from the current input."
         elif not missing:
@@ -503,6 +629,7 @@ def missing_attempt_results(
             notice = f"{label} no longer reports {_short_names(missing)}."
         losses.append(AttemptLoss(
             previous_row=position, notice=notice, missing_tests=frozenset(missing),
+            current_rows=tuple(attempt_rows[identity]),
             covered_by_current_gap=not results and number <= latest[key],
         ))
     return tuple(losses)

@@ -1,0 +1,690 @@
+"""Prepare separate blank worksheets for explicit checks in selected saved reviews."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from hashlib import sha256
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, computed_field
+
+from scopeproof_core.reporting.ci_snapshot import build_ci_status_snapshot
+from scopeproof_core.reviews.ci_comparison import compare_ci_status
+from scopeproof_core.reviews.ci_status import (
+    MAX_CI_STATUS_BYTES,
+    load_ci_status_manifest,
+    validate_ci_manifest_context,
+)
+from scopeproof_core.schemas.models import (
+    LocalReviewId,
+    ReviewBundle,
+    ReviewState,
+    normalized_criteria_sha256,
+)
+from scopeproof_core.schemas.strict_json import require_unique_json_fields
+from scopeproof_core.storage.discovery import DISCOVERY_PAGE_SIZE
+from scopeproof_core.storage.json_store import JsonReviewStore
+from scopeproof_core.storage.requirement_trace import EvidencePair, compare_selected_checks
+from scopeproof_core.storage.review_handoff import handoff_from_sources
+from scopeproof_core.verification.check_ideas import CheckIdea, QuestionFocus, scenario_guides
+from scopeproof_core.verification.plan import sentence_spans, verification_plans
+from scopeproof_core.verification.reassessment import RecheckRow, compare_for_rechecks
+from scopeproof_core.verification.recovery import (
+    RecoveryChecklist,
+    RecoverySource,
+    recovery_checklist,
+)
+from scopeproof_core.verification.replan_returns import ReturnOrigin
+from scopeproof_core.verification.rule_pairs import RuleComparison, SentencePair
+from scopeproof_core.verification.session import (
+    MAX_CHECKS,
+    ScenarioMenu,
+    VerificationSheet,
+    export_session,
+    read_sheet,
+)
+from scopeproof_core.verification.session_ideas import SessionIdeaRequest
+from scopeproof_core.verification.worksheet_archive import worksheet_zip
+
+MAX_PLAN_BYTES = 1024 * 1024
+_Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class _Entry(BaseModel):
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid", hide_input_in_errors=True)
+
+
+class _Review(_Entry):
+    review_id: LocalReviewId
+    state_fingerprint: _Digest
+    available: tuple[str, ...]
+
+
+class _Reassessment(_Entry):
+    baseline: LocalReviewId
+    scope: Literal["analysis", "requirements_only"]
+    changes: tuple[RecheckRow, ...] = Field(min_length=1, max_length=MAX_CHECKS)
+
+
+class _Question(_Entry):
+    """A position in confirmed wording. Receipts never contain the actual quote."""
+
+    criterion_id: str = Field(pattern=r"^AC-\d{2,}$")
+    sentence: int = Field(gt=0)
+    focus: QuestionFocus
+
+    def resolve(self, text: str) -> CheckIdea:
+        for number, (start, end) in enumerate(sentence_spans(text), 1):
+            if number == self.sentence:
+                return CheckIdea(quote=text[start:end].strip(), focus=self.focus)
+        raise ValueError("The selected question no longer matches this requirement.")
+
+
+class _Issued(_Entry):
+    scenarios: tuple[Annotated[str, Field(pattern=r"^AC-\d{2,}\.[1-9][0-9]*$")], ...] = Field(
+        default=(), max_length=20 * MAX_CHECKS, exclude_if=lambda rows: not rows,
+    )
+    from_return: ReturnOrigin | None = Field(default=None, exclude_if=lambda v: v is None)
+    questions: tuple[_Question, ...] = Field(
+        default=(), max_length=MAX_CHECKS, exclude_if=lambda rows: not rows,
+    )
+    reassessment: _Reassessment | None = Field(default=None, exclude_if=lambda v: v is None)
+    review_id: LocalReviewId
+    filename: str = Field(pattern=r"^checks-[0-9]{2}-pr-[0-9]+-[a-f0-9]{12}\.json$")
+    sha256: _Digest
+    criteria: tuple[str, ...] = Field(min_length=1, max_length=MAX_CHECKS)
+    planned_ci: tuple[_Digest, ...] = Field(
+        default=(), max_length=2, exclude_if=lambda digests: not digests,
+    )
+
+
+class _Worksheet(_Issued):
+    sheet: VerificationSheet = Field(exclude=True, repr=False)
+    recovery: RecoveryChecklist | None = Field(default=None, exclude=True, repr=False)
+
+
+class _RuleSelection(_Entry):
+    anchor: LocalReviewId
+    anchor_id: str = Field(pattern=r"^AC-\d{2,}$")
+    other: LocalReviewId
+    other_id: str = Field(pattern=r"^AC-\d{2,}$")
+    sentences: SentencePair
+    side: Literal["anchor", "other"]
+
+
+class _PlanFields(_Entry):
+    rule: _RuleSelection | None = Field(default=None, exclude_if=lambda v: v is None)
+    format: Literal["scopeproof-blank-worksheets-v1"] = "scopeproof-blank-worksheets-v1"
+    guidance: str = (
+        "Private worksheets include selected requirements, questions and review identifiers. "
+        "They contain no observations or CI uploads. Check the source before recording results."
+    )
+    reviewer_sha256: _Digest
+    assignment_sha256: _Digest | None = Field(default=None, exclude_if=lambda v: v is None)
+    reviews: tuple[_Review, ...] = Field(min_length=1, max_length=DISCOVERY_PAGE_SIZE)
+
+
+class _Receipt(_PlanFields):
+    sheets: tuple[_Issued, ...] = Field(min_length=1, max_length=DISCOVERY_PAGE_SIZE)
+    preview_sha256: _Digest
+
+
+class SheetPlan(_PlanFields):
+    sheets: tuple[_Worksheet, ...] = Field(max_length=DISCOVERY_PAGE_SIZE)
+
+    @computed_field
+    @property
+    def preview_sha256(self) -> str:
+        return sha256(self.model_dump_json(exclude_computed_fields=True).encode()).hexdigest()
+
+    def idea_request(self, key: str) -> SessionIdeaRequest:
+        if any(row.questions or row.scenarios for row in self.sheets):
+            raise ValueError("Start with the original worksheet plan.")
+        for index, row in enumerate(self.sheets, 1):
+            if row.review_id == key:
+                request = SessionIdeaRequest.from_sheet(row.sheet)
+                binding = f"pack-ideas-v1\0{self.preview_sha256}\0{index}\0{request.context}"
+                return SessionIdeaRequest(
+                    context=sha256(binding.encode()).hexdigest(), requirements=request.requirements,
+                )
+        raise ValueError("Choose a worksheet in this plan.")
+
+    def read_ideas(self, key: str, raw: str) -> dict[str, CheckIdea]:
+        suggestions = self.idea_request(key).read(raw)
+        row = next(s for s in self.sheets if s.review_id == key)
+        return {row.criteria[n - 1]: idea for n, idea in suggestions.items()}
+
+    def with_questions(
+        self, sources: Mapping[str, ReviewState], reviewer: str,
+        selected: Mapping[str, tuple[str, Sequence[str]]],
+    ) -> SheetPlan:
+        """Recheck each reply against the same blank pack before adding selected questions."""
+        if not selected:
+            return self
+        if selected.keys() - {row.review_id for row in self.sheets}:
+            raise ValueError("Review the current worksheet selection and reviewer again.")
+        refs = {}
+        for row in self.sheets:
+            if row.review_id not in selected:
+                continue
+            raw, ids = selected[row.review_id]
+            ideas = self.read_ideas(row.review_id, raw)
+            if not ids or len(set(ids)) != len(ids) or set(ids) - ideas.keys():
+                raise ValueError("Choose each suggested question once on its own worksheet.")
+            chosen = []
+            for check in row.sheet.checks:
+                if check.criterion_id not in ids:
+                    continue
+                idea = ideas[check.criterion_id]
+                text = check.requirement
+                # read_ideas already requires a complete sentence from this exact check.
+                number = next(n for n, (a, b) in enumerate(sentence_spans(text), 1)
+                              if text[a:b].strip() == idea.quote)
+                chosen.append(_Question(
+                    criterion_id=check.criterion_id, sentence=number, focus=idea.focus,
+                ))
+            refs[row.review_id] = tuple(chosen)
+        return self._rebuild(sources, reviewer, refs, {})
+
+    def scenario_menu(self, key: str) -> ScenarioMenu:
+        """Apply choices only to the exact worksheet within this complete plan."""
+        if any(row.scenarios for row in self.sheets):
+            raise ValueError("Preview scenarios before selecting any cases.")
+        for index, row in enumerate(self.sheets, 1):
+            if row.review_id == key:
+                menu = ScenarioMenu.for_sheet(row.sheet)
+                stamp = f"pack-cases-v1\0{self.preview_sha256}\0{index}\0{menu.preview_sha256}"
+                return ScenarioMenu(
+                    preview_sha256=sha256(stamp.encode()).hexdigest(), options=menu.options,
+                )
+        raise ValueError("Choose a worksheet in this plan.")
+
+    def with_scenarios(
+        self, sources: Mapping[str, ReviewState], reviewer: str,
+        choices: Sequence[tuple[str, str, str]],
+    ) -> SheetPlan:
+        if not choices:
+            return self
+        selected: dict[str, list[str]] = {}
+        menus = {}
+        for key, case, pin in choices:
+            if key not in menus:
+                menus[key] = self.scenario_menu(key)
+            if pin != menus[key].preview_sha256:
+                raise ValueError("Preview scenarios again for this worksheet and plan.")
+            selected.setdefault(key, []).append(case)
+        refs = {}
+        for key, ids in selected.items():
+            menu = menus[key]
+            menu.select(menu.preview_sha256, ids)
+            refs[key] = tuple(o.key for o in menu.options if o.key in ids)
+        return self._rebuild(
+            sources, reviewer, {s.review_id: s.questions for s in self.sheets}, refs,
+        )
+
+    def match_assignment(
+        self, sources: Mapping[str, ReviewState], reviewer: str,
+        originals: Mapping[str, VerificationSheet], assignment_sha256: str,
+    ) -> SheetPlan:
+        """Recover only positions in locally regenerated wording, then require exact blank rows."""
+        questions, scenarios, expected = {}, {}, {}
+        for sheet in self.sheets:
+            key = sheet.review_id
+            previous = originals[key]
+            if previous.planned_ci != sheet.planned_ci:
+                raise ValueError("Restore each original CI input in order or omit that check.")
+            selected = {
+                c.criterion_id: c for c in previous.checks if c.criterion_id in sheet.criteria
+            }
+            if set(selected) != set(sheet.criteria):
+                raise ValueError("Choose only checks from the original worksheet.")
+            expected[key] = selected
+            refs = []
+            for check in selected.values():
+                if check.extra:
+                    text = check.requirement
+                    sentence = next((
+                        n for n, (a, b) in enumerate(sentence_spans(text), 1)
+                        if text[a:b].strip() == check.extra.quote
+                    ), None)
+                    if sentence is None:
+                        raise ValueError("Review the original worksheet question separately.")
+                    refs.append(_Question(
+                        criterion_id=check.criterion_id, sentence=sentence, focus=check.extra.focus,
+                    ))
+            questions[key] = tuple(refs)
+            scenarios[key] = tuple(
+                o.key for o in ScenarioMenu.for_sheet(sheet.sheet).options
+                if o.guide in selected[o.key.split(".")[0]].scenarios
+            )
+        rebuilt = self._rebuild(
+            sources, reviewer, questions, scenarios, assignment_sha256=assignment_sha256,
+        )
+        for row in rebuilt.sheets:
+            if (
+                row.sheet.context != originals[row.review_id].context
+                or row.sheet.checks != tuple(expected[row.review_id].values())
+            ):
+                raise ValueError("The original worksheet checks changed. Prepare fresh checks.")
+        return rebuilt
+
+    def _rebuild(
+        self, sources: Mapping[str, ReviewState], reviewer: str,
+        questions: Mapping[str, tuple[_Question, ...]], scenarios: Mapping[str, tuple[str, ...]],
+        *, assignment_sha256: str | None = None,
+    ) -> SheetPlan:
+        if (
+            set(sources) != {r.review_id for r in self.reviews}
+            or any(JsonReviewStore.state_fingerprint(sources[r.review_id]) != r.state_fingerprint
+                   for r in self.reviews)
+            or sha256(reviewer.strip().encode()).hexdigest() != self.reviewer_sha256
+        ):
+            raise ValueError("Review the current worksheet selection and reviewer again.")
+        return _assemble(
+            {r.review_id: sources[r.review_id] for r in self.reviews}, reviewer,
+            [(s.review_id, cid) for s in self.sheets for cid in s.criteria],
+            {s.review_id: s.planned_ci for s in self.sheets},
+            questions=questions, scenarios=scenarios, assignment_sha256=assignment_sha256,
+            reassessments=[(s.reassessment.baseline, s.review_id)
+                           for s in self.sheets if s.reassessment],
+            recoveries={s.review_id: s.recovery for s in self.sheets if s.recovery},
+            origins={s.review_id: s.from_return for s in self.sheets if s.from_return},
+        )
+
+    def archive(self, expected: str) -> bytes:
+        if not self.sheets or expected != self.preview_sha256:
+            raise ValueError("Select checks and preview the current worksheets with this reviewer.")
+        members = []
+        for row in self.sheets:
+            raw = row.sheet.export().encode()
+            if sha256(raw).hexdigest() != row.sha256:
+                raise ValueError("Worksheet changed. Review the selection again.")
+            members.append((row.filename, raw))
+        return worksheet_zip(members)
+
+
+def worksheet_manifest_targets(
+    selected: Mapping[str, ReviewState], payloads: Sequence[bytes],
+) -> tuple[tuple[str, ...], ...]:
+    """Suggest only exact matching worksheets. Never assign by name or upload order."""
+    if not 1 <= len(selected) <= DISCOVERY_PAGE_SIZE or len(payloads) > 2 * len(selected):
+        raise ValueError("Choose at most two CI manifests per selected worksheet.")
+    targets = []
+    for index, raw in enumerate(payloads, 1):
+        try:
+            manifest = load_ci_status_manifest(raw)
+        except ValueError:
+            raise ValueError(f"CI file {index} is not a valid status manifest.") from None
+        heads = {run.head_sha for run in manifest.runs}
+        eligible = []
+        for key, state in selected.items():
+            if not state.bundle or state.review.head_sha not in heads:
+                continue
+            try:
+                validate_ci_manifest_context(
+                    state.bundle, manifest, normalized_criteria_sha256(state.bundle.criteria),
+                )
+            except ValueError:
+                continue
+            eligible.append(key)
+        if not eligible:
+            raise ValueError(
+                f"CI file {index} has no matching PR, reviewed commit and confirmed requirements."
+            )
+        targets.append(tuple(eligible))
+    return tuple(targets)
+
+
+def _recovery(
+    bundle: ReviewBundle, sheet: VerificationSheet, files: Sequence[bytes],
+) -> RecoveryChecklist:
+    if len(files) == 2:
+        comparison = compare_ci_status(bundle, files[0], files[1])
+        return recovery_checklist(
+            sheet, RecoverySource.from_comparison(comparison), comparison.current_snapshot.criteria,
+            comparison.conflicting_observations(),
+        )
+    current = build_ci_status_snapshot(
+        bundle, load_ci_status_manifest(files[0]), manifest_payload=files[0], source="local-file",
+    )
+    source = RecoverySource.capture(
+        current.manifest, current.manifest_sha256, bundle.review.head_sha,
+    )
+    return recovery_checklist(sheet, (source,), current.criteria, ())
+
+
+def sheet_plan(
+    sources: Mapping[str, ReviewState], reviewer: str, choices: Sequence[tuple[str, str]],
+    *, manifests: Mapping[str, Sequence[bytes]] | None = None,
+    reassessments: Sequence[tuple[str, str]] = (),
+    origins: Mapping[str, ReturnOrigin] | None = None,
+) -> SheetPlan:
+    """Validate each chosen report against its worksheet. Discard the bytes before returning."""
+    reports = manifests or {}
+    selected = {key for key, _ in choices} or {target for _, target in reassessments}
+    if reports.keys() - selected:
+        raise ValueError("Choose checks for every review with a supplied CI manifest.")
+    pins = {}
+    for key, files in reports.items():
+        if not 1 <= len(files) <= 2 or any(len(data) > MAX_CI_STATUS_BYTES for data in files):
+            raise ValueError("Choose one or two CI manifests up to 1 MiB each per worksheet.")
+        pins[key] = tuple(sha256(data).hexdigest() for data in files)
+    return _assemble(
+        sources, reviewer, choices, pins, reports=reports, reassessments=reassessments,
+        origins=origins,
+    )
+
+
+def rule_sheet_plan(
+    sources: Mapping[str, ReviewState], reviewer: str, pair: EvidencePair,
+    sentences: SentencePair, side: Literal["anchor", "other"],
+) -> SheetPlan:
+    """Prepare just the chosen side. Never use the opposite rule as worksheet content."""
+    rule = _RuleSelection(
+        anchor=pair.anchor.review_id, anchor_id=pair.anchor.check.criterion_id,
+        other=pair.other.review_id, other_id=pair.other.check.criterion_id,
+        sentences=sentences, side=side,
+    )
+    if any(
+        row.local is None or row.review_id not in sources
+        or JsonReviewStore.state_fingerprint(sources[row.review_id]) != row.fingerprint
+        for row in (pair.anchor, pair.other)
+    ):
+        raise ValueError("Compare the two current saved requirements again.")
+    rules = RuleComparison.for_selection(
+        pair.anchor.local.requirement, pair.other.local.requirement,
+        selection=sha256(pair.export().encode()).hexdigest(), reviewer=reviewer,
+    )
+    rules.label(sentences)
+    target, number = (
+        (pair.anchor, sentences.anchor) if side == "anchor" else (pair.other, sentences.other)
+    )
+    key, cid = target.review_id, target.check.criterion_id
+    cases = tuple(
+        f"{cid}.{n}" for n, guide in enumerate(scenario_guides(target.local.requirement), 1)
+        if guide.sentence == number
+    )
+    if not cases:
+        raise ValueError("No specific cases for this sentence. Plan the full check separately.")
+    return _assemble(sources, reviewer, [(key, cid)], {}, scenarios={key: cases}, rule=rule)
+
+
+def _recheck(
+    sources: Mapping[str, ReviewState], baseline: str, target: str, requested: list[str],
+) -> _Reassessment:
+    before, after = sources[baseline], sources[target]
+    if (
+        not before.bundle or not after.bundle or after.review.final_acceptance
+        or not before.review.can_analyze or not after.review.can_analyze
+        or before.review.input_origin != after.review.input_origin
+        or before.review.repository.casefold() != after.review.repository.casefold()
+        or before.review.pr_number != after.review.pr_number
+    ):
+        raise ValueError("Choose a comparable baseline and an open target on the same PR.")
+    brief = compare_for_rechecks(before.bundle, after.bundle)
+    eligible = {
+        row.criterion_id: row for row in brief.changes
+        if row.previous_decision is not None and row.criterion_id in brief.open_checks
+    }
+    if not eligible or set(requested) - eligible.keys():
+        raise ValueError("Choose open checks tied to affected decisions on this baseline.")
+    chosen = requested or list(eligible)
+    if len(chosen) > MAX_CHECKS:
+        raise ValueError(f"Select up to {MAX_CHECKS} affected checks per target.")
+    return _Reassessment(
+        baseline=baseline, scope=brief.scope, changes=tuple(eligible[cid] for cid in chosen),
+    )
+
+
+def _assemble(
+    sources: Mapping[str, ReviewState], reviewer: str, choices: Sequence[tuple[str, str]],
+    pins: Mapping[str, tuple[str, ...]], *, reports: Mapping[str, Sequence[bytes]] | None = None,
+    reassessments: Sequence[tuple[str, str]] = (),
+    questions: Mapping[str, tuple[_Question, ...]] | None = None,
+    scenarios: Mapping[str, tuple[str, ...]] | None = None,
+    assignment_sha256: str | None = None,
+    recoveries: Mapping[str, RecoveryChecklist] | None = None,
+    origins: Mapping[str, ReturnOrigin] | None = None,
+    rule: _RuleSelection | None = None,
+) -> SheetPlan:
+    """Only original planning reads manifests. Reissues repeat pins without asserting results."""
+    reviewer = reviewer.strip()
+    if not reviewer or not 1 <= len(sources) <= DISCOVERY_PAGE_SIZE:
+        raise ValueError("Choose saved reviews and enter the decision reviewer.")
+    selected: dict[str, list[str]] = {key: [] for key in sources}
+    for key, cid in choices:
+        if key not in selected or cid in selected[key]:
+            raise ValueError("Choose a check only once from a selected review.")
+        selected[key].append(cid)
+    if origins and (
+        reassessments or {key for key, _ in choices} != origins.keys()
+        or len({r.file_number for r in origins.values()}) != len(origins)
+        or len({r.batch_sha256 for r in origins.values()}) != 1
+    ):
+        raise ValueError("Choose distinct earlier files from one return selection.")
+    baselines = {}
+    for baseline, target in reassessments:
+        if (
+            target in baselines or baseline == target or baseline not in sources
+            or target not in sources
+        ):
+            raise ValueError("Choose one distinct saved baseline per selected target.")
+        baselines[target] = baseline
+    if baselines and choices and {key for key, _ in choices} != baselines.keys():
+        raise ValueError("Select affected checks for each requested target only.")
+    reviews = []
+    sheets = []
+    for index, (key, state) in enumerate(sources.items(), 1):
+        if key != state.review.review_id:
+            raise ValueError("Reload the saved reviews.")
+        plans = verification_plans(state.bundle) if state.bundle else {}
+        reviews.append(_Review(
+            review_id=key, state_fingerprint=JsonReviewStore.state_fingerprint(state),
+            available=tuple(plans),
+        ))
+        reassessment = None
+        if key in baselines:
+            reassessment = _recheck(sources, baselines[key], key, selected[key])
+            selected[key] = [row.criterion_id for row in reassessment.changes]
+        if not selected[key]:
+            continue
+        if not state.bundle or set(selected[key]) - plans.keys():
+            raise ValueError("Choose only eligible open checks from each current review.")
+        planned_ci = pins.get(key, ())
+        if len(set(planned_ci)) != len(planned_ci):
+            raise ValueError("Supply each distinct manifest only once per worksheet.")
+        refs = (questions or {}).get(key, ())
+        ids = [ref.criterion_id for ref in refs]
+        if ids != [cid for cid in selected[key] if cid in ids]:
+            raise ValueError("Select each question once in the original worksheet order.")
+        extras = {r.criterion_id: r.resolve(plans[r.criterion_id].requirement) for r in refs}
+        raw = export_session(
+            state.bundle, reviewer, selected[key], planned_ci=planned_ci, extras=extras,
+        ).encode()
+        sheet = read_sheet(raw)
+        cases = (scenarios or {}).get(key, ())
+        if cases:
+            menu = ScenarioMenu.for_sheet(sheet)
+            guides = menu.select(menu.preview_sha256, cases)
+            if cases != tuple(o.key for o in menu.options if o.key in cases):
+                raise ValueError("Keep the original scenario order for this worksheet.")
+            raw = export_session(
+                state.bundle, reviewer, selected[key], planned_ci=planned_ci,
+                extras=extras, guides=guides,
+            ).encode()
+            sheet = read_sheet(raw)
+        checklist = (recoveries or {}).get(key)
+        if reports is not None and planned_ci:
+            try:
+                checklist = _recovery(state.bundle, sheet, reports[key])
+            except ValueError:
+                raise ValueError(
+                    f"Check the CI files for {key} against its PR, reviewed commit "
+                    "and confirmed requirements."
+                ) from None
+        digest = sha256(raw).hexdigest()
+        sheets.append(_Worksheet(
+            review_id=key, criteria=tuple(selected[key]), sha256=digest, sheet=sheet,
+            planned_ci=planned_ci, recovery=checklist, reassessment=reassessment, questions=refs,
+            from_return=(origins or {}).get(key), scenarios=cases,
+            filename=f"checks-{index:02d}-pr-{sheet.context.pr_number}-{digest[:12]}.json",
+        ))
+    return SheetPlan(
+        reviewer_sha256=sha256(reviewer.encode()).hexdigest(),
+        reviews=tuple(reviews), sheets=tuple(sheets), assignment_sha256=assignment_sha256,
+        rule=rule,
+    )
+
+
+class AssignmentCheck(_Entry):
+    review_id: LocalReviewId
+    criterion_id: str = Field(pattern=r"^AC-\d{2,}$")
+    files: tuple[int, ...] = Field(max_length=DISCOVERY_PAGE_SIZE)
+    status: Literal[
+        "Missing", "Unrequested", "Repeated", "Changed plan", "Open", "Incomplete",
+        "Inspect observation",
+    ]
+
+
+class AssignmentComparison(_Entry):
+    guidance: str = (
+        "Compare with the original worksheet plan. This checks correspondence only. "
+        "Inspect observations individually before deciding. File numbers follow input order."
+    )
+    checks: tuple[AssignmentCheck, ...]
+    preview_sha256: _Digest
+    missing: SheetPlan | None = Field(exclude=True, repr=False)
+
+    def missing_archive(self, expected: str) -> bytes:
+        if not self.missing or expected != self.preview_sha256:
+            raise ValueError("Preview the original plan and current returns with missing checks.")
+        return self.missing.archive(self.missing.preview_sha256)
+
+
+def restore_sheet_plan(
+    sources: Mapping[str, ReviewState], reviewer: str, payload: bytes,
+) -> SheetPlan:
+    """Rebuild from selected local reviews. A receipt cannot select paths or supply wording."""
+    if not 0 < len(payload) <= MAX_PLAN_BYTES:
+        raise ValueError("Choose a worksheet plan up to 1 MiB.")
+    try:
+        require_unique_json_fields(payload, artifact="Worksheet plan")
+        receipt = _Receipt.model_validate_json(payload)
+        ids = [r.review_id for r in receipt.reviews]
+        if len(ids) != len(sources) or set(ids) != sources.keys():
+            raise ValueError
+        ordered = {key: sources[key] for key in ids}
+        if rule := receipt.rule:
+            pair = compare_selected_checks(
+                handoff_from_sources(ordered), ordered,
+                rule.anchor, rule.anchor_id, rule.other, rule.other_id,
+            )
+            plan = rule_sheet_plan(ordered, reviewer, pair, rule.sentences, rule.side)
+        else:
+            choices = [(entry.review_id, cid) for entry in receipt.sheets for cid in entry.criteria]
+            pins = {entry.review_id: entry.planned_ci for entry in receipt.sheets}
+            plan = _assemble(
+                ordered, reviewer, choices, pins,
+                assignment_sha256=receipt.assignment_sha256,
+                questions={s.review_id: s.questions for s in receipt.sheets},
+                scenarios={s.review_id: s.scenarios for s in receipt.sheets},
+                origins={s.review_id: s.from_return for s in receipt.sheets if s.from_return},
+                reassessments=[(s.reassessment.baseline, s.review_id)
+                               for s in receipt.sheets if s.reassessment],
+            )
+        if _Receipt.model_validate_json(plan.model_dump_json()) != receipt:
+            raise ValueError
+        return plan
+    except ValueError:
+        raise ValueError(
+            "Use the original worksheet plan, decision reviewer and unchanged saved reviews."
+        ) from None
+
+
+def assignment_checks(
+    originals: Sequence[VerificationSheet], sources: Mapping[str, ReviewState], reviewer: str,
+    files: Sequence[bytes],
+) -> tuple[AssignmentCheck, ...]:
+    """Compare supplied fields against blank checks, independent of current review status."""
+    expected = {
+        (item.context.review_id, check.criterion_id): (item, check)
+        for item in originals for check in item.checks
+    }
+    origins: dict[tuple[str, str], list[int]] = {}
+    results: dict[tuple[str, str], AssignmentCheck] = {}
+    for index, raw in enumerate(files, 1):
+        sheet = read_sheet(raw)
+        key = sheet.context.review_id
+        if key not in sources or not sheet.for_reviewer(reviewer):
+            raise ValueError(f"File {index} is outside the selected reviews or reviewer.")
+        for check in sheet.checks:
+            target = key, check.criterion_id
+            visits = origins.setdefault(target, [])
+            visits.append(index)
+            if target not in expected:
+                status = "Unrequested"
+            elif len(visits) > 1:
+                status = "Repeated"
+            else:
+                issued, original = expected[target]
+                draft = check.observation
+                if (
+                    sheet.context != issued.context or sheet.planned_ci != issued.planned_ci
+                    or check.model_copy(update={"observation": original.observation}) != original
+                ):
+                    status = "Changed plan"
+                elif not any(v.strip() for v in draft.model_dump().values()):
+                    status = "Open"
+                else:
+                    status = "Incomplete" if draft.missing() else "Inspect observation"
+            results[target] = AssignmentCheck(
+                review_id=key, criterion_id=check.criterion_id, files=tuple(visits), status=status,
+            )
+    missing = [target for target in expected if target not in results]
+    for key, cid in missing:
+        results[key, cid] = AssignmentCheck(
+            review_id=key, criterion_id=cid, status="Missing", files=(),
+        )
+    ordered = [*expected, *(key for key in results if key not in expected)]
+    return tuple(results[key] for key in ordered)
+
+
+def compare_sheet_plan(
+    sources: Mapping[str, ReviewState], reviewer: str, receipt: bytes, files: Sequence[bytes],
+) -> AssignmentComparison:
+    if not 1 <= len(files) <= DISCOVERY_PAGE_SIZE:
+        raise ValueError(f"Choose 1 to {DISCOVERY_PAGE_SIZE} returned worksheets.")
+    plan = restore_sheet_plan(sources, reviewer, receipt)
+    checks = assignment_checks([row.sheet for row in plan.sheets], sources, reviewer, files)
+    missing = [(c.review_id, c.criterion_id) for c in checks if c.status == "Missing"]
+    pin = sha256(b"worksheet-reconciliation-v1\0" + sha256(receipt).digest())
+    for raw in files:
+        pin.update(sha256(raw).digest())
+    return AssignmentComparison(
+        checks=checks, preview_sha256=pin.hexdigest(),
+        missing=_assemble(
+            {r.review_id: sources[r.review_id] for r in plan.reviews}, reviewer, missing,
+            {row.review_id: row.planned_ci for row in plan.sheets},
+            assignment_sha256=plan.assignment_sha256,
+            origins={
+                s.review_id: s.from_return for s in plan.sheets
+                if s.from_return and any(key == s.review_id for key, _ in missing)
+            },
+            scenarios={
+                s.review_id: tuple(
+                    case for case in s.scenarios if (s.review_id, case.split(".")[0]) in missing
+                )
+                for s in plan.sheets
+            },
+            questions={
+                s.review_id: tuple(
+                    q for q in s.questions if (s.review_id, q.criterion_id) in missing
+                )
+                for s in plan.sheets
+            },
+            reassessments=[
+                (row.reassessment.baseline, row.review_id) for row in plan.sheets
+                if row.reassessment and any(key == row.review_id for key, _ in missing)
+            ],
+        ) if missing else None,
+    )

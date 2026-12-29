@@ -2,11 +2,18 @@
 
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 
 import streamlit as st
 
-from scopeproof_core.importers.ci_attempt import JUnitOperators, JUnitVariant, ParsedCIAttempt
+from apps.web.source_attachment import source_authority_guard
+from scopeproof_core.importers.ci_attempt import (
+    JUnitOperators,
+    JUnitVariant,
+    ParsedCIAttempt,
+    is_opaque_junit_id,
+)
 from scopeproof_core.reviews.ci_report_check import ReportCheck
 from scopeproof_core.reviews.junit_suggestions import (
     AssignedNameCaution,
@@ -14,7 +21,12 @@ from scopeproof_core.reviews.junit_suggestions import (
     assigned_name_cautions,
     saved_test_declarations,
 )
-from scopeproof_core.reviews.related_source import saved_test_cautions
+from scopeproof_core.reviews.related_source import (
+    find_loaded_tests,
+    nearby_declarations,
+    saved_test_cautions,
+    source_location_context,
+)
 from scopeproof_core.schemas.models import EvidenceItem, ReviewBundle
 
 
@@ -28,6 +40,8 @@ class UploadedCase:
     cautions: tuple[tuple[str, str], ...] = ()
     # Keep the citing requirement alongside each marked source location.
     markers: tuple[tuple[str, str], ...] = ()
+    title_sha256: str | None = field(default=None, repr=False)
+    python_function: str | None = field(default=None, repr=False)
 
 
 def match_uploaded_cases(
@@ -41,6 +55,11 @@ def match_uploaded_cases(
             test, tuple(item.evidence_id for item in hits.get(test, ())),
             test in variants and test in hits and all(
                 item.file_path.endswith(".py") for item in hits[test]
+            ),
+            title_sha256=names[test] if not is_opaque_junit_id(test) else None,
+            python_function=(
+                variants[test].function_sha256
+                if test in variants and variants[test].pytest_style else None
             ),
             markers=tuple(
                 (item.criterion_id, item.evidence_id) for item in hits.get(test, ())
@@ -208,14 +227,164 @@ def attempt_source_columns(
     return {"Mapping caution": dict(source.cautions).get(criterion_id, ""), **source.columns()}
 
 
+def can_inspect_loaded_source(bundle: ReviewBundle) -> bool:
+    state = st.session_state.get("review_state")
+    return bool(
+        state and st.session_state.get("snapshot") is not None and state.bundle == bundle
+        and not st.session_state.get("review_save_conflict")
+        and st.session_state.get("deleted_review_save_fingerprint") is None
+        and source_authority_guard().allows(state)
+    )
+
+
+def _inspect_loaded_tests(
+    bundle: ReviewBundle, key: str, tests: list[str], cases: dict[str, UploadedCase],
+    *, single: bool,
+) -> None:
+    if not can_inspect_loaded_source(bundle):
+        return
+    state = st.session_state["review_state"]
+    snapshot = st.session_state["snapshot"]
+    choices = [
+        test for test in dict.fromkeys(tests)
+        if test in cases and cases[test].title_sha256 and not is_opaque_junit_id(test)
+    ]
+    if not choices:
+        return
+    owner = (
+        key, bundle.review.review_id, bundle.review.head_sha, bundle.criteria_revision_number,
+        st.session_state.get("decision_reviewer", "").strip(),
+        [(test, cases[test].title_sha256, cases[test].python_function) for test in choices],
+    )
+    pin = sha256(repr(owner).encode()).hexdigest()
+    if single:
+        if len(choices) != 1 or not st.toggle(
+            "Inspect loaded source for this case", key=f"loaded_case_{pin}",
+        ):
+            return
+        selected = choices[0]
+    else:
+        selected = st.selectbox(
+            "Look for a reported test in loaded source", choices, key=f"loaded_test_{pin}",
+            index=None, help="Search eligible test files, including lines outside saved citations.",
+        )
+        if not selected:
+            return
+    case = cases[selected]
+    files = st.session_state.get("candidate_files")
+    try:
+        result = find_loaded_tests(
+            state, snapshot, case.title_sha256, python_function=case.python_function,
+            unchanged_files=files,
+        )
+        if not result.count:
+            st.caption(
+                "No matching declaration in eligible loaded test lines. Other files, "
+                "generated cases or unsupported declarations may still exist."
+            )
+            return
+        basis = (
+            "Python function only. Check the specific parameter and inputs separately."
+            if result.function_only else "Original title matches the static declaration."
+        )
+        st.caption(
+            f"{basis} This is a reading lead. It cannot establish which case ran, its result "
+            "or coverage. Verify the job and tested commit separately."
+        )
+        index = 0
+        if result.count > 1:
+            st.warning(
+                f"{result.count} locations share this name. Inspect them separately. "
+                "The picker shows up to 20 possible declarations."
+            )
+            options = [f"{r.file_path} · line {r.line_number}" for r in result.locations]
+            identity = sha256(repr((selected, result.locations)).encode()).hexdigest()
+            index = st.selectbox(
+                "Possible declaration", list(range(len(options))), index=None,
+                format_func=options.__getitem__, key=f"test_location_{pin}_{identity}",
+            )
+            if index is None:
+                return
+        location = result.locations[index]
+        nearby = source_location_context(state, snapshot, location, unchanged_files=files)
+    except ValueError:
+        st.warning("Reload the matching reviewed source to inspect test declarations.")
+        return
+    st.text(f"Reviewed commit · {bundle.review.head_sha}")
+    st.text(f"{location.file_path} · line {location.line_number}")
+    st.caption(
+        "Check skip markers and assertions. Nearby lines can include other cases and gaps. "
+        "Viewing this text leaves citations and mappings unchanged."
+    )
+    st.code(
+        "\n".join(f"{r.line_number}: {r.excerpt}" for r in nearby),
+        language=None, wrap_lines=True,
+    )
+    context = sha256(repr((pin, selected, location, nearby)).encode()).hexdigest()
+    if not st.toggle("Find possible implementations", key=f"loaded_calls_{context}"):
+        return
+    try:
+        targets = nearby_declarations(state, snapshot, location, unchanged_files=files)
+        if not targets.count:
+            st.caption(
+                "No matching definition in eligible loaded lines. Gaps, aliases and unsupported "
+                "declarations can hide a match. Inspect the full source separately."
+            )
+            return
+        st.caption(
+            "These names appear as possible calls near the test. They may belong to another "
+            "case or module. Matching names cannot establish which code ran or what it verified."
+        )
+        if targets.count > 1:
+            st.caption(f"{targets.count} possible locations. Choose one of the first 20 to read.")
+        labels = [
+            f"{lead.name} · test line {', '.join(map(str, lead.lines))} → "
+            f"{lead.declaration.file_path} · line {lead.declaration.line_number}"
+            for lead in targets.matches
+        ]
+        identity = sha256(repr((context, targets)).encode()).hexdigest()
+        index = st.selectbox(
+            "Possible implementation", range(len(labels)), index=None,
+            format_func=labels.__getitem__, key=f"loaded_implementation_{identity}",
+        )
+        if index is None:
+            return
+        definition = targets.matches[index].declaration
+        snippet = source_location_context(state, snapshot, definition, unchanged_files=files)
+    except ValueError:
+        st.warning("Reload the matching reviewed source to inspect possible implementations.")
+        return
+    st.text(f"Static source · {definition.source_scope.value} · {labels[index]}")
+    st.code(
+        "\n".join(f"{r.line_number}: {r.excerpt}" for r in snippet),
+        language=None, wrap_lines=True,
+    )
+
+
 def inspect_test_source(
     bundle: ReviewBundle, tests: list[str], *, key: str | None = None,
+    trace_key: str | None = None,
     name_sha256: dict[str, str] | None = None, variants: dict[str, JUnitVariant] | None = None,
     linked: dict[str, list[str]] | None = None,
     uploaded: tuple[UploadedCase, ...] = (),
 ) -> None:
     """Render an already selected dispute or let the reviewer choose among visible tests."""
     exact = {case.test_id: case for case in uploaded}
+    lookup = key if key is not None else trace_key
+    if lookup is not None and tests and (uploaded or name_sha256):
+        known = dict(exact)
+        if name_sha256:
+            for test in tests:
+                if test in known or test not in name_sha256:
+                    continue
+                variant = (variants or {}).get(test)
+                known[test] = UploadedCase(
+                    test, (), False, title_sha256=name_sha256[test],
+                    python_function=(
+                        variant.function_sha256 if variant and variant.pytest_style else None
+                    ),
+                )
+        _inspect_loaded_tests(bundle, lookup, tests, known, single=key is None)
     # A known non-match must never fall back to a label that lost punctuation.
     declarations = saved_test_declarations(
         bundle, [test for test in tests if test not in exact],

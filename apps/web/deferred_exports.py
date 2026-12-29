@@ -23,6 +23,7 @@ from scopeproof_core.reviews.saved_comparison import (
     SavedComparisonSelection,
     SavedRequirementsReport,
     locked_saved_comparison,
+    locked_saved_current,
     locked_saved_requirements_report,
 )
 from scopeproof_core.schemas.models import ReviewBundle, ReviewState
@@ -31,6 +32,7 @@ from scopeproof_core.storage.json_store import JsonReviewStore
 ExportSource = ReviewState | ReviewBundle
 ExportRenderer = Callable[[ExportSource], str]
 _SavedReport = TypeVar("_SavedReport")
+_Payload = TypeVar("_Payload", str, bytes)
 _EXPORT_REVALIDATION_MESSAGE = (
     "ScopeProof export was blocked because the saved review could not be revalidated. "
     "Rerun the workbench and reopen the review before exporting."
@@ -94,10 +96,10 @@ def deferred_reanalysis_export(
 
 
 def _leased_download(
-    prepared: Callable[[], str], lease: Event, message: str,
-) -> Callable[[], str]:
+    prepared: Callable[[], _Payload], lease: Event, message: str,
+) -> Callable[[], _Payload]:
     """Retire all sibling formats after a failed check, even if the input later returns."""
-    def download() -> str:
+    def download() -> _Payload:
         if lease.is_set():
             raise DeferredExportUnavailable(message)
         try:
@@ -271,6 +273,7 @@ def deferred_review_export(
     expired_by_acceptance_note: Callable[[], bool] | None = None,
     expired_by_review_draft: Callable[[], bool] | None = None,
     expired_by_review_change: Callable[[], bool] | None = None,
+    baseline: SavedComparisonSelection | None = None,
 ) -> Callable[[], str]:
     """Return a click-time renderer that refuses stale persisted review state."""
 
@@ -299,9 +302,19 @@ def deferred_review_export(
     def render() -> str:
         require_authority()
         authoritative: ExportSource = captured
+        if baseline is not None and (
+            not isinstance(captured, ReviewState)
+            or baseline.current_review_id != captured.review.review_id
+            or baseline.current_fingerprint != expected_fingerprint
+        ):
+            raise DeferredExportUnavailable(_EXPORT_REVALIDATION_MESSAGE)
         if isinstance(captured, ReviewState) and expected_fingerprint is not None:
             try:
-                with store.locked_load(captured.review.review_id) as persisted:
+                source_lock = (
+                    locked_saved_current(store, baseline) if baseline is not None
+                    else store.locked_load(captured.review.review_id)
+                )
+                with source_lock as persisted:
                     if JsonReviewStore.state_fingerprint(persisted) != expected_fingerprint:
                         raise DeferredExportUnavailable(_EXPORT_REVALIDATION_MESSAGE)
                     rendered = renderer(persisted)

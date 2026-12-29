@@ -25,6 +25,31 @@ from scopeproof_core.verification.plan import (
 )
 
 
+def ci_rechecks(view: CIStatusView, cid: str, head: str) -> str:
+    return worksheet_ci_rechecks(
+        cid, tuple((item.digest, item.criteria) for item in view.inputs),
+        view.disagreements, view.missing_retests, report_fingerprints=view.report_fingerprints,
+        sources=WorksheetSourceChecks.for_requirement(
+            cid, view.reviews, *(item.digest for item in view.inputs),
+        ),
+        cautions=WorksheetCautions(
+            manifest_sha256=view.inputs[-1].digest,
+            wording=frozenset(
+                (cid, test)
+                for test, _ in view.wording_checks.get(cid, ())
+            ),
+            markers=frozenset(
+                (cid, test)
+                for test, _ in view.marker_checks.get(cid, ())
+            ),
+        ),
+        attempts=WorksheetReports(
+            reviewed_head_sha=head,
+            reports={item.digest: item.report_rows() for item in view.inputs},
+        ),
+    )
+
+
 def _show_worksheet(
     plan: VerificationPlan, context: str, sheet: str, view: CIStatusView | None,
 ) -> None:
@@ -38,28 +63,7 @@ def _show_worksheet(
                  "This adds nothing to the assistant request or saved review.",
         )
     ):
-        sheet += "\n\n" + worksheet_ci_rechecks(
-            plan.criterion_id, tuple((item.digest, item.criteria) for item in view.inputs),
-            view.disagreements, view.missing_retests, report_fingerprints=view.report_fingerprints,
-            sources=WorksheetSourceChecks.for_requirement(
-                plan.criterion_id, view.reviews, *(item.digest for item in view.inputs),
-            ),
-            cautions=WorksheetCautions(
-                manifest_sha256=view.inputs[-1].digest,
-                wording=frozenset(
-                    (plan.criterion_id, test)
-                    for test, _ in view.wording_checks.get(plan.criterion_id, ())
-                ),
-                markers=frozenset(
-                    (plan.criterion_id, test)
-                    for test, _ in view.marker_checks.get(plan.criterion_id, ())
-                ),
-            ),
-            attempts=WorksheetReports(
-                reviewed_head_sha=plan.head_sha,
-                reports={item.digest: item.report_rows() for item in view.inputs},
-            ),
-        )
+        sheet += "\n\n" + ci_rechecks(view, plan.criterion_id, plan.head_sha)
     st.code(sheet, language=None, wrap_lines=True)
 
 
@@ -144,11 +148,17 @@ def render_check_ideas(plan: VerificationPlan, context: str, view: CIStatusView 
         number: f"{number} · {idea.focus.title()} · {idea.quote}"
         for number, idea in enumerate(ideas, start=1)
     }
-    manual = {-check.number: check for check in request.manual_checks(ideas)}
-    choices.update({
-        key: f"Manual · Sentence {check.number} · {check.focus.title()}"
-        for key, check in manual.items()
-    })
+    checks = request.manual_checks(ideas)
+    # Reserve the original negative sentence keys before adding a second focus.
+    extra = -max((check.number for check in checks), default=0)
+    manual = {}
+    for check in checks:
+        key = -check.number
+        if key in manual:
+            extra -= 1
+            key = extra
+        manual[key] = check
+        choices[key] = f"Manual · Sentence {check.number} · {check.focus.title()}"
     if alternatives := request.other_focus_checks(ideas):
         st.caption(
             "Other checks for quoted wording · A question can quote a rule without testing it. "

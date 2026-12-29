@@ -3227,6 +3227,103 @@ def test_duplicate_link_requires_correction_before_preparing_an_extendable_pair(
     assert record.read_bytes() == original
 
 
+@pytest.mark.parametrize("resume", [False, True])
+def test_restore_parallel_failure_to_an_earlier_attempt(guided, monkeypatch, resume):
+    from scopeproof_core.reviews.ci_comparison import compare_ci_status
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation
+    from scopeproof_core.reviews.ci_preparation import prepare_ci_inputs
+    from tests.reviews.test_ci_preparation import _actions_job
+
+    app, record = guided
+    before = record.read_bytes()
+    packages = _capture_downloads(monkeypatch, "Download CI comparison file")
+    state, source, _, _, _ = ci_comparison_inputs()
+    saved = prepare_ci_inputs(
+        state.bundle, _actions_job(1, 41, "passed"), _actions_job(2, 44, "passed"),
+        expected_tests=source.expected_tests,
+    )
+    if resume:
+        pair = compare_ci_status(state.bundle, saved.initial, saved.combined)
+        app = _upload_resume_file(_resume(app), export_ci_continuation(pair).encode())
+    else:
+        _by_label(app.checkbox, "Start from a prepared manifest").check().run()
+        _upload(app, "Prepared CI manifest", "saved.json", saved.combined)
+    assert not any(c.label.startswith("Fill a missing") for c in app.checkbox)
+    _by_label(app.checkbox, "Add parallel jobs").check().run()
+    selection = _by_label(app.selectbox, "Saved attempt")
+    assert selection.options == ["Run 91 · Attempt 1 · Jobs 41", "Run 91 · Attempt 2 · Jobs 44"]
+    _upload(app, "Parallel job results", "wrong.json", _actions_job(2, 47, "failed").payload)
+    assert any("selected attempt" in e.value for e in app.error)
+    assert not any(c.label.startswith(_CONFIRM) for c in app.checkbox)
+    _upload(app, "Parallel job results", "late.json", _actions_job(1, 42, "failed").payload)
+    assert not app.error and not _by_label(app.checkbox, _CONFIRM).value
+    assert _source_preview(app).index.tolist() == ["job-41", "job-42", "job-44"]
+    rows, = [f.value for f in app.dataframe if {"Preview", "Mapped test"} <= set(f.value)]
+    test = rows.set_index("Mapped test").loc["csv_header"]
+    assert test["Result"] == "Unknown"
+    assert test["Attempt outcomes"] == "#1 Passed · #2 Failed · #3 Passed"
+    _by_label(app.checkbox, _CONFIRM).check().run()
+    assert not app.exception
+    latest = packages[-1]
+    pair = load_ci_continuation(state.bundle, latest().encode())
+    assert pair.previous_payload == saved.combined
+    assert [r.run_id for r in pair.current_manifest.runs] == ["job-41", "job-42", "job-44"]
+    _by_label(app.selectbox, "Saved attempt").select_index(1).run()
+    assert not any(c.label.startswith(_CONFIRM) for c in app.checkbox)
+    with pytest.raises(DeferredExportUnavailable):
+        latest()
+    assert record.read_bytes() == before
+
+
+def test_restore_multiple_missing_reports_with_one_preview_and_a_single_confirmation(
+    guided, monkeypatch,
+):
+    from scopeproof_core.reviews.ci_comparison import compare_ci_status
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation
+
+    app, record = guided
+    before = record.read_bytes()
+    packages = _capture_downloads(monkeypatch, "Download CI comparison file")
+    state, source, _, _, _ = ci_comparison_inputs()
+
+    def attempt(number, status):
+        return source.runs[-1].model_copy(update={
+            "run_id": f"report-{number}", "outcomes": {"csv_header": status},
+            "source_url": f"https://github.com/constructed/export/actions/runs/12/attempts/{number}",
+        })
+
+    def payload(*runs):
+        return source.model_copy(update={"runs": list(runs)}).model_dump_json().encode()
+
+    one, four = attempt(1, "passed"), attempt(4, "passed")
+    two, three = attempt(2, "failed"), attempt(3, "passed")
+    baseline = payload(one, four)
+    pair = compare_ci_status(state.bundle, payload(one), baseline)
+    app = _upload_resume_file(_resume(app), export_ci_continuation(pair).encode())
+    _by_label(app.checkbox, "Fill a missing attempt").check().run()
+    _upload(app, "Missing attempt results", "two.json", payload(two))
+    _by_label(app.number_input, "Additional reports").set_value(1).run()
+    assert not any(c.label.startswith(_CONFIRM) for c in app.checkbox)
+    _upload(app, "Additional report 2 results", "three.json", payload(three))
+    assert not app.error and not _by_label(app.checkbox, _CONFIRM).value
+    assert _source_preview(app).index.tolist() == [f"report-{i}" for i in range(1, 5)]
+    rows, = [f.value for f in app.dataframe if {"Preview", "Mapped test"} <= set(f.value)]
+    header = rows.set_index("Mapped test").loc["csv_header"]
+    assert header["Result"] == "Unknown"
+    assert header["Attempt outcomes"] == "#1 Passed · #2 Failed · #3 Passed · #4 Passed"
+    _by_label(app.checkbox, _CONFIRM).check().run()
+    assert not app.exception
+    download = packages[-1]
+    restored = load_ci_continuation(state.bundle, download().encode())
+    assert restored.previous_payload == baseline
+    assert restored.current_manifest.runs == [one, two, three, four]
+    _upload(app, "Additional report 2 results", "other.json", payload(attempt(3, "skipped")))
+    assert not _by_label(app.checkbox, _CONFIRM).value
+    with pytest.raises(DeferredExportUnavailable):
+        download()
+    assert record.read_bytes() == before
+
+
 def test_reopen_fill_missing_attempt_preserves_saved_bytes_and_requires_confirmation(
     guided, monkeypatch,
 ):
@@ -3265,7 +3362,7 @@ def test_reopen_fill_missing_attempt_preserves_saved_bytes_and_requires_confirma
     assert not app.error and not _by_label(app.checkbox, _CONFIRM).value
     sources = _source_preview(app)
     assert sources.index.tolist() == ["job-1", "job-2", "job-3"]
-    rows, = [frame.value for frame in app.dataframe if "Mapped test" in frame.value]
+    rows, = [f.value for f in app.dataframe if {"Preview", "Mapped test"} <= set(f.value)]
     header = rows.set_index("Mapped test").loc["csv_header"]
     assert header["Attempt outcomes"] == "#1 Passed · #2 Failed · #3 Passed"
     assert header["Result"] == "Unknown"
@@ -3504,7 +3601,9 @@ def test_opaque_cases_use_each_open_reports_order_only_as_a_locator(guided, monk
 def test_prepare_opaque_junit_in_memory_binds_original_and_requires_new_confirmation(
     guided, monkeypatch, zipped,
 ):
+    from scopeproof_core.importers.ci_artifact import JUnitPreparationFingerprints
     from scopeproof_core.importers.ci_attempt import parse_ci_attempt, prepare_junit_report
+    from scopeproof_core.reviews.ci_report_check import check_ci_report
 
     app, record = guided
     before = record.read_bytes()
@@ -3523,20 +3622,35 @@ def test_prepare_opaque_junit_in_memory_binds_original_and_requires_new_confirma
     else:
         _upload(app, "Initial results", "original.xml", xml)
     assert any("redacted" in e.value for e in app.error)
+
+    def receipts():
+        return [c.value for c in app.code if '"original_xml_sha256"' in c.value]
+
     option = "Prepare opaque IDs for initial"
-    assert not _by_label(app.checkbox, option).value
+    assert not _by_label(app.checkbox, option).value and not receipts()
     _by_label(app.checkbox, option).check().run()
     assert not app.exception
+    receipt, = receipts()
+    assert "private" not in receipt and "a.xml" not in receipt and test not in receipt
+    supplied = _by_label(app.file_uploader, "Initial results").value.getvalue()
+    assert JUnitPreparationFingerprints.from_receipt(receipt.encode()) == (
+        JUnitPreparationFingerprints(
+            archive_sha256=sha256(supplied).hexdigest() if zipped else None,
+            original_xml_sha256=original_hash, report_sha256=sha256(report).hexdigest(),
+            opaque_ids=True,
+        )
+    )
     assert f"Original XML SHA-256 · {original_hash}" in [t.value for t in app.text]
     assert f"Prepared XML SHA-256 · {sha256(report).hexdigest()}" in [t.value for t in app.text]
     if zipped:
-        archive = _by_label(app.file_uploader, "Initial results").value.getvalue()
         _by_label(app.text_input, "Initial expected ZIP").set_value("1" * 64).run()
         assert any("does not match" in e.value for e in app.error)
         assert not any(w.label.startswith("Tests for ") for w in app.multiselect)
+        assert not receipts() and _by_label(app.checkbox, option).value
         _by_label(app.text_input, "Initial expected ZIP").set_value(
-            sha256(archive).hexdigest(),
+            sha256(supplied).hexdigest(),
         ).run()
+        assert receipts() == [receipt]
     assert not _by_label(app.text_input, "Initial tested commit").value
     assert not _by_label(app.multiselect, "Tests for AC-01").value
     _by_label(app.text_input, "Initial run ID").set_value("77")
@@ -3553,12 +3667,18 @@ def test_prepare_opaque_junit_in_memory_binds_original_and_requires_new_confirma
     assert "private" not in old[0]() + old[1]()
     assert original_hash not in old[0]() + old[1]()
     assert "--check-junit-wording" not in old[1]() and "AC-01 #1" in old[1]()
-    assert load_ci_status_manifest(old[0]().encode()).runs[0].outcomes == {test: "failed"}
+    saved = load_ci_status_manifest(old[0]().encode())
+    assert saved.runs[0].outcomes == {test: "failed"}
+    replay = check_ci_report(
+        ci_comparison_inputs()[0].bundle, saved, "77/attempts/1", supplied,
+        member="a.xml" if zipped else None, preparation_receipt=receipt.encode(),
+    )
+    assert replay.matches and replay.rebuilt_opaque
     if zipped:
         _by_label(app.selectbox, "Initial report in ZIP").select("b.xml").run()
     else:
         _upload(app, "Initial results", "original.xml", xml.replace(b"private text", b"new text"))
-    assert not _by_label(app.checkbox, option).value
+    assert not _by_label(app.checkbox, option).value and not receipts()
     assert not any(c.label.startswith(_CONFIRM) for c in app.checkbox)
     for callback in old:
         with pytest.raises(DeferredExportUnavailable):

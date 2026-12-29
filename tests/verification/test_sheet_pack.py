@@ -1,0 +1,296 @@
+"""Plan selected checks across PRs and return individual compatible sheets."""
+
+import json
+from hashlib import sha256
+from io import BytesIO
+from zipfile import ZipFile
+
+import pytest
+
+from scopeproof_core.cli import main
+from scopeproof_core.storage.json_store import JsonReviewStore
+from scopeproof_core.verification.handoff_returns import reconcile_returns
+from scopeproof_core.verification.session import read_sheet
+from tests.storage.test_review_inbox import accepted_report
+from tests.verification.test_handoff_returns import returned_reviews
+from tests.verification.test_session import filled_sheet
+
+
+def saved_pair(store):
+    states = [state for state, _ in returned_reviews()]
+    for state in states:
+        store.save(state)
+    return states
+
+
+def plan_args(store, states):
+    ids = [state.review.review_id for state in states]
+    return [
+        "handoff", *ids, "--storage-dir", str(store.directory), "--plan-checks",
+        "--reviewer", "Private QA", "--choose", ids[0], "AC-03", "--choose", ids[1], "AC-01",
+    ]
+
+
+def reassessment_builds(store):
+    from tests.storage.test_reassessment_queue import same_head
+    from tests.verification.test_reassessment import revised_ticket
+
+    states = [*same_head(store), *revised_ticket(store)]
+    a, b, c, d = ids = [s.review.review_id for s in states]
+    args = [
+        "handoff", *ids, "--storage-dir", str(store.directory), "--reviewer", "QA",
+        "--plan-checks", "--from-reassessment", a, b, "--from-reassessment", c, d,
+    ]
+    return states, ids, args
+
+
+def test_reassessment_pack_binds_only_explicit_changed_decisions(tmp_path, capsys):
+    from scopeproof_core.verification.sheet_pack import compare_sheet_plan, restore_sheet_plan
+
+    store = JsonReviewStore(tmp_path / "records")
+    states, ids, args = reassessment_builds(store)
+    a, b, c, d = ids
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    assert "Confidential" not in raw and "Export only" not in raw
+    preview = json.loads(raw)
+    first, second = preview["sheets"]
+    assert [s["review_id"] for s in preview["sheets"]] == [b, d]
+    assert first["criteria"] == ["AC-01", "AC-02"] and second["criteria"] == ["AC-01"]
+    assert first["reassessment"]["baseline"] == a
+    assert "JUnit mapping changed" in first["reassessment"]["changes"][1]["reasons"]
+    assert second["reassessment"]["baseline"] == c
+    assert second["reassessment"]["scope"] == "requirements_only"
+    output = tmp_path / "recheck.zip"
+    export = ["--sheet-zip", preview["preview_sha256"], "--output", str(output)]
+    assert main([*args, "--choose", d, "AC-01", "--choose", b, "AC-02"]) == 0
+    reduced = json.loads(capsys.readouterr().out)
+    assert reduced["sheets"][0]["criteria"] == ["AC-02"]
+    assert reduced["preview_sha256"] != preview["preview_sha256"]
+    for invalid in (
+        [*args, "--choose", d, "AC-01", "--choose", b, "AC-03"],
+        [*args, "--from-reassessment", a, b], [*args, "--from-ci"],
+        [*args[:-2], d, c], [*args[:-2], a, d], [*args[:-2], b, a],
+    ):
+        with pytest.raises(SystemExit):
+            main(invalid)
+        assert not output.exists()
+    assert main([*args, *export]) == 0
+    with ZipFile(output) as archive:
+        sheets = [archive.read(n) for n in archive.namelist()]
+    assert all(not any(c.observation.model_dump().values())
+               for data in sheets for c in read_sheet(data).checks)
+    sources = dict(zip(ids, states, strict=True))
+    result = compare_sheet_plan(sources, "QA", raw.encode(), [filled_sheet(sheets[1])])
+    assert [r.status for r in result.checks] == ["Missing", "Missing", "Inspect observation"]
+    assert result.missing.sheets[0].reassessment.baseline == a
+    states[0].review.tool_version = states[0].bundle.review.tool_version = "new"
+    with pytest.raises(ValueError, match="original worksheet plan"):
+        restore_sheet_plan(sources, "QA", raw.encode())
+
+
+def test_plan_pins_ci_for_returns_and_missing_checks(tmp_path, capsys):
+    from scopeproof_core.verification.sheet_pack import compare_sheet_plan
+    from tests.verification.test_return_manifests import planned_returns
+
+    states, returns, inputs = planned_returns()
+    store = JsonReviewStore(tmp_path / "saved")
+    sources = {s.review.review_id: s for s in states}
+    a, b = sources
+    before = {p: p.read_bytes() for p in (store.save(s) for s in states)}
+    files = [tmp_path / f"report{i}.json" for i in range(3)]
+    for path, data in zip(files, inputs, strict=True):
+        path.write_bytes(data)
+    current, other, previous = map(str, files)
+    args = [
+        "handoff", a, b, "--storage-dir", str(store.directory), "--plan-checks",
+        "--reviewer", "Fixture QA", "--choose", a, "AC-03", "--choose", b, "AC-01",
+        "--plan-ci", a, previous, "--plan-ci", b, other, "--plan-ci", a, current,
+    ]
+    assert main(args) == 0
+    receipt = capsys.readouterr().out.encode()
+    parsed = json.loads(receipt)
+    pins = [tuple(item["planned_ci"]) for item in parsed["sheets"]]
+    assert pins == [read_sheet(raw).planned_ci for raw in reversed(returns)]
+    output = tmp_path / "sheets.zip"
+    export = ["--sheet-zip", parsed["preview_sha256"], "--output", str(output)]
+    files[0].write_bytes(inputs[0] + b"\n")
+    with pytest.raises(SystemExit):
+        main([*args, *export])
+    assert not output.exists()
+    invalid = json.loads(inputs[0])
+    for run in invalid["runs"]:
+        run["head_sha"] = "f" * 40
+    files[0].write_text(json.dumps(invalid))
+    with pytest.raises(SystemExit):
+        main(args)
+    assert "reviewed commit" in capsys.readouterr().err
+    files[0].write_bytes(inputs[0])
+    for pair in ((current, previous), (previous, previous), (previous, other)):
+        changed = [*args]
+        changed[-7], changed[-1] = pair
+        with pytest.raises(SystemExit):
+            main([*changed, *export])
+        assert not output.exists()
+    assert main([*args, *export]) == 0
+    with ZipFile(output) as archive:
+        issued = [read_sheet(archive.read(n)) for n in archive.namelist()]
+    assert [s.planned_ci for s in issued] == pins
+    assert all(not any(c.observation.model_dump().values()) for s in issued for c in s.checks)
+    for term in (b"private_other_test", b"category_filter", b"ci.example.org", b"report0.json"):
+        assert term not in receipt + output.read_bytes()
+    diff = compare_sheet_plan(sources, "Fixture QA", receipt, returns[:1])
+    assert [c.status for c in diff.checks] == ["Missing", "Inspect observation"]
+    with ZipFile(BytesIO(diff.missing_archive(diff.preview_sha256))) as archive:
+        blank = read_sheet(archive.read(archive.namelist()[0]))
+        assert blank == issued[0]
+    summary = reconcile_returns(sources, "Fixture QA", returns, manifests=inputs)
+    assert summary.reviews[0].original_files(inputs) == (inputs[2], inputs[0])
+    assert summary.reviews[1].original_files(inputs) == (inputs[1],)
+    parsed["sheets"][0]["planned_ci"].reverse()
+    with pytest.raises(ValueError):
+        compare_sheet_plan(sources, "Fixture QA", json.dumps(parsed).encode(), returns)
+    assert all(p.read_bytes() == content for p, content in before.items())
+
+
+def test_compare_plan_and_reissue_only_unreturned_checks(tmp_path, capsys):
+    from scopeproof_core.verification.session import export_session
+
+    store = JsonReviewStore(tmp_path / "reviews")
+    states = saved_pair(store)
+    first = states[0]
+    a, b = [s.review.review_id for s in states]
+    args = plan_args(store, states)
+    assert main([*args, "--choose", a, "AC-01"]) == 0
+    receipt = tmp_path / "plan.json"
+    receipt.write_text(capsys.readouterr().out)
+    sheets = tmp_path / "returns.json"
+    sheets.write_bytes(filled_sheet(export_session(first.bundle, "Private QA", ["AC-03", "AC-02"])))
+    match = [
+        "handoff", b, a, "--storage-dir", str(store.directory), "--reviewer", "Private QA",
+        "--worksheet-plan", str(receipt), "--return-sheet", str(sheets),
+    ]
+    assert main(match) == 0
+    raw = capsys.readouterr().out
+    summary = json.loads(raw)
+    assert "Private QA" not in raw and "Observed a missing header" not in raw
+    assert first.bundle.criteria[2].text not in raw
+    assert [(r["review_id"], r["criterion_id"], r["status"]) for r in summary["checks"]] == [
+        (a, "AC-03", "Inspect observation"), (a, "AC-01", "Missing"),
+        (b, "AC-01", "Missing"), (a, "AC-02", "Unrequested"),
+    ]
+    output = tmp_path / "missing.zip"
+    flags = ["--missing-zip", summary["preview_sha256"], "--output", str(output)]
+    original = sheets.read_bytes()
+    sheets.write_bytes(original.replace(b"Observed a missing header", b"PRIVATE change"))
+    with pytest.raises(SystemExit):
+        main([*match, *flags])
+    assert not output.exists()
+    sheets.write_bytes(original)
+    assert main([*match, *flags]) == 0
+    with ZipFile(output) as archive:
+        blanks = [read_sheet(archive.read(name)) for name in archive.namelist()]
+    assert [s.context.review_id for s in blanks] == [a, b]
+    for sheet in blanks:
+        check, = sheet.checks
+        assert check.criterion_id == "AC-01" and not any(check.observation.model_dump().values())
+    with pytest.raises(SystemExit):
+        main([*match, *flags])
+
+
+def test_unmatched_or_stale_checks_never_count_as_returned(tmp_path):
+    from scopeproof_core.verification.sheet_pack import compare_sheet_plan, sheet_plan
+
+    first, other = saved_pair(JsonReviewStore(tmp_path / "saved"))
+    a, b = [s.review.review_id for s in (first, other)]
+    sources = {a: first, b: other}
+    plan = sheet_plan(sources, "QA", [(a, "AC-01"), (a, "AC-03"), (b, "AC-01")])
+    receipt = plan.model_dump_json().encode()
+    one, two = [sheet.sheet.export().encode() for sheet in plan.sheets]
+    doc = json.loads(one)
+    doc["checks"][0]["question"] += " PRIVATE"
+    doc["checks"][1]["observation"]["scenario"] = "PRIVATE scenario"
+    changed = json.dumps(doc).encode()
+    diff = compare_sheet_plan(sources, "QA", receipt, [filled_sheet(two), changed])
+    assert [(r.files, r.status) for r in diff.checks] == [
+        ((2,), "Changed plan"), ((2,), "Incomplete"), ((1,), "Inspect observation"),
+    ]
+    assert "PRIVATE" not in diff.model_dump_json()
+    with pytest.raises(ValueError):
+        diff.missing_archive(diff.preview_sha256)
+    duplicate = compare_sheet_plan(sources, "QA", receipt, [two, filled_sheet(two), one])
+    assert duplicate.checks[-1].status == "Repeated" and duplicate.checks[-1].files == (1, 2)
+    for bad in (
+        receipt.replace(b'{', b'{"format": "duplicate",', 1),
+        receipt.replace(b"AC-03", b"AC-02"), receipt + b" " * (1024 * 1024),
+    ):
+        with pytest.raises(ValueError):
+            compare_sheet_plan(sources, "QA", bad, [one])
+    with pytest.raises(ValueError):
+        compare_sheet_plan(sources, "Other", receipt, [two])
+    first.review.tool_version = first.bundle.review.tool_version = "changed"
+    with pytest.raises(ValueError):
+        compare_sheet_plan(sources, "QA", receipt, [two])
+
+
+def test_cli_export_returns_to_exact_reviews_and_never_replaces_files(tmp_path, capsys):
+    store = JsonReviewStore(tmp_path / "reviews")
+    first, other = states = saved_pair(store)
+    before = {p.name: p.read_bytes() for p in store.directory.glob("*.json")}
+    args = plan_args(store, states)
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    for private in ("Private QA", first.bundle.criteria[2].text, other.bundle.criteria[0].text):
+        assert private not in raw
+    plan = json.loads(raw)
+    assert len(plan["sheets"]) == 2
+    output = tmp_path / "checks.zip"
+    commit = ["--sheet-zip", plan["preview_sha256"], "--output", str(output)]
+    assert main([*args, *commit]) == 0
+    zipped = output.read_bytes()
+    with ZipFile(BytesIO(zipped)) as archive:
+        assert archive.namelist() == [s["filename"] for s in plan["sheets"]]
+        payloads = [archive.read(name) for name in archive.namelist()]
+    for i, payload in enumerate(payloads):
+        assert b"Private QA" not in payload
+        assert sha256(payload).hexdigest() == plan["sheets"][i]["sha256"]
+        sheet = read_sheet(payload)
+        assert sheet.for_reviewer("Private QA") and not sheet.planned_ci
+        assert sheet.context.review_id == states[i].review.review_id
+        check, = sheet.checks
+        assert check.criterion_id == ("AC-03" if i == 0 else "AC-01")
+        assert not any(check.observation.model_dump().values())
+    sources = {state.review.review_id: state for state in states}
+    joined = reconcile_returns(sources, "Private QA", [filled_sheet(p) for p in reversed(payloads)])
+    assert [row.file_number for row in joined.reviews] == [2, 1]
+    with pytest.raises(SystemExit):
+        main([*args, *commit])
+    assert output.read_bytes() == zipped
+    assert before == {p.name: p.read_bytes() for p in store.directory.glob("*.json")}
+
+
+def test_reject_stale_reviewer_selection_or_closed_record_without_partial_archive(tmp_path, capsys):
+    store = JsonReviewStore(tmp_path / "reviews")
+    first, other = states = saved_pair(store)
+    args = plan_args(store, states)
+    assert main(args) == 0
+    preview = json.loads(capsys.readouterr().out)
+    output = tmp_path / "checks.zip"
+    export = ["--sheet-zip", preview["preview_sha256"], "--output", str(output)]
+    for changed in (
+        [v.replace("Private QA", "Other QA") for v in args],
+        [v.replace("AC-03", "AC-01") for v in args],
+        [*args, "--choose", other.review.review_id, "AC-01"],
+        [*args, "--choose", "unselected", "AC-02"],
+    ):
+        with pytest.raises(SystemExit):
+            main([*changed, *export])
+    first.review.tool_version = first.bundle.review.tool_version = "changed"
+    store.save(first)
+    with pytest.raises(SystemExit):
+        main([*args, *export])
+    closed = accepted_report()
+    store.save(closed)
+    with pytest.raises(SystemExit):
+        main(plan_args(store, [first, closed]))
+    assert not output.exists()

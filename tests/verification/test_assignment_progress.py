@@ -1,0 +1,221 @@
+"""Issued work can be tracked after decisions without reviving a stale plan."""
+
+import json
+from hashlib import sha256
+
+import pytest
+
+from scopeproof_core.cli import main
+from scopeproof_core.reviews.lifecycle import append_resolution
+from scopeproof_core.schemas.models import HumanDecision, ResolutionEvent
+from scopeproof_core.storage.json_store import JsonReviewStore
+from scopeproof_core.verification.session import read_sheet
+from scopeproof_core.verification.sheet_pack import compare_sheet_plan, sheet_plan
+from scopeproof_core.verification.worksheet_archive import WorksheetArchive, worksheet_zip
+from tests.verification.test_session import filled_sheet
+from tests.verification.test_sheet_pack import saved_pair
+
+
+def closed_assignment(store, *, change=False):
+    from scopeproof_core.reviews.lifecycle import (
+        append_external_verification,
+        append_runtime_change_request,
+    )
+    from scopeproof_core.schemas.models import EvidenceLevel
+    from tests.reviews.test_lifecycle import linked_manual_event, scoped_runtime_evidence
+    from tests.reviews.test_runtime_evidence_level import _review_requiring
+
+    state = _review_requiring(EvidenceLevel.E3)
+    key = state.review.review_id
+    plan = sheet_plan({key: state}, "QA", [(key, "AC-01")])
+    issued = plan.archive(plan.preview_sha256)
+    returned = filled_sheet(plan.sheets[0].sheet.export())
+    fields = json.loads(returned)["checks"][0]["observation"]
+    fields.update(result="Private original result", limitations=["One sample only"])
+    evidence = scoped_runtime_evidence(head_sha=state.review.head_sha, **fields)
+    if change:
+        updated = append_runtime_change_request(state, evidence, comment="Private change request")
+    else:
+        verified = append_external_verification(state, evidence, linked_manual_event())
+        updated = append_resolution(verified, ResolutionEvent(final_acceptance=True))
+    store.save(updated)
+    return updated, issued, returned
+
+
+@pytest.mark.parametrize("change", [False, True])
+def test_compare_received_observation_to_linked_decision_without_disclosing_values(
+    tmp_path, capsys, change,
+):
+    from scopeproof_core.verification.assignment_progress import assignment_progress
+
+    store = JsonReviewStore(tmp_path / "reviews")
+    state, issued, returned = closed_assignment(store, change=change)
+    key = state.review.review_id
+    files = [tmp_path / "issued.zip", tmp_path / "returned.json"]
+    files[0].write_bytes(issued)
+    files[1].write_bytes(returned)
+    args = ["handoff", key, "--storage-dir", str(store.directory), "--reviewer", "QA",
+            "--track-worksheets", str(files[0]), "--received", str(files[1])]
+    assert main(args) == 0
+    text = capsys.readouterr().out
+    assert all(word not in text for word in (
+        "Private", "local-run-15", "Observed a missing header", "One sample only", "QA",
+    ))
+    row, = json.loads(text)["checks"]
+    info = row["observation_review"]
+    assert info["different_fields"] == ["result"]
+    assert info["linked_to"] == ("Change request" if change else "Manual verification")
+    assert info["final_acceptance_recorded"] is (not change)
+    assert row["current"] == ("Context changed" if change else "Review closed")
+    for payloads in ([returned, returned], [returned.replace(b"AC-01", b"AC-03")]):
+        progress = assignment_progress({key: state}, "QA", issued, payloads)
+        assert not any(c.observation_review for c in progress.checks)
+    same = returned.replace(b"Observed a missing header", b"Private original result")
+    record, = assignment_progress({key: state}, "QA", issued, [same]).checks
+    assert not record.observation_review.different_fields
+    assert store.load(key) == state
+
+
+def progress_inputs(store):
+    first, other = saved_pair(store)
+    a, b = first.review.review_id, other.review.review_id
+    plan = sheet_plan({a: first, b: other}, "QA", [
+        (a, "AC-01"), (a, "AC-03"), (b, "AC-01"),
+    ])
+    issued = plan.archive(plan.preview_sha256)
+    returned = filled_sheet(plan.sheets[0].sheet.export())
+    updated = append_resolution(first, ResolutionEvent(
+        criterion_id="AC-03", decision=HumanDecision.ACCEPTED, comment="Private assessment",
+    ))
+    store.save(updated)
+    return {a: updated, b: other}, plan, issued, returned
+
+
+def follow_up_args(store, tmp_path, states, issued, returned):
+    archive = tmp_path / "original.zip"
+    archive.write_bytes(issued)
+    response = tmp_path / "received.json"
+    response.write_bytes(returned)
+    return [
+        "handoff", *states, "--storage-dir", str(store.directory), "--reviewer", "QA",
+        "--plan-checks", "--from-assignment", str(archive), "--received", str(response),
+    ]
+
+
+def test_only_still_missing_work_is_eligible_for_a_fresh_plan(tmp_path, capsys):
+    from scopeproof_core.verification.sheet_pack import restore_sheet_plan
+
+    store = JsonReviewStore(tmp_path / "reviews")
+    states, plan, issued, returned = progress_inputs(store)
+    first, second = states
+    args = follow_up_args(store, tmp_path, states, issued, returned)
+    assert main(args) == 0
+    receipt = capsys.readouterr().out
+    assert "Private assessment" not in receipt and "Observed a missing header" not in receipt
+    fresh = restore_sheet_plan(states, "QA", receipt.encode())
+    row, = fresh.sheets
+    assert row.review_id == second and row.criteria == ("AC-01",)
+    assert row.sheet == plan.sheets[1].sheet
+    assert fresh.preview_sha256 != plan.preview_sha256
+    with pytest.raises(SystemExit):
+        main([*args, "--choose", first, "AC-01"])
+    with pytest.raises(SystemExit):
+        main([*args, "--choose", first, "AC-03"])
+    destination = tmp_path / "pending.zip"
+    save = [*args, "--sheet-zip", fresh.preview_sha256, "--output", str(destination)]
+    # A different file can leave exactly the same checks missing.
+    (tmp_path / "received.json").write_bytes(returned + b" ")
+    with pytest.raises(SystemExit):
+        main(save)
+    assert not destination.exists()
+    (tmp_path / "received.json").write_bytes(returned)
+    assert main(save) == 0
+    assert destination.read_bytes() == fresh.archive(fresh.preview_sha256)
+    assert all(store.load(key) == state for key, state in states.items())
+
+
+def test_missing_work_requires_exact_ci_and_keeps_validated_guides(tmp_path):
+    from scopeproof_core.verification.assignment_progress import follow_up_plan
+    from tests.verification.test_pack_questions import scenario_pack
+    from tests.verification.test_return_manifests import planned_returns
+
+    states, _, inputs = planned_returns()
+    key = states[0].review.review_id
+    saved = {key: states[0]}
+    reports = [inputs[2], inputs[0]]
+    original = sheet_plan(saved, "QA", [(key, "AC-03")], manifests={key: reports})
+    issued = original.archive(original.preview_sha256)
+    for bad in ({}, {key: reports[::-1]}, {key: reports[1:]}):
+        with pytest.raises(ValueError):
+            follow_up_plan(saved, "QA", issued, [], manifests=bad)
+    checked = follow_up_plan(saved, "QA", issued, [], manifests={key: reports})
+    assert checked.sheets[0].recovery == original.sheets[0].recovery
+    sources, _ = scenario_pack(JsonReviewStore(tmp_path))
+    first, second = sources
+    plan = sheet_plan(sources, "QA", [(first, "AC-01"), (second, "AC-01")])
+    prompt = plan.idea_request(first)
+    reply = json.dumps({
+        "context": prompt.context,
+        "suggestions": [{"check": 1, "quote": "Never resend.", "focus": "prohibition"}],
+    })
+    plan = plan.with_questions(sources, "QA", {first: (reply, ["AC-01"])})
+    menu = plan.scenario_menu(first)
+    plan = plan.with_scenarios(sources, "QA", [(first, "AC-01.1", menu.preview_sha256)])
+    fresh = follow_up_plan(sources, "QA", plan.archive(plan.preview_sha256),
+                           [filled_sheet(plan.sheets[1].sheet.export())])
+    assert fresh.sheets == plan.sheets[:1]
+
+
+def test_original_work_is_read_only_after_an_independent_decision(tmp_path, capsys):
+    store = JsonReviewStore(tmp_path / "reviews")
+    states, plan, issued, returned = progress_inputs(store)
+    with pytest.raises(ValueError, match="unchanged saved reviews"):
+        compare_sheet_plan(states, "QA", plan.model_dump_json().encode(), [returned])
+    archive = tmp_path / "issued.zip"
+    archive.write_bytes(issued)
+    response = tmp_path / "received.json"
+    response.write_bytes(returned)
+    before = {path: path.read_bytes() for path in store.directory.glob("*.json")}
+    args = ["handoff", *states, "--storage-dir", str(store.directory), "--track-worksheets",
+            str(archive), "--reviewer", "QA"]
+    assert main(args) == 0
+    assert all(c["response"] == "Missing" for c in json.loads(capsys.readouterr().out)["checks"])
+    assert main([*args, "--received", str(response)]) == 0
+    text = capsys.readouterr().out
+    assert all(s not in text for s in (
+        "Private assessment", "Observed a missing header", "local-run-15", "category_filter",
+    ))
+    active, decided, missing = json.loads(text)["checks"]
+    assert active["response"] == "Observation supplied" and active["current"] == "Open"
+    assert active["decision"] is None
+    assert decided["response"] == "Blank" and decided["current"] == "No longer open"
+    assert decided["decision"] == "accepted"
+    assert missing["response"] == "Missing" and missing["current"] == "Open"
+    assert main([*args, "--received", str(response), "--received", str(response)]) == 0
+    assert json.loads(capsys.readouterr().out)["checks"][0]["response"] == "Repeated"
+    assert {p: p.read_bytes() for p in before} == before
+    for invalid in ([*args, "--reviewer", "Other"], [*args, "--missing-zip", "a" * 64]):
+        with pytest.raises(SystemExit):
+            main(invalid)
+        assert not capsys.readouterr().out
+    archive.write_bytes(WorksheetArchive(sheets=(read_sheet(returned),)).return_zip())
+    with pytest.raises(SystemExit):
+        main(args)
+
+
+def test_changed_original_and_modified_returns_stay_disputed(tmp_path):
+    from scopeproof_core.verification.assignment_progress import assignment_progress
+
+    states, _, issued, returned = progress_inputs(JsonReviewStore(tmp_path))
+    edited = json.loads(returned)
+    edited["checks"][0]["question"] = "Different question"
+    progress = assignment_progress(states, "QA", issued, [json.dumps(edited).encode()])
+    assert progress.checks[0].response == "Changed plan"
+    edited["checks"][0]["observation"] = dict.fromkeys(edited["checks"][0]["observation"], "")
+    sheet = read_sheet(json.dumps(edited).encode())
+    raw = sheet.export().encode()
+    name = f"checks-01-pr-{sheet.context.pr_number}-{sha256(raw).hexdigest()[:12]}.json"
+    disputed = worksheet_zip([(name, raw)])
+    result = assignment_progress(states, "QA", disputed, [raw])
+    assert result.checks[0].current == "Context changed"
+    assert result.checks[0].response == "Blank"

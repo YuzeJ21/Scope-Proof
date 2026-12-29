@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import re
-from typing import NamedTuple
+from typing import Literal, NamedTuple
+
+from pydantic import BaseModel, Field
 
 from scopeproof_core.criteria.document import MAX_CRITERIA_DOCUMENT_BYTES
-from scopeproof_core.schemas.models import Criterion
+from scopeproof_core.criteria.service import has_crossed_out_wording
+from scopeproof_core.schemas.models import Criterion, source_text_sha256
 
 _TITLE = re.compile(
     r"(?:(?:#{1,6}|h[1-6]\.)\s+)?(?:\*{1,2})?acceptance criteria:?(?:\*{1,2})?:?",
@@ -113,6 +116,84 @@ def parse_checklist(text: str) -> list[Criterion]:
     if not criteria:
         raise ValueError("Add at least one acceptance criterion to the list.")
     return criteria
+
+
+_RULE = re.compile(
+    r"\b(?:must|shall|never|cannot|required|only|unless|forbidden|may not|do not)\b", re.I,
+)
+_MAX_OTHER_LINES = 200
+
+
+class OtherLine(BaseModel, strict=True, frozen=True, extra="forbid"):
+    number: int = Field(gt=0)
+    section: str
+    text: str = Field(min_length=1, max_length=4096)
+    cue: bool
+
+    def label(self) -> str:
+        return " · ".join(part for part in (f"L{self.number}", self.section, self.text) if part)
+
+
+class ChecklistPreview(BaseModel, strict=True, frozen=True, extra="forbid"):
+    """An editable proposal only. Source wording is never an evidence claim."""
+
+    confirmed: Literal[False] = False
+    source_text_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    listed: tuple[Criterion, ...] = Field(min_length=1, max_length=100)
+    other_lines: tuple[OtherLine, ...] = Field(max_length=_MAX_OTHER_LINES)
+    beyond_preview: int = Field(ge=0)
+
+    def prepare(self, digest: str, selected: list[int]) -> list[Criterion]:
+        if digest != self.source_text_sha256:
+            raise ValueError("The ticket changed. Preview this source again.")
+        if len(self.listed) + len(selected) > 100:
+            raise ValueError("Choose at most 100 criteria including the listed items.")
+        choices = {row.number: row for row in self.other_lines}
+        if (
+            any(type(n) is not int or n not in choices for n in selected)
+            or len(set(selected)) != len(selected)
+        ):
+            raise ValueError("Choose distinct line numbers from the additional source preview.")
+        rows = list(self.listed)
+        for number in sorted(selected):
+            rows.append(Criterion(
+                criterion_id=f"AC-{len(rows) + 1:02d}",
+                source_span=f"L{number}", text=choices[number].text,
+            ))
+        return rows
+
+
+def preview_checklist(text: str) -> ChecklistPreview:
+    """Compare the strict checklist with visible lines outside its section, before confirmation."""
+    listed = parse_checklist(text)
+    taken = {item.source_span for item in listed}
+    candidates = []
+    beyond = 0
+    section = ""
+    source_lines = zip(text.splitlines(), _checklist_lines(text), strict=True)
+    for number, (raw, line) in enumerate(source_lines, 1):
+        if (
+            not line or f"L{number}" in taken or _TITLE.fullmatch(line)
+            or raw[:4].expandtabs(4).startswith("    ")
+        ):
+            continue
+        if _heading(line)[0]:
+            title = _HEADING.sub(r"\2", line)
+            section = title if len(title) <= 120 and title.isprintable() else f"Section L{number}"
+            continue
+        item = _CHECKBOX.sub("", _MARKER.sub("", line, count=1), count=1).strip()
+        if len(item) > 4096 or not item.isprintable() or len(candidates) >= _MAX_OTHER_LINES:
+            beyond += 1
+            continue
+        if not item or has_crossed_out_wording(item):
+            continue
+        candidates.append(OtherLine(
+            number=number, section=section, text=item, cue=bool(_RULE.search(item)),
+        ))
+    return ChecklistPreview(
+        source_text_sha256=source_text_sha256(text), listed=tuple(listed),
+        other_lines=tuple(candidates), beyond_preview=beyond,
+    )
 
 
 class ChecklistChange(NamedTuple):

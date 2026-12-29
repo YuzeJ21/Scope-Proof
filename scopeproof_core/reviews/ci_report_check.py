@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import re
 from hashlib import sha256
-from typing import Annotated
+from typing import Annotated, NamedTuple
 
 from pydantic import BaseModel, Field
 
@@ -13,6 +12,7 @@ from scopeproof_core.importers.ci_artifact import (
     JUnitPreparationFingerprints,
     normalize_archive_sha256,
     normalize_original_xml_sha256,
+    normalize_report_sha256,
     prepare_junit_with_fingerprints,
     read_ci_artifact_member,
 )
@@ -30,11 +30,16 @@ from scopeproof_core.reviews.ci_history import (
     selected_report_manifest,
     source_link_warning,
 )
-from scopeproof_core.reviews.ci_preparation import SuppliedAttempt, saved_junit_summary
+from scopeproof_core.reviews.ci_preparation import (
+    JUnitJobSummary,
+    SuppliedAttempt,
+    saved_junit_summary,
+)
 from scopeproof_core.reviews.ci_status import (
     CI_STATUS_LABELS,
     MAX_CI_STATUS_BYTES,
     CIStatusManifest,
+    CIStatusRun,
     ReportFingerprint,
     _CriterionId,
     _ReportedOutcome,
@@ -226,6 +231,74 @@ def _require_agreement(source: str, *pairs: tuple[str | None, str | None]) -> No
             raise ValueError(f"Supplied digests conflict with the {source}.")
 
 
+class ReportExpectations(NamedTuple):
+    """Local file checks shared by ZIP lookup and the final comparison."""
+
+    report_sha256: str | None
+    archive_sha256: str | None
+    original_xml_sha256: str | None
+    receipt: JUnitPreparationFingerprints | None
+    summary: JUnitJobSummary | None
+
+
+def report_expectations(
+    run: CIStatusRun, *, repository: str, in_archive: bool, expected_sha256: str | None,
+    expected_archive_sha256: str | None, expected_original_xml_sha256: str | None,
+    job_summary: str | None, preparation_receipt: bytes | None,
+    rebuild_report: bool = False, opaque_ids: bool = False,
+) -> ReportExpectations:
+    """Reconcile all supplied hashes before using any of them to identify a file."""
+    if expected_sha256 is not None:
+        expected_sha256 = normalize_report_sha256(expected_sha256)
+    if rebuild_report and opaque_ids:
+        raise ValueError("Choose either original names or opaque IDs for the rebuilt XML.")
+    receipt = None
+    if preparation_receipt is not None:
+        if rebuild_report or opaque_ids:
+            raise ValueError("The preparation receipt already specifies how to rebuild the XML.")
+        receipt = JUnitPreparationFingerprints.from_receipt(preparation_receipt)
+    rebuilding = rebuild_report or opaque_ids or receipt is not None
+    if expected_original_xml_sha256 is not None:
+        if not rebuilding:
+            raise ValueError("Only check an original XML digest when rebuilding a JUnit report.")
+        expected_original_xml_sha256 = normalize_original_xml_sha256(expected_original_xml_sha256)
+    if expected_archive_sha256 is not None:
+        if not in_archive:
+            raise ValueError("Select an exact ZIP member to check an archive digest.")
+        expected_archive_sha256 = normalize_archive_sha256(expected_archive_sha256)
+    if receipt is not None:
+        if receipt.archive_sha256 and not in_archive:
+            raise ValueError("This preparation receipt requires the original ZIP and XML member.")
+        _require_agreement(
+            "JUnit preparation receipt", (expected_sha256, receipt.report_sha256),
+            (expected_original_xml_sha256, receipt.original_xml_sha256),
+            (expected_archive_sha256, receipt.archive_sha256),
+        )
+        expected_sha256 = receipt.report_sha256
+        expected_original_xml_sha256 = receipt.original_xml_sha256
+        expected_archive_sha256 = receipt.archive_sha256 or expected_archive_sha256
+    summary = None
+    if job_summary is not None:
+        if not in_archive:
+            raise ValueError("Select the original JUnit XML inside the job summary ZIP.")
+        summary = saved_junit_summary(
+            job_summary, repository=repository, run=run,
+        )
+        xml = expected_original_xml_sha256 if rebuilding else expected_sha256
+        _require_agreement(
+            "GitHub job summary", (expected_archive_sha256, summary.archive_sha256),
+            (xml, summary.xml_sha256),
+        )
+        expected_archive_sha256 = summary.archive_sha256
+        if rebuilding:
+            expected_original_xml_sha256 = summary.xml_sha256
+        else:
+            expected_sha256 = summary.xml_sha256
+    return ReportExpectations(
+        expected_sha256, expected_archive_sha256, expected_original_xml_sha256, receipt, summary,
+    )
+
+
 def check_ci_report(
     bundle: ReviewBundle, manifest: CIStatusManifest, run_id: str, payload: bytes, *,
     expected_sha256: str | None = None, previous: CIStatusManifest | None = None,
@@ -243,61 +316,23 @@ def check_ci_report(
     if target.problem:
         raise ValueError(target.problem)
     selected = next(run for run in manifest.runs if run.run_id == run_id)
-    if expected_sha256 is not None and not re.fullmatch("[a-fA-F0-9]{64}", expected_sha256):
-        raise ValueError("Supply the 64 hexadecimal characters of the report SHA-256.")
-    if rebuild_report and opaque_ids:
-        raise ValueError("Choose either original names or opaque IDs for the rebuilt XML.")
-    receipt = None
-    if preparation_receipt is not None:
-        if rebuild_report or opaque_ids:
-            raise ValueError("The preparation receipt already specifies how to rebuild the XML.")
-        receipt = JUnitPreparationFingerprints.from_receipt(preparation_receipt)
-        opaque_ids = receipt.opaque_ids
-    rebuilding = rebuild_report or opaque_ids or receipt is not None
-    original_digest = None
-    if expected_original_xml_sha256 is not None:
-        if not rebuilding:
-            raise ValueError("Only check an original XML digest when rebuilding a JUnit report.")
-        expected_original_xml_sha256 = normalize_original_xml_sha256(expected_original_xml_sha256)
-    archive_digest = None
-    if expected_archive_sha256 is not None:
-        if member is None:
-            raise ValueError("Select an exact ZIP member to check an archive digest.")
-        expected_archive_sha256 = normalize_archive_sha256(expected_archive_sha256)
+    expected = report_expectations(
+        selected, repository=bundle.review.repository, in_archive=member is not None,
+        expected_sha256=expected_sha256, expected_archive_sha256=expected_archive_sha256,
+        expected_original_xml_sha256=expected_original_xml_sha256, job_summary=job_summary,
+        preparation_receipt=preparation_receipt, rebuild_report=rebuild_report,
+        opaque_ids=opaque_ids,
+    )
+    receipt, summary = expected.receipt, expected.summary
     if receipt is not None:
-        if receipt.archive_sha256 and member is None:
-            raise ValueError("This preparation receipt requires the original ZIP and XML member.")
-        _require_agreement(
-            "JUnit preparation receipt", (expected_sha256, receipt.report_sha256),
-            (expected_original_xml_sha256, receipt.original_xml_sha256),
-            (expected_archive_sha256, receipt.archive_sha256),
-        )
-        expected_sha256 = receipt.report_sha256
-        expected_original_xml_sha256 = receipt.original_xml_sha256
-        expected_archive_sha256 = receipt.archive_sha256 or expected_archive_sha256
-    summary = None
-    if job_summary is not None:
-        if member is None:
-            raise ValueError("Select the original JUnit XML inside the job summary ZIP.")
-        summary = saved_junit_summary(
-            job_summary, repository=bundle.review.repository, run=selected,
-        )
-        xml = expected_original_xml_sha256 if rebuilding else expected_sha256
-        _require_agreement(
-            "GitHub job summary", (expected_archive_sha256, summary.archive_sha256),
-            (xml, summary.xml_sha256),
-        )
-        expected_archive_sha256 = summary.archive_sha256
-        if rebuilding:
-            expected_original_xml_sha256 = summary.xml_sha256
-        else:
-            expected_sha256 = summary.xml_sha256
+        opaque_ids = receipt.opaque_ids
+    original_digest = archive_digest = None
     if member is not None:
         if not isinstance(payload, bytes) or not 0 < len(payload) <= MAX_CI_ARTIFACT_BYTES:
             raise ValueError("Choose a report-only ZIP up to 4 MiB.")
         archive_digest = sha256(payload).hexdigest()
     earlier_passes = ()
-    if rebuilding:
+    if rebuild_report or opaque_ids or receipt is not None:
         report, fingerprints = prepare_junit_with_fingerprints(
             payload, member=member, opaque_ids=opaque_ids,
         )
@@ -353,10 +388,10 @@ def check_ci_report(
         run_id=run_id, sha256=parsed.artifact_sha256, junit=parsed.format == "junit",
         zero_assertion_digests=earlier_passes or parsed.zero_assertion_digests,
         earlier_preparation=bool(earlier_passes),
-        expected_sha256=expected_sha256.lower() if expected_sha256 is not None else None,
-        archive_sha256=archive_digest, expected_archive_sha256=expected_archive_sha256,
+        expected_sha256=expected.report_sha256,
+        archive_sha256=archive_digest, expected_archive_sha256=expected.archive_sha256,
         rebuilt_opaque=opaque_ids, original_xml_sha256=original_digest,
-        expected_original_xml_sha256=expected_original_xml_sha256,
+        expected_original_xml_sha256=expected.original_xml_sha256,
         saved_count=len(saved), missing=len(saved.keys() - supplied.keys()),
         extra=len(supplied.keys() - saved.keys()),
         changed=sum(saved[key] != supplied[key] for key in saved.keys() & supplied.keys()),

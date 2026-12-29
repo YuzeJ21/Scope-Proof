@@ -311,10 +311,13 @@ def test_copied_manual_shortcuts_refuse_a_different_check(
     assert record.read_bytes() == before
 
 
-def test_reply_preview_offers_separate_manual_checks_for_overlooked_wording(tmp_path, capsys):
+@pytest.mark.parametrize("condition", ["unless approved", "when the account is locked"])
+def test_reply_preview_offers_separate_manual_checks_for_overlooked_wording(
+    tmp_path, capsys, condition,
+):
     text = (
         "Retry upload. Export at most 3 files. Import below 10 rows. "
-        "Allow 2 calls per minute. Save unless locked."
+        f"Allow 2 calls per minute. Save unless locked. Guests cannot delete {condition}."
     )
     record, args = _saved(tmp_path, new_review_state(_fixture(text=text)))
     before = record.read_bytes()
@@ -333,6 +336,8 @@ def test_reply_preview_offers_separate_manual_checks_for_overlooked_wording(tmp_
         (3, "--focus boundary --limit-number 2", "Selected limit 2 · Import below 10 rows."),
         (4, "--focus rate --sentence-number 4", "Selected rate · Sentence 4"),
         (5, "--focus condition --sentence-number 5", "Selected condition · Sentence 5"),
+        (6, "--focus condition --sentence-number 6", "Selected condition · Sentence 6"),
+        (6, "--focus prohibition --sentence-number 6", "Selected prohibition · Sentence 6"),
     ):
         assert f"Sentence {n} · {flags}" in preview
         assert main([*user, *flags.split()]) == 0
@@ -586,6 +591,8 @@ def test_reply_pin_requires_worksheet_and_valid_hash_before_reading(tmp_path, ca
     "Guests must not automatically export private_invoices.",
     "Guests cannot view or export private_invoices.",
     "No guest may export private_invoices.",
+    "No guest is allowed to export private_invoices.",
+    "No external users are permitted to export private_invoices.",
     "Guests may export private_invoices only if a manager approves.",
     "Guests may export private_invoices only with manager approval.",
     "Guests may export private_invoices except for sealed records.",

@@ -207,8 +207,10 @@ def render_dashboard(
         if pending:
             st.caption("Pending changes are excluded. Submit or discard drafts before export.")
         elif blockers:
+            first = blockers[0]
+            target = "review" if first in unresolved else "recheck"
             st.markdown(
-                f"**Next** · [Inspect {blockers[0]}](#3-decision-progress) "
+                f"**Next** · [Inspect {first}](#{target}-{first.lower()}) "
                 "and its supporting evidence. "
                 f"{len(blockers)} blocking {'criterion' if len(blockers) == 1 else 'criteria'}."
             )

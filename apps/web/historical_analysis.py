@@ -18,6 +18,7 @@ from scopeproof_core.reporting.historical_analysis import (
     export_historical_json,
     export_historical_markdown,
 )
+from scopeproof_core.reviews.criteria_comparison import CriteriaRevisionComparison
 from scopeproof_core.reviews.historical_analysis import (
     HISTORICAL_ANALYSIS_BOUNDARY,
     HistoricalAnalysisReport,
@@ -97,6 +98,32 @@ def _render_identity(report: HistoricalAnalysisReport) -> None:
     st.caption("Current validation context")
     st.text(f"Tool {report.validation_tool_version} · ruleset {report.validation_ruleset_version}")
     st.code(report.validation_source_identity.sha256, language=None, wrap_lines=True)
+
+
+def _render_absent_decisions(
+    report: HistoricalAnalysisReport, diff: CriteriaRevisionComparison,
+) -> None:
+    """Show prior decisions that have no current requirement card."""
+    absent = {
+        change.criterion_id: change.previous.text for change in diff.criterion_changes
+        if change.kind == "only_previous" and change.previous is not None
+    }
+    rows = [r for r in report.analysis.resolutions if r.criterion_id in absent]
+    if not rows:
+        return
+    st.markdown(
+        f"### Earlier decisions for IDs absent from revision {diff.current.revision_number}"
+    )
+    st.caption(
+        f"Historical revision {diff.previous.revision_number}. Check whether each omission "
+        "was intentional. No decision transfers to a new ID, even if the wording matches."
+    )
+    for row in rows:
+        label = row.decision.value.replace("_", " ").capitalize()
+        st.text(
+            f"{row.criterion_id} · {label} · {row.timestamp.isoformat()}\n"
+            f"{absent[row.criterion_id]}"
+        )
 
 
 def render_historical_analysis_selector(
@@ -190,12 +217,15 @@ def render_historical_analysis_selector(
                             file_name=filename,
                             mime=mime, key=f"download_historical_{suffix}", on_click="ignore",
                         )
+            historical_context = st.container()
             diff = render_criteria_comparison(current, selection, store=store)
             if diff is not None and diff.selection.historical == report.selection:
                 # A legacy requirements-only preview cannot expose additional decisions.
                 decisions = {}
                 if report.analysis.review.criteria_source_provenance is not None:
                     decisions = {r.criterion_id: r.decision for r in report.analysis.resolutions}
+                    with historical_context:
+                        _render_absent_decisions(report, diff)
                 return DefinitionBaseline(diff, decisions)
         except (OSError, ValueError):
             _choice_changed()

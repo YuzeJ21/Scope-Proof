@@ -93,6 +93,28 @@ def test_bad_neighbor_keeps_id_but_supplies_no_partial_metadata(tmp_path, bad):
     assert path.read_bytes() == before
 
 
+def test_exact_pr_lookup_separates_repository_and_number_from_similar_saved_heads(tmp_path):
+    store = JsonReviewStore(tmp_path)
+    for name in ("a", "b", "c", "d"):
+        saved(store, f"record-{name}")
+    page = api().discover_saved_review_page(store)
+    entries = []
+    for entry, repository, number in zip(
+        page.entries, ("Acme/Widget", "acme/widget", "acme/widget", "acme/widget-extra"),
+        (12, 12, 123, 12), strict=True,
+    ):
+        metadata = entry.metadata.model_copy(update={"repository": repository, "pr_number": number})
+        entries.append(entry.model_copy(update={"metadata": metadata}))
+    page = page.model_copy(update={"entries": tuple(entries)})
+    match = api().matching_saved_review_ids
+    assert match(page, "https://github.com/ACME/widget/pull/12/") == ["record-a", "record-b"]
+    assert match(page, "#12") == ["record-a", "record-b", "record-d"]
+    assert match(page, "#123 record-c") == ["record-c"]
+    assert match(page, "https://github.com/acme/widget/pull/1") == []
+    assert match(page, "https://github.com.invalid/acme/widget/pull/12") == []
+    assert match(page, "https://[") == []
+
+
 def test_search_labels_and_duplicate_metadata_keep_explicit_record_identity(tmp_path):
     store = JsonReviewStore(tmp_path)
     state = saved(store, "a-first")

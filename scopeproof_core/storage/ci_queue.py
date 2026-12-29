@@ -1,0 +1,207 @@
+"""Prioritize reinspection across independently supplied CI inputs and saved PRs."""
+
+from collections.abc import Mapping, Sequence
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from scopeproof_core.reporting.ci_comparison import (
+    RequirementReview,
+    manifest_requirement_reviews,
+    requirement_reviews,
+)
+from scopeproof_core.reporting.ci_snapshot import build_ci_status_snapshot, reported_skips
+from scopeproof_core.reviews.ci_comparison import compare_ci_status
+from scopeproof_core.reviews.ci_note import check_decision_note
+from scopeproof_core.reviews.ci_status import CriterionCIStatus, load_ci_status_manifest
+from scopeproof_core.reviews.inbox import SavedSignals
+from scopeproof_core.schemas.models import HumanDecision, LocalReviewId, ReviewState
+from scopeproof_core.storage.discovery import DISCOVERY_PAGE_SIZE
+from scopeproof_core.storage.json_store import JsonReviewStore
+from scopeproof_core.verification.plan import verification_plans
+
+_Action = Literal[
+    "Revisit acceptance", "Recheck decision", "Investigate CI", "Review requirement",
+]
+_ORDER = ("Revisit acceptance", "Recheck decision", "Investigate CI", "Review requirement")
+
+
+class _Entry(BaseModel, frozen=True, strict=True, extra="forbid", hide_input_in_errors=True):
+    pass
+
+
+class CIReview(_Entry):
+    review_id: LocalReviewId
+    head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    inputs: tuple[str, ...] = Field(min_length=1, max_length=2)
+    final_acceptance: bool
+    note_inputs: Literal["match", "different", "unavailable"]
+    checked: int = Field(ge=0)
+
+
+class CIFollowUp(_Entry):
+    review_id: LocalReviewId
+    criterion_id: str
+    action: _Action
+    decision: HumanDecision | None
+    reported: Literal["passed", "failed", "skipped", "stale", "unknown"]
+    reasons: tuple[str, ...] = Field(min_length=1)
+    test_positions: tuple[int, ...]
+    lost_report_rows: tuple[int, ...]
+    worksheet_eligible: bool
+
+
+class CIQueue(_Entry):
+    format: Literal["scopeproof-ci-queue-v1"] = "scopeproof-ci-queue-v1"
+    guidance: str = (
+        "Follow up supplied reports against the saved decisions. For pairs, fingerprints are "
+        "previous then current. Test positions refer to current mappings. Lost rows refer to "
+        "the previous input. A matching note compares references only. No item or absence of "
+        "items establishes execution, completeness or acceptance."
+    )
+    reviews: tuple[CIReview, ...]
+    without_reports: tuple[LocalReviewId, ...]
+    items: tuple[CIFollowUp, ...]
+
+    def worksheet_options(self) -> dict[str, list[str]]:
+        """Keep the priority order and exclude decisions requiring inspection only."""
+        options: dict[str, list[str]] = {}
+        for item in self.items:
+            if item.worksheet_eligible:
+                options.setdefault(item.review_id, []).append(item.criterion_id)
+        return options
+
+
+def _reasons(
+    row: RequirementReview, current: CriterionCIStatus, disputed: bool, saved: SavedSignals,
+) -> tuple[str, ...]:
+    reasons = []
+    if not current.tests:
+        reasons.append("No mapped tests")
+    if disputed or any(t.status == "unknown" and t.run_ids for t in current.tests):
+        reasons.append("Conflicting reports")
+    labels = {
+        "failed": "Failed", "skipped": "Skipped", "stale": "Other commit",
+        "unknown": "Missing result",
+    }
+    observed = {t.status for t in current.tests if t.status != "unknown" or not t.run_ids}
+    reasons.extend(label for status, label in labels.items() if status in observed)
+    for flag, reason in (
+        (row.mapping_removed, "Mapping removed"),
+        (row.changed_job_result, "Job result changed"),
+        (row.lost_report_rows, "Earlier observations missing"),
+        (row.incomplete_history, "Incomplete attempt history"),
+        (row.previous_source_warning or row.reused_source, "Check report sources"),
+        (row.reused_report, "Repeated report"),
+        (row.archive_check, "Check archive provenance"),
+        (row.zero_assertions, "Zero assertions reported"),
+    ):
+        if flag:
+            reasons.append(reason)
+    reasons.extend(saved.concerns(row.criterion_id))
+    if row.outstanding_verification:
+        reasons.append(f"Verify at {row.outstanding_verification.value}")
+    if row.recheck and not reasons:
+        reasons.append("Recheck verification and earlier results")
+    return tuple(reasons)
+
+
+def _inspect(
+    state: ReviewState, files: Sequence[bytes],
+) -> tuple[CIReview, list[CIFollowUp]]:
+    bundle = state.bundle
+    if not (
+        bundle and state.criteria_revision.confirmed and bundle.review.can_analyze
+        and bundle.review.criteria_source_provenance and 1 <= len(files) <= 2
+    ):
+        raise ValueError
+    conflicts = set()
+    if len(files) == 2:
+        comparison = compare_ci_status(bundle, files[0], files[1])
+        current = comparison.current_snapshot
+        inputs = (comparison.previous_sha256, comparison.current_sha256)
+        if inputs[0] == inputs[1]:
+            raise ValueError
+        rows = requirement_reviews(comparison)
+        conflicts = {
+            cid for item in comparison.conflicting_observations() for cid in item.criterion_ids
+        }
+    else:
+        current = build_ci_status_snapshot(
+            bundle, load_ci_status_manifest(files[0]),
+            manifest_payload=files[0], source="local-file",
+        )
+        inputs = (current.manifest_sha256,)
+        rows = manifest_requirement_reviews(
+            bundle, current.manifest, current.criteria, manifest_sha256=current.manifest_sha256,
+        )
+    note = check_decision_note(state, inputs, covers_commit=True)
+    accepted = bundle.review.final_acceptance
+    review = CIReview(
+        review_id=state.review.review_id, head_sha=state.review.head_sha,
+        fingerprint=JsonReviewStore.state_fingerprint(state), inputs=inputs,
+        final_acceptance=accepted, note_inputs=note.status, checked=len(rows),
+    )
+    saved = SavedSignals.from_bundle(bundle)
+    open_checks = verification_plans(bundle)
+    decisions = {r.criterion_id: r.decision for r in bundle.resolutions}
+    skips = reported_skips(current.manifest, state.review.head_sha)
+    statuses = {item.criterion_id: item for item in current.criteria}
+    items = []
+    for row in rows:
+        cid = row.criterion_id
+        status = statuses[cid]
+        decision = decisions.get(cid)
+        reasons = _reasons(row, status, cid in conflicts, saved)
+        if any(t.test_id in skips and t.status != "skipped" for t in status.tests):
+            reasons += ("Skipped in another report",)
+        if decision is HumanDecision.CHANGE_REQUIRED:
+            reasons += ("Unresolved change request",)
+        if not reasons and decision is not None:
+            continue
+        if not reasons:
+            action = "Review requirement"
+            reasons = ("Awaiting a human decision",)
+        elif accepted:
+            action = "Revisit acceptance"
+        elif decision is not None:
+            action = "Recheck decision"
+        else:
+            action = "Investigate CI"
+        items.append(CIFollowUp(
+            review_id=review.review_id, criterion_id=cid, action=action, decision=decision,
+            reported=status.status, reasons=reasons, lost_report_rows=row.lost_report_rows,
+            worksheet_eligible=cid in open_checks and action != "Review requirement",
+            test_positions=tuple(
+                i for i, t in enumerate(status.tests, 1)
+                if t.status != "passed" or t.test_id in skips
+            ),
+        ))
+    return review, items
+
+
+def ci_queue(sources: Mapping[str, ReviewState], reports: Mapping[str, Sequence[bytes]]) -> CIQueue:
+    """Use the same criterion-level comparison as the individual report. Never export test names."""
+    if not 1 <= len(sources) <= DISCOVERY_PAGE_SIZE or not reports or reports.keys() - sources:
+        raise ValueError("Supply CI manifests for one or more selected reviews.")
+    reviews, items, missing = [], [], []
+    for key, state in sources.items():
+        if key != state.review.review_id:
+            raise ValueError("Reload the selected reviews.")
+        if key not in reports:
+            missing.append(key)
+            continue
+        try:
+            review, follow_ups = _inspect(state, reports[key])
+        except ValueError:
+            raise ValueError(
+                f"Choose one or two distinct manifests for {key}. Check the PR, reviewed "
+                "commit and confirmed requirements."
+            ) from None
+        reviews.append(review)
+        items.extend(follow_ups)
+    items.sort(key=lambda r: (_ORDER.index(r.action), not any(
+        reason in r.reasons for reason in ("Failed", "Conflicting reports", "Mapping removed")
+    )))
+    return CIQueue(reviews=tuple(reviews), items=tuple(items), without_reports=tuple(missing))

@@ -144,6 +144,113 @@ def test_saved_pr_checklist_rechecks_the_description_even_on_the_same_commit(via
         assert path.read_bytes() == original
 
 
+def test_rewritten_pr_item_needs_explicit_retirement_bound_to_the_edits():
+    from scopeproof_core.schemas.models import EvidenceLevel
+    from tests.apps.test_streamlit_app import new_app
+
+    app = new_app()
+    snapshot = public_snapshot().model_copy(update={"description": PR_TEXT})
+    app.session_state["snapshot"] = snapshot
+    app.run()
+    next(b for b in app.button if b.label == PR_DRAFT).click().run()
+    app.button(key=f"prepare_list_{source_text_sha256(PR_TEXT)}").click().run()
+    app.selectbox(key="criterion_level_AC-02").set_value(EvidenceLevel.E3)
+    app.text_input(key="criterion_text_AC-01").set_value("Keep active filters").run()
+    app.text_input(key="criteria_source_confirmer").set_value("Fixture reviewer").run()
+    app.button(key="confirm_criteria").click().run()
+    assert app.session_state["criteria_confirmed"]
+    updated = "## Acceptance Criteria\n- Export taxes\n- Keep filters\n## Access\nManagers only"
+    app.session_state["snapshot"] = snapshot.model_copy(update={"description": updated})
+    app.run()
+
+    def retire():
+        return next(m for m in app.multiselect if m.label == "Earlier requirements to retire")
+
+    def stages():
+        return [b for b in app.button if b.label == "Stage reconciled checklist"]
+
+    assert not stages() and not app.exception
+    table, = [t.value for t in app.dataframe if "Earlier draft" in t.value]
+    assert list(table["Earlier draft"]) == ["Export totals"] and list(table["Level"]) == ["E3"]
+    retire().set_value(["AC-02"]).run()
+    assert stages()
+    app.text_input(key="criterion_text_AC-02").set_value("Export gross totals").run()
+    assert not stages() and not retire().value
+    retire().set_value(["AC-02"]).run()
+    next(m for m in app.multiselect if m.label == "Include surrounding lines from update"
+         ).set_value([5]).run()
+    assert not retire().value and not stages()
+    retire().set_value(["AC-02"]).run()
+    stages()[0].click().run()
+    assert not app.exception and app.button(key="run_analysis").disabled
+    assert not app.session_state["criteria_confirmed"]
+    assert not app.session_state["criteria_source_provenance"]
+    assert [(c.criterion_id, c.text, c.source_span) for c in app.session_state["criteria"]] == [
+        ("AC-03", "Export taxes", "L2"), ("AC-01", "Keep active filters", "L3"),
+        ("AC-04", "Managers only", "L5"),
+    ]
+    assert app.selectbox(key="criterion_level_AC-03").value == EvidenceLevel.E1
+    assert app.text_input(key="criterion_text_AC-01").value == "Keep active filters"
+    assert not app.session_state["resolutions"]
+
+
+def test_reconcile_pr_checklist_preserves_live_edits_and_requires_reconfirmation():
+    from scopeproof_core.schemas.models import EvidenceLevel, Priority
+    from tests.apps.test_streamlit_app import new_app
+
+    app = new_app()
+    snapshot = public_snapshot().model_copy(update={"description": PR_TEXT})
+    app.session_state["snapshot"] = snapshot
+    app.run()
+    next(b for b in app.button if b.label == PR_DRAFT).click().run()
+    app.button(key=f"prepare_list_{source_text_sha256(PR_TEXT)}").click().run()
+    app.selectbox(key="criterion_level_AC-02").set_value(EvidenceLevel.E3)
+    app.text_input(key="criteria_source_confirmer").set_value("Fixture reviewer").run()
+    app.button(key="confirm_criteria").click().run()
+    assert app.session_state["criteria_confirmed"]
+    updated = "## Acceptance Criteria\n- Export totals\n- Clear filters\n- Keep filters"
+
+    def refresh(text):
+        app.session_state["snapshot"] = snapshot.model_copy(update={"description": text})
+        app.run()
+        assert not app.exception and app.button(key="run_analysis").disabled
+        return [b for b in app.button if b.label == "Stage reconciled checklist"]
+
+    assert not refresh(updated.replace("Keep", "Hide"))
+    assert not refresh(updated + "\n- Keep filters")
+    stage, = refresh(updated)
+    stage.click()
+    updated += "\n- Sort results"
+    refresh(updated)
+    assert app.text_area(key="requirements_input").value == PR_TEXT
+    app.selectbox(key="criterion_priority_AC-01").set_value(Priority.SHOULD_HAVE)
+    app.text_input(key="criterion_text_AC-01").set_value("Keep active filters").run()
+    stage, = refresh(updated)
+    table, = [d.value for d in app.dataframe if "Proposed wording" in d.value]
+    assert list(table["Proposed wording"]) == [
+        "Export totals", "Clear filters", "Keep active filters", "Sort results",
+    ]
+    stage.click().run()
+    assert not app.exception and not app.session_state["criteria_confirmed"]
+    assert app.button(key="run_analysis").disabled
+    assert not app.session_state["criteria_source_provenance"]
+    assert not app.text_input(key="criteria_source_confirmer").value
+    assert app.text_area(key="requirements_input").value == updated
+    assert [(r.criterion_id, r.source_span) for r in app.session_state["criteria"]] == [
+        ("AC-02", "L2"), ("AC-03", "L3"), ("AC-01", "L4"), ("AC-04", "L5"),
+    ]
+    assert app.selectbox(key="criterion_level_AC-02").value == EvidenceLevel.E3
+    assert app.selectbox(key="criterion_priority_AC-01").value == Priority.SHOULD_HAVE
+    assert app.text_input(key="criterion_text_AC-03").value == "Clear filters"
+    editor, = [e for e in app.expander if e.label.startswith("AC-01 · ")]
+    assert any("Prepared checklist · L4" in c.value for c in editor.caption)
+    assert editor.text[0].value == "Keep filters"
+    assert editor.text_input[0].value == "Keep active filters"
+    app.text_input(key="criteria_source_confirmer").set_value("Reviewer").run()
+    app.button(key="confirm_criteria").click().run()
+    assert not app.exception and not app.button(key="run_analysis").disabled
+
+
 def test_restage_unchanged_checklist_keeps_edits_and_requires_confirmation():
     from scopeproof_core.schemas.models import EvidenceLevel, Priority
     from tests.apps.test_streamlit_app import new_app
@@ -528,6 +635,335 @@ def test_updated_issue_checkboxes_only_move_the_draft_source_without_deciding():
     assert not app.session_state["criteria_confirmed"] and not app.session_state["resolutions"]
 
 
+@pytest.mark.parametrize("same_time", [False, True])
+def test_rereading_changed_issue_pauses_analysis_until_the_revision_is_resolved(same_time):
+    app, issue = _confirmed_issue_draft()
+    original = app.session_state["criteria_source_provenance"]
+    update = issue.model_copy(update={
+        "body": "Export only the selected categories",
+        "updated_at": issue.updated_at if same_time else "2026-12-01T09:00:00Z",
+    })
+    other = update.model_copy(update={"number": 21})
+    assert not app.button(key="run_analysis").disabled
+    with patch("apps.web.ci_discovery.fetch_linked_issue", side_effect=[update, other, update]):
+        for number in (12, 21, 12):
+            selector = next(s for s in app.selectbox if s.label == "Referenced issue")
+            if selector.value != number:
+                selector.select(number).run()
+            next(b for b in app.button if b.label == "Read public issue").click().run()
+            assert not app.exception
+            assert app.button(key="run_analysis").disabled
+            assert any("paused" in w.value and "issue #12" in w.value for w in app.warning)
+            assert app.session_state["criteria_source_provenance"] == original
+            assert app.session_state["criteria_confirmed"]
+            assert app.text_area(key="requirements_input").value == issue.body
+            assert app.session_state["review_state"] is None
+
+    app.text_input(key="criterion_text_AC-01").set_value("An edit to keep").run()
+    assert app.button(key="confirm_criteria").disabled
+    app.text_input(key="criteria_source_revision").set_value("local draft").run()
+    app.text_input(key="criteria_source_revision").set_value(issue.updated_at).run()
+    assert app.button(key="confirm_criteria").disabled
+    assert app.text_input(key="criterion_text_AC-01").value == "An edit to keep"
+    next(c for c in app.checkbox if c.label.startswith("Replace my requirements")).check().run()
+    _adopt_revision(app).click().run()
+    app.button(key="prepare_criteria").click().run()
+    assert app.button(key="run_analysis").disabled
+    app.text_input(key="criteria_source_confirmer").set_value("Fixture reviewer").run()
+    app.button(key="confirm_criteria").click().run()
+    assert not app.exception and not app.button(key="run_analysis").disabled
+    assert app.session_state["criteria_source_provenance"].source_text_sha256 == (
+        source_text_sha256(update.body)
+    )
+    assert app.session_state["review_state"] is None
+
+
+def test_typing_the_new_issue_timestamp_cannot_attach_it_to_the_old_requirements():
+    app, issue = _confirmed_issue_draft()
+    update = issue.model_copy(update={
+        "updated_at": "2026-12-01T09:00:00Z", "body": "Show the applied filters",
+    })
+    with patch("apps.web.ci_discovery.fetch_linked_issue", return_value=update):
+        next(b for b in app.button if b.label == "Read public issue").click().run()
+    app.text_input(key="criteria_source_revision").set_value(update.updated_at).run()
+    assert not app.exception
+    assert app.button(key="confirm_criteria").disabled
+    assert app.button(key="run_analysis").disabled
+    assert app.text_area(key="requirements_input").value == issue.body
+    assert _adopt_revision(app).disabled
+    next(c for c in app.checkbox if c.label.startswith("Replace my requirements")).check().run()
+    _adopt_revision(app).click().run()
+    assert app.text_area(key="requirements_input").value == update.body
+    assert not app.session_state["criteria_confirmed"]
+
+
+@pytest.mark.parametrize("description,options,selected", [
+    ("Fixes #21 and closes #12.", [21, 12], 12),
+    ("Closes #123. Does not fix #12.", [123], None),
+    ("Fixes #1, fixes #2, fixes #3, fixes #4, fixes #5, fixes #12.", [1, 2, 3, 4, 5], None),
+    ("No closing references.", [], None),
+])
+def test_refresh_locates_the_staged_issue_without_reading_a_different_one(
+    description, options, selected,
+):
+    app, issue = _confirmed_issue_draft()
+    app.text_input(key="pr_url").set_value("https://github.com/sample/project/pull/44").run()
+    refresh = public_snapshot().model_copy(update={
+        "description": description, "head_sha": "d" * 40, "repository": "Sample/Project",
+    })
+    with (
+        patch("scopeproof_core.github.client.GitHubClient", autospec=True) as client,
+        patch("apps.web.ci_discovery.fetch_linked_issue") as read,
+    ):
+        client.return_value.fetch_pull_request.return_value = refresh
+        client.return_value.fetch_candidate_files.return_value = []
+        app.button(key="fetch_pr").click().run()
+        assert not app.exception
+        assert app.text_area(key="requirements_input").value == issue.body
+        assert app.button(key="run_analysis").disabled
+        assert not app.session_state["criteria_confirmed"]
+        assert any("Issue #12 is outside" in w.value for w in app.warning) == (selected is None)
+        picker = next((s for s in app.selectbox if s.label == "Referenced issue"), None)
+        if options:
+            assert picker is not None and picker.options == [str(n) for n in options]
+            assert picker.value == selected
+        else:
+            assert picker is None
+        assert any(b.label == "Read public issue" for b in app.button) == (selected is not None)
+        read.assert_not_called()
+        if selected:
+            read.return_value = issue
+            next(b for b in app.button if b.label == "Read public issue").click().run()
+            read.assert_called_once_with(refresh, selected)
+            assert not app.session_state["criteria_confirmed"]
+
+
+def test_reading_a_different_issue_keeps_the_confirmed_source_usable():
+    app, issue = _confirmed_issue_draft()
+    other = issue.model_copy(update={"number": 21, "updated_at": "2026-12-02T09:00:00Z"})
+    next(s for s in app.selectbox if s.label == "Referenced issue").select(21).run()
+    with patch("apps.web.ci_discovery.fetch_linked_issue", return_value=other):
+        next(b for b in app.button if b.label == "Read public issue").click().run()
+    assert not app.exception and not app.button(key="run_analysis").disabled
+
+
+def test_return_by_pr_recheck_changed_issue_and_export_only_the_fresh_review(
+    monkeypatch, capsys,
+):
+    import json
+
+    from apps.web import deferred_exports
+    from scopeproof_core.cli import EXPORT_RENDERERS, main
+    from scopeproof_core.reporting.requirement_timeline import export_requirement_timeline
+    from scopeproof_core.schemas.models import HumanDecision
+    from scopeproof_core.storage.json_store import default_local_review_directory
+    from tests.apps.test_ci_comparison import _capture_downloads
+    from tests.apps.test_streamlit_app import new_app
+
+    app, issue = _confirmed_issue_draft()
+    app.button(key="run_analysis").click().run()
+    app.selectbox(key="resolution_decision").set_value(HumanDecision.CHANGE_REQUIRED).run()
+    app.text_area(key="resolution_note").set_value("Revisit the original export").run()
+    app.button(key="save_resolution").click().run()
+    prior = app.session_state["review_state"]
+    assert prior.resolution_events
+    store = default_local_review_directory()
+    original = store / f"{prior.review.review_id}.json"
+    saved = original.read_bytes()
+    downloads = {}
+    prepare = deferred_exports.deferred_review_export
+
+    def capture(source, renderer, **kwargs):
+        downloads[renderer] = prepare(source, renderer, **kwargs)
+        return downloads[renderer]
+
+    monkeypatch.setattr(deferred_exports, "deferred_review_export", capture)
+    app = new_app()
+    changed = public_snapshot().model_copy(update={"head_sha": "b" * 40})
+    revised = issue.model_copy(update={"body": "Export only rows visible to the reviewer"})
+    with (
+        patch("scopeproof_core.github.client.GitHubClient", autospec=True) as client,
+        patch("apps.web.ci_discovery.fetch_linked_issue", return_value=revised) as read,
+    ):
+        client.return_value.fetch_pull_request.return_value = changed
+        client.return_value.fetch_candidate_files.return_value = []
+        app.text_input(key="pr_url").set_value("https://github.com/Sample/Project/pull/44").run()
+        next(b for b in app.button if b.label.startswith("Find sample/project #44")).click().run()
+        app.selectbox(key="saved_reopen_review_id").set_value(prior.review.review_id).run()
+        app.button(key="reopen_review").click().run()
+        assert not app.exception and app.session_state["review_state"] == prior
+        client.return_value.fetch_pull_request.assert_not_called()
+        earlier = downloads.copy()
+        assert {getattr(fn, "func", fn) for fn in earlier} == {
+            *EXPORT_RENDERERS.values(), export_requirement_timeline,
+        }
+        app.button(key="fetch_pr").click().run()
+        read.assert_not_called()
+        next(b for b in app.button if b.label == "Read public issue").click().run()
+        assert app.button(key="run_analysis").disabled
+        next(c for c in app.checkbox if c.label.startswith("Replace my requirements")).check().run()
+        _adopt_revision(app).click().run()
+        app.button(key="prepare_criteria").click().run()
+        assert app.button(key="run_analysis").disabled
+        app.text_input(key="criteria_source_confirmer").set_value("Returning reviewer").run()
+        app.button(key="confirm_criteria").click().run()
+        app.button(key="run_analysis").click().run()
+        read.assert_called_once()
+
+    assert not app.exception
+    current = app.session_state["review_state"]
+    assert current.review.review_id != prior.review.review_id
+    assert current.review.head_sha == changed.head_sha
+    assert current.criteria_revision.source_text == revised.body
+    assert not current.review.final_acceptance and not current.resolution_events
+    capsys.readouterr()
+    for download in earlier.values():
+        with pytest.raises(deferred_exports.DeferredExportUnavailable):
+            download()
+    for name, renderer in EXPORT_RENDERERS.items():
+        assert main(["export", current.review.review_id, "--storage-dir", str(store),
+                     "--format", name]) == 0
+        assert capsys.readouterr().out == downloads[renderer]()
+    assert original.read_bytes() == saved
+
+    sessions = _capture_downloads(monkeypatch, "Download verification session")
+    launch = "Reassess changed requirements"
+    assert not sessions and not app.session_state["saved_requirements_selection"]
+    with patch("scopeproof_core.github.client.GitHubClient.fetch_pull_request") as network:
+        next(b for b in app.button if b.label == launch).click().run()
+        network.assert_not_called()
+    assert not app.exception
+    assert not app.session_state["saved_comparison_selection"]
+    assert app.session_state["saved_requirements_selection"].baseline_review_id == (
+        prior.review.review_id
+    )
+    assert any("Earlier definition only · Change required" in t.value for t in app.text)
+    assert any("Reviewed commit changed" in t.value for t in app.text)
+    assert any("Requirements only" in c.value for c in app.caption)
+    assert not any(b.label == launch for b in app.button)
+    raw = sessions[-1]()
+    assert "Revisit the original export" not in raw
+    sheet = json.loads(raw)
+    assert sheet["context"]["head_sha"] == changed.head_sha
+    row, = sheet["checks"]
+    assert row["requirement"] == revised.body and not any(row["observation"].values())
+    assert app.session_state["review_state"] == current and original.read_bytes() == saved
+    # A changed earlier record invalidates even the already offered blank worksheet.
+    original.write_bytes(b"{}")
+    with pytest.raises(deferred_exports.DeferredExportUnavailable):
+        sessions[-1]()
+    app.run()
+    assert not app.exception and not app.session_state["saved_requirements_selection"]
+
+
+@pytest.mark.parametrize("changed_file", ["baseline", "current"])
+def test_reassessment_after_refresh_rejects_replaced_record(changed_file):
+    from scopeproof_core.storage.json_store import default_local_review_directory
+    from tests.apps.test_source_attachment import reopen
+
+    app, _ = _confirmed_issue_draft()
+    app.button(key="run_analysis").click().run()
+    prior = app.session_state["review_state"]
+    path = default_local_review_directory() / f"{prior.review.review_id}.json"
+    app = reopen(prior.review.review_id)
+    changed = public_snapshot().model_copy(update={"head_sha": "c" * 40})
+    with patch("scopeproof_core.github.client.GitHubClient", autospec=True) as client:
+        client.return_value.fetch_pull_request.return_value = changed
+        client.return_value.fetch_candidate_files.return_value = []
+        app.button(key="fetch_pr").click().run()
+    assert app.button(key="run_analysis").disabled
+    app.text_input(key="criterion_text_AC-01").set_value("Export a PDF").run()
+    app.text_input(key="criteria_source_confirmer").set_value("Reviewer").run()
+    app.button(key="confirm_criteria").click().run()
+    app.button(key="run_analysis").click().run()
+    assert not app.exception
+    current = app.session_state["review_state"]
+    assert current.review.head_sha == changed.head_sha
+    link = next(b for b in app.button if b.label == "Reassess changed requirements")
+    if changed_file == "current":
+        path = default_local_review_directory() / f"{current.review.review_id}.json"
+    path.write_bytes(b"{}")
+    link.click().run()
+    assert not app.exception and not app.session_state["saved_requirements_selection"]
+    assert not any(s.label == "Checks to take offline" for s in app.multiselect)
+    if changed_file == "current":
+        assert app.session_state["review_save_conflict"]
+        assert not any(b.label == "Reassess changed requirements" for b in app.button)
+        assert app.download_button(key="download_json").disabled
+    else:
+        assert any("saved records changed" in w.value for w in app.warning)
+    assert app.session_state["review_state"] == current and not current.resolution_events
+
+
+@pytest.mark.parametrize("choice", ["same", "keep", "replace", "newer"])
+def test_saved_issue_comparison_preserves_local_wording_without_assuming_a_remote_edit(choice):
+    from scopeproof_core.storage.json_store import default_local_review_directory
+    from tests.apps.test_source_attachment import reopen
+
+    app, issue = _confirmed_issue_draft()
+    app.button(key="run_analysis").click().run()
+    state = app.session_state["review_state"]
+    path = default_local_review_directory() / f"{state.review.review_id}.json"
+    before = path.read_bytes()
+    app = reopen(state.review.review_id)
+    assert not app.button(key="fetch_pr").disabled, app.text_input(key="pr_url").value
+    current = issue if choice == "same" else issue.model_copy(update={"body": "Export a PDF"})
+    if choice == "newer":
+        current = current.model_copy(update={"updated_at": "2026-12-03T01:00:00Z"})
+    with (
+        patch("scopeproof_core.github.client.GitHubClient", autospec=True) as client,
+        patch("apps.web.ci_discovery.fetch_linked_issue", return_value=current) as fetch,
+    ):
+        client.return_value.fetch_pull_request.return_value = public_snapshot()
+        client.return_value.fetch_candidate_files.return_value = []
+        app.button(key="fetch_pr").click().run()
+        assert not app.exception
+        assert app.text_area(key="requirements_input").value == issue.body
+        fetch.assert_not_called()
+        assert app.session_state["review_state"] is None, [w.value for w in app.error]
+        assert app.session_state["snapshot"] is not None
+        app.text_input(key="criteria_source_confirmer").set_value("Another reviewer").run()
+        assert not app.exception
+        next(b for b in app.button if b.label == "Read public issue").click().run()
+        fetch.assert_called_once()
+    assert not app.exception
+    assert app.button(key="run_analysis").disabled
+    warning = "Local edits may explain the difference"
+    same_time_difference = choice in ("keep", "replace")
+    keep = "Keep saved wording for reconfirmation"
+    assert any(warning in w.value for w in app.warning) == same_time_difference
+    assert any(b.label == keep for b in app.button) == same_time_difference
+    assert app.button(key="confirm_criteria").disabled == (choice != "same")
+    if choice == "keep":
+        app.text_input(key="criterion_text_AC-01").set_value("Export the selected CSV").run()
+        next(b for b in app.button if b.label == keep).click().run()
+        assert app.text_input(key="criterion_text_AC-01").value == "Export the selected CSV"
+        assert app.text_area(key="requirements_input").value == issue.body
+        assert not app.text_input(key="criteria_source_confirmer").value
+        assert app.button(key="confirm_criteria").disabled
+    elif choice in ("replace", "newer"):
+        next(c for c in app.checkbox if c.label.startswith("Replace my requirements")).check().run()
+        _adopt_revision(app).click().run()
+        assert app.text_area(key="requirements_input").value == current.body
+        app.button(key="prepare_criteria").click().run()
+    assert not any(warning in w.value for w in app.warning)
+    assert not app.session_state["criteria_confirmed"]
+    app.text_input(key="criteria_source_confirmer").set_value("Fresh reviewer").run()
+    app.button(key="confirm_criteria").click().run()
+    assert not app.exception and not app.button(key="run_analysis").disabled
+    assert app.session_state["criteria_source_provenance"].source_text_sha256 == (
+        source_text_sha256(issue.body if choice == "keep" else current.body)
+    )
+    if choice == "keep":
+        different = current.model_copy(update={"body": "Export a signed PDF"})
+        with patch("apps.web.ci_discovery.fetch_linked_issue", side_effect=[current, different]):
+            for blocked in (False, True):
+                next(b for b in app.button if b.label == "Read public issue").click().run()
+                assert app.button(key="run_analysis").disabled == blocked
+                assert not any(b.label == keep for b in app.button)
+    assert path.read_bytes() == before
+
+
 def test_issue_revision_replacement_needs_consent_for_the_exact_edit_and_new_description():
     app, issue = _confirmed_issue_draft()
     confirmed = app.session_state["criteria_source_provenance"]
@@ -677,6 +1113,7 @@ def test_issue_revision_does_not_replace_empty_older_or_unrelated_sources():
             assert not any(b.key and b.key.startswith("adopt_issue_revision_") for b in app.button)
             assert app.session_state["criteria_source_provenance"] == confirmed
             assert app.session_state["criteria_confirmed"]
+            assert app.button(key="run_analysis").disabled
             assert app.text_area(key="requirements_input").value == issue.body
 
 

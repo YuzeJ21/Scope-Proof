@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterator
 from hashlib import sha256
-from itertools import islice
+from itertools import groupby, islice
 from urllib.parse import quote
 
 from pydantic import (
@@ -288,6 +288,66 @@ def _eligible_reference_lines(
             selected = _line(EvidenceSourceScope.UNCHANGED_CANDIDATE, file.path, number, excerpt)
             if selected is not None:
                 yield selected
+
+
+class LoadedFileMatches(BaseModel, frozen=True, extra="forbid", strict=True):
+    """Counts and a page address only. Matching text stays in the bounded file viewer."""
+
+    source: SelectableReferenceSource
+    kind: EvidenceType
+    match_count: int = Field(ge=0)
+    uncited_count: int = Field(ge=0)
+    first_uncited_line: int | None = Field(ge=1)
+    uncited_page: int | None = Field(ge=0)
+
+
+def search_loaded_references(
+    state: ReviewState, snapshot: PullRequestSnapshot, criterion_id: str, query: str, *,
+    unchanged_files: list[RetrievedFile] | None = None,
+) -> tuple[LoadedFileMatches, ...]:
+    """Search once across the same exact-head lines eligible for an explicit reference."""
+    if type(query) is not str or not 1 <= len(query) <= MAX_REFERENCE_QUERY_CHARS:
+        raise ValueError("Choose literal text of 1 to 200 characters.")
+    bundle = state.bundle
+    finding = next((
+        item for item in bundle.findings if item.criterion_id == criterion_id
+    ), None) if bundle else None
+    if not bundle or not finding:
+        raise ValueError("Choose a requirement from the active analysis.")
+    cited = [
+        item for item in bundle.evidence
+        if item.criterion_id == criterion_id and item.evidence_id in finding.evidence_ids
+    ]
+    needle = query.casefold()
+    result = []
+    eligible = _eligible_reference_lines(state, snapshot, unchanged_files)
+    groups = groupby(eligible, key=lambda line: (line.source_scope, line.file_path))
+    for (scope, path), lines in groups:
+        ranges = [
+            (e.line_start, e.line_end) for e in cited
+            if e.source_scope == scope and e.file_path == path
+        ]
+        first_line = page = None
+        matches = uncited = total = 0
+        for line in lines:
+            total += 1
+            if needle not in line.excerpt.casefold():
+                continue
+            matches += 1
+            if any(start <= line.line_number <= end for start, end in ranges):
+                continue
+            uncited += 1
+            if first_line is None:
+                first_line = line.line_number
+                page = (total - 1) // MAX_REFERENCE_PAGE_LINES
+        result.append(LoadedFileMatches(
+            source=SelectableReferenceSource(
+                source_scope=scope, file_path=path, eligible_line_count=total,
+            ),
+            kind=classify_changed_path_evidence_type(path), match_count=matches,
+            uncited_count=uncited, first_uncited_line=first_line, uncited_page=page,
+        ))
+    return tuple(result)
 
 
 def selectable_reference_sources(

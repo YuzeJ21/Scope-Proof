@@ -397,6 +397,28 @@ def test_comment_only_test_candidate_points_to_the_declaration_without_credit():
     assert record.read_bytes() == before
 
 
+def test_exported_go_call_opens_the_test_page_without_selecting_evidence():
+    check = "require.True(t, orders.OrderCancelled(ctx))"
+    state, snapshot = review(
+        "Record order_cancelled", changed("pkg/events.go", "order_cancelled()"),
+        changed("pkg/events_test.go", *(["other()"] * 100), check),
+    )
+    before = state.model_dump_json()
+    app = app_for(state, snapshot).run()
+    app.toggle(key="related_source_AC-01").set_value(True).run()
+    assert not app.exception
+    assert any("Possible spelling of order_cancelled · OrderCancelled" in t.value for t in app.text)
+    assert any(check in c.value for c in app.code)
+    assert any("test intent" in c.value for c in app.caption)
+    assert any("exported Go calls" in c.value for c in app.caption)
+    app.button(key="inspect_related_test").click().run()
+    assert not app.exception
+    assert app.selectbox(key="selected_reference_source").value == "changed_file:pkg/events_test.go"
+    assert app.selectbox(key="selected_reference_page").value == 1
+    assert app.selectbox(key="selected_reference_line").value is None
+    assert state.model_dump_json() == before
+
+
 def test_per_name_test_gap_is_visible_in_saved_diagnostics_and_live_source():
     from scopeproof_core.storage.json_store import JsonReviewStore, default_local_review_directory
     from tests.apps.test_simulated_ci_manifest_workbench import _reopen

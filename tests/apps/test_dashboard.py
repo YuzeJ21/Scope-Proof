@@ -52,7 +52,8 @@ def test_demo_to_inspectable_html_and_refresh_boundary(monkeypatch: pytest.Monke
     assert "<dt>With candidates</dt><dd>2</dd>" in summary
     assert "<dt>With evidence gaps</dt><dd>3</dd>" in summary
     assert "<dt>Awaiting decision</dt><dd>4</dd>" in summary
-    assert "Inspect AC-02" in " ".join(m.value for m in app.markdown)
+    assert any("[Inspect AC-02](#review-ac-02)" in m.value for m in app.markdown)
+    assert "#### Review AC-02" in [m.value for m in app.markdown]
     app.session_state["source_authority_guard"].block(app.session_state["review_state"])
     app = app.run()
     assert not app.exception

@@ -39,6 +39,7 @@ class SourceAuthorityGuard:
 
     conflicts: dict[str, str | None] = field(default_factory=dict)
     generations: dict[str, int] = field(default_factory=dict)
+    issue_conflicts: dict[str, tuple[int, str]] = field(default_factory=dict)
 
     def bind(self, context: str) -> Callable[[], bool]:
         """A restored review can issue fresh controls, but cannot revive old ones."""
@@ -72,8 +73,21 @@ class SourceAuthorityGuard:
         else:
             self.conflicts[context] = detail
 
+    def require_issue_review(self, state: ReviewState, number: int, updated_at: str) -> None:
+        context = review_source_context_fingerprint(state)
+        previous = self.issue_conflicts.get(context)
+        if previous is None or updated_at > previous[1]:
+            self.issue_conflicts[context] = (number, updated_at)
+        self.block(state, detail="Review the linked issue and reconfirm requirements.")
+
+    def pending_issue(self, state: ReviewState) -> tuple[int, str] | None:
+        return self.issue_conflicts.get(review_source_context_fingerprint(state))
+
     def restore(self, state: ReviewState) -> None:
         context = review_source_context_fingerprint(state)
+        if context in self.issue_conflicts:
+            # Loading matching code cannot validate the linked issue or a reviewer edit.
+            return
         if context in self.conflicts:
             self.generations[context] = self.generations.get(context, 0) + 1
             del self.conflicts[context]
@@ -214,6 +228,13 @@ def render_source_attachment(
     if notice:
         st.success(notice)
     if not source_conflict and st.session_state.get("reopened_review_id") != state.review.review_id:
+        return
+    if source_conflict and source_authority_guard().pending_issue(state):
+        st.warning(
+            "The linked issue needs review. The saved gate is historical. Refresh the PR, "
+            "read the referenced issue and reconfirm the requirements before analysis. "
+            "Matching code alone cannot establish the issue wording."
+        )
         return
     if source_conflict:
         st.warning(

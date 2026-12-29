@@ -1,0 +1,177 @@
+"""Search by exact mapped positions. A candidate ZIP never changes the CI comparison."""
+
+import json
+from hashlib import sha256
+
+import pytest
+
+from scopeproof_core.cli import main
+from tests.importers.test_ci_artifact import archive
+from tests.verification.test_worksheet_ci import offline_inputs
+
+
+def candidates(manifest):
+    data = json.loads(manifest)
+
+    def entry(result, **fields):
+        current = dict(data["runs"][0], outcomes={"category_filter": result}, **fields)
+        return json.dumps(dict(data, runs=[current])).encode()
+
+    return archive(
+        ("private/a.json", entry("skipped")), ("b.json", entry("passed")),
+        ("other.json", entry("passed", head_sha="c" * 40)),
+        ("c.json", entry("failed")), ("diagnostic.json", b'{"token":"private"}'),
+        ("duplicate.json", entry("passed")),
+    )
+
+
+def triage_reports(manifest):
+    data = json.loads(manifest)
+    run = data["runs"][0]
+
+    def entry(**outcomes):
+        return json.dumps(dict(data, runs=[dict(run, outcomes=outcomes)])).encode()
+
+    shared = entry(csv_header="skipped", category_filter="failed")
+    return archive(
+        ("private/two.json", shared), ("copy.json", shared),
+        ("single.json", entry(category_filter="passed")),
+        ("wrong.json", json.dumps(dict(data, runs=[dict(
+            run, head_sha="a" * 40, outcomes={"csv_header": "passed"},
+        )])).encode()), ("unknown.xml", b"<bad>"),
+    )
+
+
+def test_worksheet_zip_maps_one_parse_to_all_selected_checks_and_keeps_disagreements(
+    tmp_path, capsys, monkeypatch,
+):
+    from scopeproof_core.importers import ci_artifact
+    from tests.verification.test_worksheet_ci import offline_zip
+
+    book, pair, _ = offline_zip()
+    _, files = offline_inputs()
+    candidate = triage_reports(files[-1])
+    paths = tmp_path / "checks.zip", tmp_path / "pair.json", tmp_path / "private.zip"
+    for path, raw in zip(paths, (book, pair, candidate), strict=True):
+        path.write_bytes(raw)
+    parse = ci_artifact.parse_ci_attempt
+    seen = []
+
+    def counted(payload):
+        seen.append(payload)
+        return parse(payload)
+
+    monkeypatch.setattr(ci_artifact, "parse_ci_attempt", counted)
+    args = [
+        "worksheet-ci", str(paths[0]), "--reviewer", "QA", "--manifest", str(paths[1]),
+        "--candidate-zip", str(paths[2]),
+    ]
+    assert main([*args, "--sheet-number", "1"]) == 0
+    output = capsys.readouterr().out
+    assert len(seen) == 5 and all(s not in output for s in (
+        ".json", "https:", "category_filter", "csv_header", "private", "QA", "AC-02",
+    ))
+    result = json.loads(output)
+    assert result["manifest_sha256"] == [sha256(data).hexdigest() for data in files]
+    assert result["archive_sha256"] == sha256(candidate).hexdigest()
+    assert result["members"][1]["same_bytes_as"] == 1
+    assert result["members"][3]["context"] == "Other commit"
+    assert result["members"][-1]["context"] == "Unsupported report"
+    a, b = result["checks"]
+    assert a["criterion_id"] == "AC-01" and b["criterion_id"] == "AC-03"
+    assert a["current"]["members"] == [1, 2, 3] and a["current"]["conflicts"] == [1]
+    assert a["current"]["opposes_original"] == a["previous"]["opposes_original"] == [1]
+    assert b["current"]["members"] == [1, 2] and b["previous"]["skipped_only"] == [1]
+    assert b["current"]["missing"] == [] and not b["current"]["conflicts"]
+    for invalid in (args, [*args, "--sheet-number", "2"], [*args, "--reviewer", "Other"]):
+        with pytest.raises(SystemExit):
+            main(invalid)
+        assert not capsys.readouterr().out
+    paths[2].write_bytes(archive(("good.json", files[0]), ("../bad.xml", b"<bad>")))
+    with pytest.raises(SystemExit):
+        main([*args, "--sheet-number", "1"])
+    assert not capsys.readouterr().out and paths[0].read_bytes() == book
+
+
+def test_single_worksheet_distinguishes_missing_mapping_from_absent_tests(tmp_path, capsys):
+    from scopeproof_core.verification.worksheet_ci import WorksheetScan
+
+    worksheet, files = offline_inputs()
+    current = json.loads(files[-1])
+    current["expected_tests"] = {"AC-01": ["missing", "category_filter"]}
+    current["runs"] = current["runs"][:1]
+    raw = json.dumps(current).encode()
+    sheet = dict(json.loads(worksheet), planned_ci=[sha256(raw).hexdigest()])
+    artifact = tmp_path / "report.zip"
+    manifest = tmp_path / "current.json"
+    path = tmp_path / "sheet.json"
+    path.write_text(json.dumps(sheet))
+    manifest.write_bytes(raw)
+    artifact.write_bytes(triage_reports(files[-1]))
+    assert main([
+        "worksheet-ci", str(path), "--reviewer", "QA", "--manifest", str(manifest),
+        "--candidate-zip", str(artifact),
+    ]) == 0
+    scan = WorksheetScan.model_validate_json(capsys.readouterr().out)
+    a, b = scan.checks
+    assert a.previous is None and a.current.missing == (1,) and a.current.conflicts == (2,)
+    assert a.current.different_mapping_members == (1, 2, 3)
+    assert not b.current.mapped and not b.current.members and not b.current.missing
+
+
+def test_find_candidates_preserves_current_conflicts_and_hides_private_members(tmp_path, capsys):
+    worksheet, files = offline_inputs()
+    sheet = tmp_path / "checks.json"
+    sheet.write_bytes(worksheet)
+    args = ["worksheet-ci", str(sheet), "--reviewer", "QA", "--criterion", "AC-01"]
+    for i, raw in enumerate(files):
+        path = tmp_path / str(i)
+        path.write_bytes(raw)
+        args.extend(["--manifest", str(path)])
+    assert main(args) == 0
+    original = json.loads(capsys.readouterr().out)
+    candidate = tmp_path / "candidate.zip"
+    candidate.write_bytes(candidates(files[-1]))
+    args.extend(["--candidate-zip", str(candidate)])
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    assert all(t not in raw for t in ("private", "category_filter", "github.com", ".json"))
+    view = json.loads(raw)
+    lookup = view.pop("candidates")
+    assert view == original
+    assert lookup["current_conflicts"] == [1] and lookup["previous_conflicts"] == [1]
+    skip, passed, other, failed, invalid, duplicate = lookup["reports"]
+    assert skip["current"]["skipped"] == [1] and passed["current"]["passed"] == [1]
+    assert failed["previous"]["failed"] == [1]
+    assert other["context"] == "Other commit" and other["current"] is None
+    assert invalid["context"] == "Unsupported report" and invalid["previous"] is None
+    assert duplicate["same_bytes_as"] == 2
+    candidate.write_bytes(archive(("good.json", files[0]), ("../escape.xml", b"bad")))
+    with pytest.raises(SystemExit):
+        main(args)
+    assert not capsys.readouterr().out and sheet.read_bytes() == worksheet
+
+
+def test_junit_leads_follow_an_exact_test_only_in_the_previous_mapping():
+    from scopeproof_core.importers.ci_attempt import parse_ci_attempt
+    from scopeproof_core.verification.session import read_sheet
+    from scopeproof_core.verification.worksheet_ci import inspect_worksheet_ci
+
+    xml = b'<testsuite name="x"><testcase name="same"><skipped/></testcase></testsuite>'
+    different = xml.replace(b'name="x"', b'name="other"')
+    _, files = offline_inputs()
+    earlier = json.loads(files[0])
+    test = next(iter(parse_ci_attempt(xml).outcomes))
+    earlier["expected_tests"]["AC-01"].insert(0, test)
+    earlier["runs"][1]["outcomes"][test] = "failed"
+    files[0] = json.dumps(earlier).encode()
+    worksheet = read_sheet(offline_inputs()[0]).model_copy(update={
+        "planned_ci": tuple(sha256(f).hexdigest() for f in files),
+    })
+    lookup = inspect_worksheet_ci(
+        worksheet, "AC-01", files, candidate_zip=archive(("a.xml", xml), ("b.xml", different)),
+    ).candidates
+    match, other = lookup.reports
+    assert match.context == "Unverified JUnit" and match.previous.skipped == (1,)
+    assert not match.current.skipped and not other.previous.skipped
+    assert "testcase" not in lookup.model_dump_json(exclude_none=True)

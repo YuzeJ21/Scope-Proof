@@ -26,10 +26,11 @@ from scopeproof_core.storage.json_store import JsonReviewStore
 
 @dataclass(frozen=True)
 class DefinitionBaseline:
-    """Ephemeral view of an explicit comparison. Only retained history has decisions."""
+    """Ephemeral labels from the exact earlier analysis. Never part of criteria exports."""
 
     diff: RecordedCriteriaDiff
     historical_decisions: dict[str, HumanDecision] | None = None
+    saved_fingerprint: str | None = None
 
 
 def clear_criteria_comparison() -> None:

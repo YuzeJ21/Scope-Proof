@@ -6,13 +6,19 @@ import re
 import stat
 import struct
 import zlib
+from collections.abc import Iterator
 from hashlib import sha256
 from io import BytesIO
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from scopeproof_core.importers.ci_attempt import parse_ci_attempt, prepare_junit_report
+from scopeproof_core.importers.ci_attempt import (
+    ParsedCIAttempt,
+    looks_like_junit,
+    parse_ci_attempt,
+    prepare_junit_report,
+)
 from scopeproof_core.reviews.ci_status import MAX_CI_STATUS_BYTES
 from scopeproof_core.schemas.strict_json import require_unique_json_fields
 
@@ -36,6 +42,13 @@ class CIArtifactPreview(BaseModel):
     archive_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     members: tuple[str, ...] = Field(min_length=1, max_length=_MAX_ENTRIES)
     original_xml_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    report_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def one_file_digest(self) -> CIArtifactPreview:
+        if self.original_xml_sha256 and self.report_sha256:
+            raise ValueError("Choose either the original XML or the report SHA-256.")
+        return self
 
 
 def _directory(payload: bytes) -> tuple[int, int]:
@@ -206,14 +219,23 @@ def normalize_original_xml_sha256(value: str) -> str:
     return value.lower()
 
 
+def normalize_report_sha256(value: str) -> str:
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", value):
+        raise ValueError("Supply the 64 hexadecimal characters of the report SHA-256.")
+    return value.lower()
+
+
 def inspect_ci_artifact(
     payload: bytes, *, expected_original_xml_sha256: str | None = None,
+    expected_report_sha256: str | None = None,
 ) -> CIArtifactPreview:
     """Validate all members before narrowing candidates. No report is selected or parsed."""
     reports = _reports(payload)
     members = tuple(reports)
-    digest = None
+    digest = report = None
     if expected_original_xml_sha256 is not None:
+        if expected_report_sha256 is not None:
+            raise ValueError("Choose either the original XML or the report SHA-256.")
         digest = normalize_original_xml_sha256(expected_original_xml_sha256)
         members = tuple(
             name for name, raw in reports.items()
@@ -221,9 +243,36 @@ def inspect_ci_artifact(
         )
         if not members:
             raise ValueError("No XML member matches the original XML SHA-256. Check the download.")
+    elif expected_report_sha256 is not None:
+        report = normalize_report_sha256(expected_report_sha256)
+        members = tuple(
+            name for name, raw in reports.items()
+            if sha256(raw).hexdigest() == report
+            and looks_like_junit(raw) == name.lower().endswith(".xml")
+        )
+        if not members:
+            raise ValueError(
+                "No member matches the report SHA-256. Check the ZIP and file extensions. "
+                "For a prepared report, use the original XML hash or rebuild from the original."
+            )
     return CIArtifactPreview(
-        members=members, archive_sha256=sha256(payload).hexdigest(), original_xml_sha256=digest,
+        members=members, archive_sha256=sha256(payload).hexdigest(),
+        original_xml_sha256=digest, report_sha256=report,
     )
+
+
+def iter_ci_reports(payload: bytes) -> Iterator[tuple[str, ParsedCIAttempt | None]]:
+    """Validate the entire ZIP first. Invalid reports cannot supply even partial results."""
+    for name, raw in _reports(payload).items():
+        try:
+            preview = parse_ci_attempt(raw)
+        except ValueError:
+            yield name, None
+            continue
+        if (preview.format == "junit") != name.lower().endswith(".xml"):
+            yield name, None
+        else:
+            yield name, preview
 
 
 def _selected_member(payload: bytes, member: str) -> bytes:

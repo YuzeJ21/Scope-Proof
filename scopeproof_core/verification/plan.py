@@ -633,7 +633,9 @@ def current_decision_cautions(bundle: ReviewBundle) -> dict[str, tuple[str, ...]
     return {cid: tuple(lines) for cid, lines in checks.items()}
 
 
-def _saved_junit_checks(bundle: ReviewBundle) -> dict[str, list[str]]:
+def saved_junit_checks(
+    bundle: ReviewBundle, *, include_passes: bool = False,
+) -> dict[str, list[str]]:
     """Cite only effective case links. Keep a bounded lead for each report and requirement."""
     checks: dict[str, list[str]] = defaultdict(list)
     for row in active_junit_results(bundle):
@@ -641,9 +643,10 @@ def _saved_junit_checks(bundle: ReviewBundle) -> dict[str, list[str]]:
             continue
         if report_check := row.report_check:
             checks[row.criterion_id].append(report_check)
-        if row.first_issue:
+        if row.first_issue or include_passes:
+            example = f" · {row.first_issue}" if row.first_issue else ""
             checks[row.criterion_id].append(
-                f"Saved JUnit · {row.import_id} · {row.first_issue} · "
+                f"Saved JUnit · {row.import_id}{example} · "
                 f"Failures {row.failures} · Errors {row.errors} · "
                 f"Skipped {row.skipped} · Passed {row.passed}"
             )
@@ -751,7 +754,7 @@ def verification_plans(
     selected: dict[str, list[CheckLead]] = {}
     for reference in active_references(bundle):
         selected.setdefault(reference.criterion_id, []).append(CheckLead.from_source(reference))
-    saved_junit = _saved_junit_checks(bundle)
+    saved_junit = saved_junit_checks(bundle)
     plans = {}
     for criterion in bundle.criteria:
         cid = criterion.criterion_id

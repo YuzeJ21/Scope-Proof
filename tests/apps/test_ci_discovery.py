@@ -28,6 +28,340 @@ def _actions_panel():
     render_ci_discovery(bundle, widget_suffix="test")
 
 
+def _missing_attempt_panel():
+    from apps.web.ci_resume import render_manifest_rerun
+    from tests.github.test_actions_discovery import public_review
+    from tests.junit_audit_fixture import junit_audit_state
+
+    bundle = junit_audit_state().bundle.model_copy(update={
+        "review": public_review(), "junit_evidence_imports": [],
+    })
+    render_manifest_rerun(
+        bundle, widget_suffix="test", prepare_download=lambda x: x, review_saved=True,
+    )
+
+
+def _gap_manifest():
+    from scopeproof_core.reviews.ci_status import CIStatusManifest, CIStatusRun
+    from scopeproof_core.schemas.models import normalized_criteria_sha256
+    from tests.junit_audit_fixture import junit_audit_state
+
+    review = public_review()
+    return CIStatusManifest(
+        schema_version="criterion-ci-status-v1", repository=review.repository,
+        pr_number=review.pr_number,
+        criteria_sha256=normalized_criteria_sha256(junit_audit_state().bundle.criteria),
+        expected_tests={"AC-01": ["export"]},
+        runs=[CIStatusRun(
+            run_id=f"report-{n}", head_sha=review.head_sha, outcomes={"export": "passed"},
+            source_url=f"https://github.com/sample/project/actions/runs/77/attempts/{n}",
+        ) for n in (1, 4)],
+    ).model_dump_json().encode()
+
+
+def _open_gap():
+    app = AppTest.from_function(_missing_attempt_panel).run()
+    app.file_uploader[0].set_value(("saved.json", _gap_manifest(), "application/json")).run()
+    choice, = [c for c in app.checkbox if c.label.startswith("Fill a missing")]
+    choice.check().run()
+    assert not app.exception
+    return app
+
+
+def _lookup_inputs(*rows, pr=PR):
+    from scopeproof_core.reviews.ci_status import load_ci_status_manifest
+    from tests.junit_audit_fixture import junit_audit_state
+
+    bundle = junit_audit_state().bundle.model_copy(update={"review": public_review()})
+    saved = load_ci_status_manifest(_gap_manifest())
+    preview = discover_runs(bundle.review, transport=api(
+        ("/pulls/44", pr), ("/actions/runs", {"total_count": 35, "workflow_runs": list(rows)}),
+        ("/pulls/44", pr),
+    ))
+    return bundle, saved, preview
+
+
+def _open_first_attempt():
+    from scopeproof_core.reviews.ci_status import load_ci_status_manifest
+
+    saved = load_ci_status_manifest(_gap_manifest())
+    saved.runs.pop()
+    app = AppTest.from_function(_missing_attempt_panel).run()
+    payload = saved.model_dump_json().encode()
+    app.file_uploader[0].set_value(("saved.json", payload, "application/json")).run()
+    assert not app.exception and not any(c.label.startswith("Fill a missing") for c in app.checkbox)
+    return app
+
+
+def test_find_candidate_reports_before_selecting_an_attempt():
+    import json
+
+    from tests.importers.test_ci_artifact import archive
+
+    data = json.loads(_gap_manifest())
+    original = data["runs"][0]
+    candidate = dict(
+        original, run_id="second", source_url=original["source_url"][:-1] + "2",
+        outcomes={"export": "failed"},
+    )
+    other = dict(candidate, outcomes={"export_only": "passed"})
+    payload = archive(
+        ("other.json", json.dumps(dict(
+            data, runs=[other], expected_tests={"AC-01": ["export_only"]},
+        )).encode()),
+        ("match.json", json.dumps(dict(data, runs=[candidate])).encode()),
+    )
+    app = _open_gap()
+    field = next(u for u in app.file_uploader if u.label == "Missing attempt results")
+    field.set_value(("reports.zip", payload, "application/zip")).run()
+    next(t for t in app.toggle if t.label == "Find mapped tests in missing attempt ZIP").set_value(
+        True
+    ).run()
+    assert not app.exception
+    frame, = [d.value for d in app.dataframe if "ZIP report" in d.value]
+    assert frame["ZIP report"].tolist() == ["other.json", "match.json"]
+    assert frame["Current failures"].tolist() == ["", "1"]
+    choice = next(s for s in app.selectbox if s.label == "Missing attempt report in ZIP")
+    assert choice.value is None and not any(c.label.startswith("I confirm") for c in app.checkbox)
+    choice.select("match.json").run()
+    assert not app.exception and not app.get("download_button")
+    assert not any(c.value for c in app.checkbox if c.label.startswith("I confirm"))
+
+
+def test_parallel_recovery_targets_the_selected_saved_attempt():
+    from scopeproof_core.reviews.ci_status import load_ci_status_manifest
+
+    _, _, listing = _lookup_inputs(dict(RUN, run_attempt=4))
+    saved = load_ci_status_manifest(_gap_manifest())
+    from tests.github.test_actions_discovery import attempt_jobs
+
+    for job, run in zip((41, 47), saved.runs, strict=True):
+        run.source_url += f"/job/{job}"
+    app = AppTest.from_function(_missing_attempt_panel).run()
+    payload = saved.model_dump_json().encode()
+    app.file_uploader[0].set_value(("saved.json", payload, "application/json")).run()
+    next(c for c in app.checkbox if c.label.startswith("Add parallel jobs")).check().run()
+    with patch("apps.web.ci_discovery.discover_runs", return_value=listing) as discover:
+        discover.assert_not_called()
+        next(b for b in app.button if b.label == "Refresh GitHub runs").click().run()
+        label = "Inspect attempt for parallel jobs · Run 77 · Attempt 1"
+        assert any(b.label == label for b in app.button)
+        assert not any(b.label.startswith(("Inspect later", "Inspect missing")) for b in app.button)
+        inspected = attempt_jobs(number=1)
+        with (
+            patch("apps.web.ci_discovery.inspect_attempt", return_value=inspected.model_copy(
+                update={"jobs": None, "jobs_checked_at": None},
+            )),
+            patch("apps.web.ci_discovery.inspect_jobs", return_value=inspected),
+        ):
+            next(b for b in app.button if b.label == label).click().run()
+            next(b for b in app.button if b.label == "Check jobs for this attempt").click().run()
+            frame, = [d.value for d in app.dataframe if "GitHub job" in d.value]
+            assert frame["Saved report"].tolist() == [
+                "Row 1", "No numbered job citation", "No numbered job citation",
+            ]
+            xml = b'<testsuite name="ci"><testcase name="export"/></testsuite>'
+            upload = next(u for u in app.file_uploader if u.label == "Parallel job results")
+            upload.set_value(("results.xml", xml, "application/xml")).run()
+            choices = next(b for b in app.selectbox if b.label == "Job for parallel job results")
+            assert choices.options == ["42 · Mac"]
+        assert not any(c.label.startswith("I confirm") for c in app.checkbox)
+        assert not app.exception
+
+
+def test_identify_later_attempts_on_a_contiguous_saved_run_without_claiming_results():
+    from scopeproof_core.github.discovery import lookup_cited_run
+
+    _, _, listing = _lookup_inputs(dict(RUN, id=99, run_attempt=8))
+    calls = []
+    transport = api(
+        ("/pulls/44", PR), ("/actions/runs/77", dict(RUN, run_attempt=4)), ("/pulls/44", PR),
+        ("/pulls/44", PR), ("/actions/runs/77/attempts/2", RUN),
+        ("/actions/runs/77/artifacts", {"total_count": 0, "artifacts": []}),
+        ("/pulls/44", PR), calls=calls,
+    )
+    with (
+        patch("apps.web.ci_discovery.discover_runs", return_value=listing) as refresh,
+        patch("apps.web.ci_discovery.lookup_cited_run",
+              side_effect=lambda *args: lookup_cited_run(*args, transport=transport)),
+        patch("apps.web.ci_discovery.inspect_attempt",
+              side_effect=lambda *args: inspect_attempt(*args, transport=transport)),
+    ):
+        app = _open_first_attempt()
+        refresh.assert_not_called()
+        next(b for b in app.button if b.label == "Refresh GitHub runs").click().run()
+        assert not calls and not any(b.label.startswith("Inspect later") for b in app.button)
+        next(b for b in app.button if b.label == "Look up cited run 77").click().run()
+        assert not app.exception and len(calls) == 3 and not calls[1].query
+        assert any("AC-01" in c.value and "row" in c.value for c in app.caption)
+        assert any("attempts 2 through 4" in t.value for t in app.text)
+        number, = [n for n in app.number_input if n.label.startswith("Later number")]
+        assert number.value == 2 and number.min == 2 and number.max == 4
+        next(b for b in app.button if b.label == "Inspect later attempt 2 · Run 77").click().run()
+        assert not app.exception and len(calls) == 7
+        uploader, = [f for f in app.file_uploader if f.label == "New rerun results"]
+        xml = b'<testsuite name="ci"><testcase name="export"><failure/></testcase></testsuite>'
+        uploader.set_value(("reported.xml", xml, "application/xml")).run()
+        next(b for b in app.button if b.label.startswith("Copy run 77 · attempt 2")).click().run()
+        fields = {t.label: t.value for t in app.text_input}
+        assert fields["New rerun HTTPS attempt URL"].endswith("/77/attempts/2")
+        assert fields["New rerun tested commit"] == ""
+        assert not any(c.label.startswith("I confirm the tested commit") for c in app.checkbox)
+        assert len(calls) == 7 and not app.exception
+
+
+def test_latest_attempt_shortcuts_expire_and_never_cross_run_or_head():
+    _, _, initial = _lookup_inputs(dict(RUN, run_attempt=3))
+    _, _, stale = _lookup_inputs(
+        dict(RUN, head_sha="e" * 40), dict(RUN, id=99, run_attempt=8),
+    )
+    _, _, unchanged = _lookup_inputs(dict(RUN, run_attempt=1))
+    with (
+        patch("apps.web.ci_discovery.discover_runs", side_effect=[initial, stale, unchanged]),
+        patch("apps.web.ci_discovery.inspect_attempt") as inspect,
+    ):
+        app = _open_first_attempt()
+        for label in ["Inspect later attempt 2 · Run 77", None, None]:
+            next(b for b in app.button if b.label == "Refresh GitHub runs").click().run()
+            assert not app.exception
+            later = [b.label for b in app.button if b.label.startswith("Inspect later")]
+            assert later == ([label] if label else [])
+            assert not any(b.label.startswith("Look up cited run") for b in app.button)
+        inspect.assert_not_called()
+
+
+def test_cited_run_missing_from_the_page_can_be_checked_before_attempt_inspection():
+    from scopeproof_core.github.discovery import lookup_cited_run
+
+    _, _, listing = _lookup_inputs(dict(RUN, id=99, pull_requests=[]))
+    calls = []
+    transport = api(
+        ("/pulls/44", PR), ("/actions/runs/77", dict(RUN, run_attempt=4)), ("/pulls/44", PR),
+        ("/pulls/44", PR), ("/actions/runs/77/attempts/2", RUN),
+        ("/actions/runs/77/artifacts", {"total_count": 0, "artifacts": []}),
+        ("/pulls/44", PR), calls=calls,
+    )
+    with (
+        patch("apps.web.ci_discovery.discover_runs", return_value=listing),
+        patch("apps.web.ci_discovery.lookup_cited_run",
+              side_effect=lambda *args: lookup_cited_run(*args, transport=transport)),
+        patch("apps.web.ci_discovery.inspect_attempt",
+              side_effect=lambda *args: inspect_attempt(*args, transport=transport)),
+    ):
+        app = _open_gap()
+        next(b for b in app.button if b.label == "Refresh GitHub runs").click().run()
+        assert not calls
+        next(b for b in app.button if b.label == "Look up cited run 77").click().run()
+        assert not app.exception and len(calls) == 3 and not calls[1].query
+        assert any("AC-01" in c.value for c in app.caption)
+        assert not any(b.label.startswith("Copy run") for b in app.button)
+        next(b for b in app.button if b.label == "Inspect missing attempt 2 · Run 77").click().run()
+        assert not app.exception and len(calls) == 7
+        assert any("Run 77 · attempt 2" in t.value for t in app.text)
+        assert not any(c.label.startswith("I confirm the tested commit") for c in app.checkbox)
+        next(b for b in app.button if b.label == "Refresh GitHub runs").click().run()
+        assert not any("Run 77 · attempt 2" in t.value for t in app.text)
+        assert len(calls) == 7
+
+
+def test_cited_lookup_never_retries_excluded_ids_or_sends_unmatched_manifest_data():
+    from scopeproof_core.github.discovery import lookup_cited_run
+
+    bundle, saved, listing = _lookup_inputs(dict(RUN, pull_requests=[]))
+    _, _, other = _lookup_inputs()
+    for manifest, page, key in (
+        (saved, listing, "77"), (saved, other, "78"), (saved, other, "77/attempts/1"),
+        (saved.model_copy(update={"criteria_sha256": "a" * 64}), other, "77"),
+    ):
+        with pytest.raises(ValueError):
+            lookup_cited_run(bundle, manifest, page, key, transport=api())
+
+
+def test_cited_lookup_rechecks_revision_identity_and_saved_attempt_floor():
+    from scopeproof_core.github.client import GitHubIngestionError
+    from scopeproof_core.github.discovery import (
+        ChangedPullRequest,
+        RepositoryIdentityConflict,
+        lookup_cited_run,
+    )
+    from tests.github.test_actions_discovery import _fork_pr
+
+    bundle, saved, page = _lookup_inputs(pr=_fork_pr())
+    valid = dict(RUN, run_attempt=4)
+    for bad in (
+        RUN, dict(valid, id=78), dict(valid, head_sha="e" * 40),
+        dict(valid, pull_requests=[{"number": 44, "base": {"sha": "e" * 40}}]),
+    ):
+        with pytest.raises(GitHubIngestionError):
+            lookup_cited_run(bundle, saved, page, "77", transport=api(
+                ("/pulls/44", PR), ("/actions/runs/77", bad), ("/pulls/44", PR),
+            ))
+    with pytest.raises(RepositoryIdentityConflict):
+        lookup_cited_run(bundle, saved, page, "77", transport=api(("/pulls/44", _fork_pr(999))))
+    with pytest.raises(ChangedPullRequest):
+        lookup_cited_run(bundle, saved, page, "77", transport=api(
+            ("/pulls/44", PR), ("/actions/runs/77", valid),
+            ("/pulls/44", dict(PR, head={"sha": "d" * 40})),
+        ))
+
+
+def test_recover_a_missing_attempt_from_the_saved_manifest_without_copying_a_commit():
+    runs = discover_runs(public_review(), transport=public_api(
+        "/actions/runs", {"total_count": 1, "workflow_runs": [dict(RUN, run_attempt=4)]},
+    ))
+    selected = inspect_attempt(public_review(), runs.runs[0], 3, transport=api(
+        ("/pulls/44", PR), ("/actions/runs/77/attempts/3", dict(RUN, run_attempt=3)),
+        ("/actions/runs/77/artifacts", httpx.Response(403)), ("/pulls/44", PR),
+    ))
+    with (
+        patch("apps.web.ci_discovery.discover_runs", return_value=runs) as read,
+        patch("apps.web.ci_discovery.inspect_attempt", return_value=selected) as inspect,
+    ):
+        app = _open_gap()
+        read.assert_not_called()
+        next(b for b in app.button if b.label == "Refresh GitHub runs").click().run()
+        assert not app.exception
+        number, = [n for n in app.number_input if n.label.startswith("Missing number")]
+        assert number.value == 2 and number.min == 2 and number.max == 3
+        number.set_value(3).run()
+        inspect.assert_not_called()
+        next(b for b in app.button if b.label == "Inspect missing attempt 3 · Run 77").click().run()
+        assert not app.exception
+        inspect.assert_called_once()
+        assert inspect.call_args.args[1:] == (runs.runs[0], 3)
+        assert any("Run 77 · attempt 3" in item.value for item in app.text)
+        uploader, = [f for f in app.file_uploader if f.label == "Missing attempt results"]
+        xml = b'<testsuite name="ci"><testcase name="export"><failure/></testcase></testsuite>'
+        uploader.set_value(("reported.xml", xml, "application/xml")).run()
+        next(b for b in app.button if b.label.startswith("Copy run 77 · attempt 3")).click().run()
+        assert not app.exception
+        fields = {t.label: t.value for t in app.text_input}
+        assert fields["Missing attempt run ID"] == "77"
+        assert fields["Missing attempt HTTPS attempt URL"].endswith("/77/attempts/3")
+        assert fields["Missing attempt tested commit"] == ""
+        assert not any(c.label.startswith("I confirm the tested commit") for c in app.checkbox)
+        next(n for n in app.number_input if n.label.startswith("Missing number")).set_value(2).run()
+        assert not any(b.label.startswith("Copy run 77") for b in app.button)
+        assert inspect.call_count == read.call_count == 1
+
+
+def test_missing_attempt_shortcuts_require_a_matching_public_run_history():
+    runs = discover_runs(public_review(), transport=public_api(
+        "/actions/runs",
+        {"total_count": 2, "workflow_runs": [RUN, dict(RUN, id=99, run_attempt=5)]},
+    ))
+    with (
+        patch("apps.web.ci_discovery.discover_runs", return_value=runs),
+        patch("apps.web.ci_discovery.inspect_attempt") as inspect,
+    ):
+        app = _open_gap()
+        next(b for b in app.button if b.label == "Refresh GitHub runs").click().run()
+        assert not app.exception
+        assert any("Run 77" in c.value and "saved attempt 4" in c.value for c in app.warning)
+        assert not any(b.label.startswith("Inspect missing") for b in app.button)
+        inspect.assert_not_called()
+
+
 def _issue_panel():
     import streamlit as st
 
@@ -375,6 +709,96 @@ def _actions_with_results():
 def _initial_field(app, label):
     field, = [field for field in app.text_input if field.label == f"Initial {label}"]
     return field
+
+
+def test_import_can_cite_a_later_job_but_cannot_claim_skips_from_either_page():
+    from scopeproof_core.github.discovery import inspect_jobs
+    from tests.github.test_actions_discovery import (
+        _inspect_artifacts,
+        matrix_attempt,
+        next_matrix_page,
+    )
+
+    _, _, listing = _lookup_inputs(RUN)
+    first = matrix_attempt()
+    calls = []
+
+    def pages(review, preview):
+        if preview.jobs is None:
+            return first
+        return inspect_jobs(review, preview, transport=next_matrix_page(calls=calls))
+
+    with (
+        patch("apps.web.ci_discovery.discover_runs", return_value=listing),
+        patch("apps.web.ci_discovery.inspect_attempt", return_value=_inspect_artifacts()),
+        patch("apps.web.ci_discovery.inspect_jobs", side_effect=pages),
+    ):
+        app = AppTest.from_function(_actions_with_results).run()
+        app.button[0].click().run()
+        app.selectbox[0].select(77).run()
+        app.button[1].click().run()
+        next(b for b in app.button if b.label == "Check jobs for this attempt").click().run()
+        assert not calls
+        next(b for b in app.button if b.label == "Check next 20 jobs").click().run()
+        assert len(calls) == 4 and not app.exception
+        assert not any("Check next" in b.label for b in app.button)
+        xml = b'<testsuite name="ci"><testcase name="export"/></testsuite>'
+        app.file_uploader[0].set_value(("results.xml", xml, "application/xml")).run()
+        choice = next(box for box in app.selectbox if box.label == "Job for initial results")
+        assert choice.options == [f"{i} · Linux" for i in range(2, 22)]
+        choice.select("21 · Linux").run()
+        next(b for b in app.button if "Copy run 77 · attempt 2 · job 21" in b.label).click().run()
+        assert _initial_field(app, "tested commit").value == ""
+        picker = next(p for p in app.multiselect if p.label.startswith("Tests for AC-01"))
+        picker.set_value(picker.options[:1]).run()
+        _initial_field(app, "tested commit").set_value(public_review().head_sha)
+        url = "https://github.com/sample/project/actions/runs/77/attempts/2/job/"
+        for skipped in ("1", "22"):
+            _initial_field(app, "HTTPS attempt URL").set_value(url + skipped).run()
+            assert any("skipped" in e.value for e in app.error)
+            assert not any(c.label.startswith("I confirm the tested") for c in app.checkbox)
+        assert len(calls) == 4
+
+
+def test_job_listing_can_supply_a_link_but_never_execution_or_a_checkout():
+    from tests.github.test_actions_discovery import _inspect_artifacts, attempt_jobs
+
+    _, _, listing = _lookup_inputs(RUN)
+    with (
+        patch("apps.web.ci_discovery.discover_runs", return_value=listing),
+        patch("apps.web.ci_discovery.inspect_attempt", return_value=_inspect_artifacts()),
+        patch("apps.web.ci_discovery.inspect_jobs", return_value=attempt_jobs()) as jobs,
+    ):
+        app = AppTest.from_function(_actions_with_results).run()
+        app.button[0].click().run()
+        app.selectbox[0].select(77).run()
+        app.button[1].click().run()
+        jobs.assert_not_called()
+        next(b for b in app.button if b.label == "Check jobs for this attempt").click().run()
+        jobs.assert_called_once()
+        assert not app.exception and not app.get("download_button")
+        assert any("3 of 38" in c.value for c in app.caption)
+        xml = b'<testsuite name="ci"><testcase name="export"/></testsuite>'
+        app.file_uploader[0].set_value(("results.xml", xml, "application/xml")).run()
+        _initial_field(app, "tested commit").set_value(public_review().head_sha).run()
+        choice = next(box for box in app.selectbox if box.label == "Job for initial results")
+        assert choice.options == ["41 · Linux", "42 · Mac"]
+        choice.select("42 · Mac").run()
+        next(b for b in app.button if "Copy run 77 · attempt 2 · job 42" in b.label).click().run()
+        assert not app.exception
+        url = "https://github.com/sample/project/actions/runs/77/attempts/2/job/"
+        assert _initial_field(app, "HTTPS attempt URL").value == url + "42"
+        assert _initial_field(app, "tested commit").value == ""
+        picker = next(p for p in app.multiselect if p.label.startswith("Tests for AC-01"))
+        picker.set_value(picker.options[:1]).run()
+        _initial_field(app, "tested commit").set_value(public_review().head_sha)
+        _initial_field(app, "HTTPS attempt URL").set_value(url + "43").run()
+        assert any("skipped" in e.value for e in app.error)
+        assert not any(c.label.startswith("I confirm the tested") for c in app.checkbox)
+        _initial_field(app, "HTTPS attempt URL").set_value(url + "42").run()
+        confirm = next(c for c in app.checkbox if c.label.startswith("I confirm the tested"))
+        assert not app.exception and not confirm.value and not app.get("download_button")
+        assert not app.error
 
 
 def test_copy_inspected_attempt_only_on_request_and_always_recheck_tested_commit():
@@ -813,6 +1237,44 @@ def test_report_only_artifact_name_disagrees_with_inspected_attempt_without_assi
             assert app.number_input[1].value is None
 
 
+def test_search_loaded_artifact_pages_with_local_digest_filters():
+    from tests.github.test_actions_discovery import artifact_matrix, later_artifacts
+
+    runs = discover_runs(public_review(), transport=public_api(
+        "/actions/runs", {"total_count": 1, "workflow_runs": [RUN]},
+    ))
+    calls = []
+
+    def load(review, prior):
+        from scopeproof_core.github.discovery import inspect_more_artifacts
+
+        return inspect_more_artifacts(review, prior, transport=later_artifacts(calls=calls))
+
+    with (
+        patch("apps.web.ci_discovery.discover_runs", return_value=runs),
+        patch("apps.web.ci_discovery.inspect_attempt", return_value=artifact_matrix()),
+        patch("apps.web.ci_discovery.inspect_more_artifacts", side_effect=load),
+    ):
+        app = AppTest.from_function(_actions_panel).run()
+        app.button[0].click().run()
+        app.selectbox[0].select(77).run()
+        app.button[1].click().run()
+        assert not calls
+        next(b for b in app.button if b.label == "Check next 20 artifacts").click().run()
+        assert not app.exception and len(calls) == 4
+        assert not any(b.label == "Check next 20 artifacts" for b in app.button)
+        field = next(t for t in app.text_input if t.label == "Find a loaded artifact")
+        field.set_value("sha256:" + "e" * 64).run()
+        frame, = [d.value for d in app.dataframe if "Artifact ID" in d.value]
+        assert frame["Artifact ID"].tolist() == ["#21"]
+        assert frame["Name hint"].tolist() == ["Selected attempt · 2"]
+        app.text_input(key=field.key).set_value("#22").run()
+        frame, = [d.value for d in app.dataframe if "Artifact ID" in d.value]
+        assert frame["ZIP size check"].tolist() == ["Expired"]
+        assert len(calls) == 4 and not app.success
+        assert app.session_state["github_attempt"][1].matching_artifacts("e" * 64)[0].id == 21
+
+
 def test_artifact_list_distinguishes_size_name_and_shared_zip_digests_before_upload():
     from scopeproof_core.importers.ci_artifact import MAX_CI_ARTIFACT_BYTES
     from tests.github.test_actions_discovery import _inspect_artifacts
@@ -858,6 +1320,65 @@ def test_artifact_list_distinguishes_size_name_and_shared_zip_digests_before_upl
         app.number_input[0].set_value(1).run()
         assert not app.dataframe and not any("same ZIP digest" in c.value for c in app.warning)
         inspect.assert_called_once()
+
+
+def test_unusable_zip_listing_offers_a_local_junit_command_with_an_independent_receipt(
+    tmp_path, capsys, monkeypatch,
+):
+    import shlex
+    from hashlib import sha256
+
+    from scopeproof_core.cli import main
+    from scopeproof_core.importers.ci_artifact import (
+        MAX_CI_ARTIFACT_BYTES,
+        JUnitPreparationFingerprints,
+    )
+    from scopeproof_core.importers.ci_attempt import parse_ci_attempt
+    from tests.cli.test_prepare_junit_report import _RAW
+    from tests.github.test_actions_discovery import _inspect_artifacts
+
+    runs = discover_runs(public_review(), transport=public_api(
+        "/actions/runs", {"total_count": 1, "workflow_runs": [RUN]},
+    ))
+    large = {"name": "candidate $(do-not-run)", "size_in_bytes": MAX_CI_ARTIFACT_BYTES + 1}
+    missing = _inspect_artifacts(large, {"size_in_bytes": 0}, {"expired": True})
+    fits = _inspect_artifacts(large, {"size_in_bytes": MAX_CI_ARTIFACT_BYTES})
+    skipped = missing.model_copy(update={
+        "attempt": missing.attempt.model_copy(update={"conclusion": "skipped"}),
+    })
+
+    def commands():
+        assert not app.exception and not app.success
+        return [c.value for c in app.code if c.value.startswith("scopeproof prepare-junit-report")]
+
+    with (
+        patch("apps.web.ci_discovery.discover_runs", return_value=runs),
+        patch("apps.web.ci_discovery.inspect_attempt", side_effect=[missing, fits, skipped]),
+    ):
+        app = AppTest.from_function(_actions_panel).run()
+        app.button[0].click().run()
+        app.selectbox[0].select(77).run()
+        app.button[1].click().run()
+        command, = commands()
+        assert "do-not-run" not in command and "--member" not in command
+        app.button[1].click().run()
+        assert not commands()
+        app.button[1].click().run()
+        assert not commands()
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "raw-junit.xml").write_bytes(_RAW)
+    capsys.readouterr()
+    assert main(shlex.split(command)[1:]) == 0
+    receipt = JUnitPreparationFingerprints.from_receipt(capsys.readouterr().out.encode())
+    prepared = (tmp_path / "results.xml").read_bytes()
+    assert receipt.archive_sha256 is None and receipt.opaque_ids
+    assert receipt.original_xml_sha256 == sha256(_RAW).hexdigest()
+    assert receipt.report_sha256 == sha256(prepared).hexdigest()
+    assert b"private" not in prepared and b"filter" not in prepared
+    assert sorted(parse_ci_attempt(prepared).outcomes.values()) == sorted(
+        parse_ci_attempt(_RAW).outcomes.values()
+    )
 
 
 def test_artifact_preview_explains_size_limits_and_expired_report_recovery():
