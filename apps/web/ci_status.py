@@ -286,6 +286,7 @@ def render_criterion_ci_status(
                 return render_manifest_rerun(
                     bundle, widget_suffix=widget_suffix, prepare_download=prepare_download,
                     review_saved=review_saved, inbox_baseline=restored[-1], inbox_listing=listing,
+                    inbox_report=inspection.recovery,
                 )
         if not restored and st.toggle(
             "Resume from a saved CI comparison file",

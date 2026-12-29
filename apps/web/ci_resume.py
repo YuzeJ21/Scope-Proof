@@ -52,6 +52,7 @@ from scopeproof_core.reviews.ci_status import (
     load_ci_status_manifest,
 )
 from scopeproof_core.schemas.models import ReviewBundle
+from scopeproof_core.storage.ci_queue import SelectedRecovery
 
 
 def _extend_mapping(
@@ -261,6 +262,7 @@ def _append_rerun(
     *, fill_gap: bool, parallel_to: tuple[str, int] | None, links: ReattachedLinks,
     before_note: AbstractContextManager | None = None,
     inspected: RecoveryStart | None = None, inbox_recovery: bool = False,
+    inbox_report: SelectedRecovery | None = None,
 ) -> tuple[CIStatusView | None, CheckedArchives | PendingSources]:
     """Return the confirmed view or a separate source check for the saved baseline."""
     if parallel_to:
@@ -302,7 +304,9 @@ def _append_rerun(
         label = "Missing attempt" if fill_gap else "New rerun"
         if parallel_to:
             label = "Parallel job"
-        choice = read_attempt(label, key + "_new", uploads, archives, bundle)
+        choice = read_attempt(
+            label, key + "_new", uploads, archives, bundle, inbox_report=inbox_report,
+        )
         if choice is None:
             return None, baseline_sources
         selected = [choice]
@@ -376,7 +380,7 @@ def render_manifest_rerun(
     bundle: ReviewBundle, *, widget_suffix: str,
     prepare_download: Callable[[ExportRenderer], Callable[[], str]] | None,
     review_saved: bool, inbox_baseline: bytes | None = None,
-    inbox_listing: RunPreview | None = None,
+    inbox_listing: RunPreview | None = None, inbox_report: SelectedRecovery | None = None,
 ) -> CIStatusView | None:
     """Extend an explicitly supplied baseline without fabricating a previous comparison."""
     key = f"baseline_{widget_suffix}_{bundle.criteria_revision_number}"
@@ -438,16 +442,26 @@ def render_manifest_rerun(
         return view
     gaps = attempt_history_gaps(saved, bundle.review.head_sha)
     baseline_notices = st.container()
-    fill_gap = bool(gaps) and st.checkbox(
-        "Fill a missing attempt in this manifest", key=key + "_fill",
-    )
+    if inbox_report:
+        if inbox_baseline is None or inbox_report.baseline_sha256 != digest:
+            st.error("Reopen this report with the original inbox files.")
+            return None
+        lead = inbox_report.lead
+        fill_gap = lead.kind == "Missing attempt"
+        parallel = (lead.run, lead.attempt) if lead.kind == "Parallel job" else None
+        st.text(f"Selected ZIP member {lead.member} · {lead.label()}")
+    else:
+        fill_gap = bool(gaps) and st.checkbox(
+            "Fill a missing attempt in this manifest", key=key + "_fill",
+        )
+        parallel = None if fill_gap else _parallel_target(saved, key)
     if fill_gap:
         key += "_missing"
     result, sources = _append_rerun(
         bundle, saved, payload, key, [(uploaded, payload)], prepare_download, review_saved,
         fill_gap=fill_gap, links=links,
-        parallel_to=None if fill_gap else _parallel_target(saved, key),
-        inbox_recovery=inbox_baseline is not None,
+        parallel_to=parallel, inbox_recovery=inbox_baseline is not None,
+        inbox_report=inbox_report,
     )
     if result is not None or st.session_state.get("ci_note_origin"):
         # A confirmed preview owns the history notices, including any resolved gaps.

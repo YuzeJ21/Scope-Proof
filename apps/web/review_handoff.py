@@ -43,7 +43,7 @@ from scopeproof_core.reviews.ci_shared_sources import SourceUse
 from scopeproof_core.reviews.ci_status import load_ci_status_manifest
 from scopeproof_core.reviews.saved_comparison import SavedComparisonSelection
 from scopeproof_core.schemas.models import ReviewState
-from scopeproof_core.storage.ci_queue import CIQueue, ci_queue
+from scopeproof_core.storage.ci_queue import CIQueue, SelectedRecovery, ci_queue
 from scopeproof_core.storage.discovery import DISCOVERY_PAGE_SIZE
 from scopeproof_core.storage.evidence_reuse import shared_evidence
 from scopeproof_core.storage.json_store import JsonReviewStore
@@ -160,6 +160,7 @@ class CIInspection:
     job_trace: tuple[tuple[str, ...], str] | None = None
     assignment_warnings: tuple[tuple[str, str], ...] = ()
     candidate_notice: tuple[str, str] | None = None
+    recovery: SelectedRecovery | None = field(default=None, repr=False)
 
     @classmethod
     def from_queue(
@@ -909,7 +910,7 @@ def _shared_ci_citations(
 
 
 def _inspect_queue_zip(
-    queue: CIQueue, archive: ReportArchive, files: dict[str, list[bytes]],
+    queue: CIQueue, archive: ReportArchive, payload: bytes, files: dict[str, list[bytes]],
     numbers: dict[str, int], reviewer: str, token: str,
 ) -> InboxTarget | None:
     result = queue.candidate
@@ -973,6 +974,30 @@ def _inspect_queue_zip(
     current = load_ci_status_manifest(files[rid][-1])
     previous = load_ci_status_manifest(files[rid][0]) if len(files[rid]) == 2 else None
     render_candidates(archive.detail(cid, head, current, previous))
+    eligible = {
+        lead.member: f"Member {lead.member} · {lead.label()}" for lead in review.recovery
+        if lead.member in check.current.members
+    }
+    if eligible:
+        chosen = st.selectbox(
+            "Report to prepare from this ZIP", list(eligible), index=None,
+            format_func=eligible.__getitem__, key=f"queue_member_{token}_{index}",
+        )
+        if st.button(
+            "Prepare selected ZIP report", key=f"prepare_member_{token}_{index}_{chosen}",
+            disabled=chosen is None,
+            help="Keep just this report in the session. Review its source and mappings next.",
+        ) and chosen is not None:
+            try:
+                recovery = queue.choose_member(rid, cid, chosen, archive, payload)
+                inspection = CIInspection.from_queue(
+                    queue, rid, reviewer, cid, files[rid],
+                    lookup_id=f"{archive.digest}_{chosen}",
+                )
+            except ValueError as error:
+                st.warning(str(error))
+                return None
+            return InboxTarget(rid, cid, inspection=replace(inspection, recovery=recovery))
     if st.button(
         "Inspect original CI for this ZIP match", key=f"inspect_inbox_zip_{token}_{index}",
         help="Open the original files with a positional reminder. The ZIP stays out of the review.",
@@ -1013,7 +1038,8 @@ def _triage_ci(
             max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20, on_change=detach_ci_inspection,
             help="Optional. Search current and previous mappings, including accepted requirements.",
         )
-        archive = ReportArchive.read(upload.getvalue()) if upload is not None else None
+        payload = upload.getvalue() if upload is not None else None
+        archive = ReportArchive.read(payload) if payload is not None else None
         queue = ci_queue(sources, files, archive=archive)
     except ValueError as error:
         st.warning(str(error))
@@ -1038,8 +1064,8 @@ def _triage_ci(
                     key, cid,
                     inspection=CIInspection.from_queue(queue, key, reviewer, cid, files[key]),
                 )
-    if archive and (
-        request := _inspect_queue_zip(queue, archive, files, numbers, reviewer, token)
+    if archive and payload and (
+        request := _inspect_queue_zip(queue, archive, payload, files, numbers, reviewer, token)
     ):
         return request
     if request := _shared_ci_citations(queue, sources, files, reviewer, f"queue_{token}"):

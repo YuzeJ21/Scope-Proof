@@ -290,7 +290,7 @@ def test_same_job_disagreement_within_one_build_reopens_only_affected_checks():
     assert {i.review_id for i in both.items if warnings in i.reasons} == {"a", "b"}
 
 
-def inbox_candidate():
+def inbox_candidate(kind="Later rerun"):
     from scopeproof_core.importers.ci_attempt import parse_ci_attempt
     from tests.github.test_selected_attempts import accepted_input
     from tests.verification.test_candidate_reports import archive
@@ -306,9 +306,19 @@ def inbox_candidate():
     files["second"] = files["second"].replace(b"runs/77/", b"runs/78/")
     first = json.loads(files["first"])
     job = first["runs"][0]
+    attempt = 2
+    if kind == "Parallel job":
+        job["source_url"] += "/job/911"
+        attempt = 1
+    if kind == "Missing attempt":
+        first["runs"].append(dict(
+            job, run_id="last", source_url=job["source_url"].replace("attempts/1", "attempts/3"),
+        ))
+    files["first"] = json.dumps(first).encode()
+    url = job["source_url"].split("/attempts/")[0]
     failed = dict(
         job, run_id="private-rerun", outcomes={test: "failed"},
-        source_url=job["source_url"].replace("attempts/1", "attempts/2/job/912"),
+        source_url=f"{url}/attempts/{attempt}/job/912",
     )
     rejection = json.dumps(dict(first, runs=[failed])).encode()
     stale = json.dumps(dict(first, runs=[dict(failed, head_sha="f" * 40)])).encode()
@@ -392,3 +402,35 @@ def test_inbox_zip_can_challenge_a_removed_link_only_in_the_previous_mapping():
     assert first.previous.opposes_original == (2,) and not first.current.members
     assert "previous mapping" in row.notice(first) and not row.recovery
     assert "lost_private" not in queue.model_dump_json()
+
+
+def test_inbox_recovery_selects_only_one_eligible_manifest_from_the_searched_zip():
+    from hashlib import sha256
+
+    from scopeproof_core.storage.ci_queue import ci_queue
+    from scopeproof_core.verification.report_candidates import ReportArchive
+
+    states, files, payload = inbox_candidate()
+    archive = ReportArchive.read(payload)
+    queue = ci_queue(states, {k: [f] for k, f in files.items()}, archive=archive)
+    selected = queue.choose_member("first", "AC-01", 1, archive, payload)
+    assert selected.archive_sha256 == sha256(payload).hexdigest()
+    assert selected.baseline_sha256 == sha256(files["first"]).hexdigest()
+    assert selected.report_sha256 == sha256(selected.payload).hexdigest()
+    assert selected.archive_size == len(payload)
+    assert selected.lead.kind == "Later rerun" and selected.lead.attempt == 2
+    assert json.loads(selected.payload)["runs"][0]["run_id"] == "private-rerun"
+    assert "private" not in selected.model_dump_json() + repr(selected)
+    for rid, cid, n, data in (
+        ("second", "AC-01", 1, payload), ("first", "AC-01", 1, payload + b"x"),
+        ("first", "AC-02", 1, payload), ("first", "AC-01", 2, payload),
+        ("first", "AC-01", 3, payload), ("first", "AC-01", 4, payload),
+        ("first", "AC-01", 5, payload), ("first", "AC-01", 0, payload),
+    ):
+        with pytest.raises(ValueError):
+            queue.choose_member(rid, cid, n, archive, data)
+    # The current file by itself could accept the attempt, but doing so would lose history.
+    old = files["first"].replace(b"initial", b"earlier")
+    guarded = ci_queue(states, {"first": [old, files["first"]]}, archive=archive)
+    assert not guarded.candidate.reviews[0].recovery
+    assert guarded.candidate.reviews[0].scan.checks[0].current.opposes_original == (1,)

@@ -43,6 +43,7 @@ from scopeproof_core.github.discovery import AttemptPreview
 from scopeproof_core.importers.ci_artifact import (
     MAX_CI_ARTIFACT_BYTES,
     inspect_ci_artifact,
+    normalize_archive_sha256,
     prepare_junit_with_fingerprints,
     read_ci_artifact_member,
 )
@@ -92,6 +93,7 @@ from scopeproof_core.reviews.ci_status import (
 )
 from scopeproof_core.reviews.junit_suggestions import review_suggestions
 from scopeproof_core.schemas.models import Review, ReviewBundle
+from scopeproof_core.storage.ci_queue import SelectedRecovery
 from scopeproof_core.verification.report_candidates import (
     RecoveryTarget,
     ReportArchive,
@@ -460,9 +462,13 @@ ReportSelection = tuple[SuppliedAttempt | None, ParsedCIAttempt, str]
 def read_attempt(
     label: str, key: str, uploads: list[tuple[BytesIO, bytes]], archives: ArchiveReview,
     bundle: ReviewBundle, *, initial: bool = False, reuse_zip: bytes | None = None,
+    inbox_report: SelectedRecovery | None = None,
 ) -> ReportSelection | None:
     """Keep parsed JUnit tests editable while the reviewer corrects their provenance."""
-    selected = _read_report(label, key, uploads, archives, bundle.review, reuse_zip=reuse_zip)
+    if inbox_report is not None:
+        selected = _selected_report(label, key, uploads, archives, inbox_report)
+    else:
+        selected = _read_report(label, key, uploads, archives, bundle.review, reuse_zip=reuse_zip)
     if selected is None:
         return None
     raw, preview, identity = selected
@@ -610,6 +616,40 @@ def _offer_recovery_reports(
         ):
             # Use the ordinary picker and its full binding, source checks and confirmation.
             st.session_state[selector] = name
+
+
+def _selected_report(
+    label: str, key: str, uploads: list[tuple[BytesIO, bytes]], archives: ArchiveReview,
+    selected: SelectedRecovery,
+) -> ReportSelection:
+    """Recheck the chosen member before the normal binding and confirmation path."""
+    digest = selected.archive_sha256
+    preview = parse_ci_attempt(selected.payload)
+    if (
+        selected.baseline_sha256 != archives.baseline_sha256 or preview.format != "manifest"
+        or preview.artifact_sha256 != selected.report_sha256
+    ):
+        raise ValueError("Reopen this report from the original ZIP and CI files.")
+    panel = st.expander(f"{label} ZIP and report fingerprints")
+    panel.text(f"ZIP SHA-256 · {digest}")
+    panel.text(f"Report SHA-256 · {preview.artifact_sha256}")
+    expected = panel.text_input(
+        f"{label} expected ZIP SHA-256 (optional)", key=f"{key}_expected_zip",
+        on_change=invalidate_note_evidence, max_chars=80,
+        help="Paste the digest from the original artifact record.",
+    ).strip().lower()
+    if expected:
+        if digest != normalize_archive_sha256(expected):
+            raise ValueError("The original ZIP does not match the expected SHA-256.")
+        archives.expected_digests.append((label, expected))
+        st.success(f"{label} ZIP matches the supplied SHA-256.")
+    archives.zip_sizes[digest] = selected.archive_size
+    archives.zip_by_label[label] = digest
+    _show_archive_matches(archives, label, digest, preview.source_url, run_id=preview.run_id)
+    st.text(f"{preview.run_id} · {preview.head_sha}\n{preview.source_url}")
+    uploads.append((BytesIO(selected.payload), selected.payload))
+    identity = sha256(selected.model_dump_json().encode()).hexdigest()
+    return SuppliedAttempt(payload=selected.payload), preview, identity
 
 
 def _read_report(
@@ -1990,7 +2030,9 @@ def confirm_preparation(
         if (
             not inspected and not archives.historical
             and "ci_archive_confirmation" in st.session_state
-            and any(getattr(upload, "name", "").lower().endswith(".zip") for upload, _ in uploads)
+            and (archives.zip_by_label or any(
+                getattr(upload, "name", "").lower().endswith(".zip") for upload, _ in uploads
+            ))
         ):
             st.caption(
                 "GitHub ZIP attribution needs another inspection. Finish or clear your draft "

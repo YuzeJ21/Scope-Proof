@@ -3,10 +3,12 @@
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from scopeproof_core.importers.ci_artifact import MAX_CI_ARTIFACT_BYTES, read_ci_artifact_member
 from scopeproof_core.reporting.ci_comparison import (
     RequirementReview,
     manifest_requirement_reviews,
@@ -19,8 +21,10 @@ from scopeproof_core.reporting.ci_snapshot import (
 )
 from scopeproof_core.reviews.ci_comparison import compare_ci_status
 from scopeproof_core.reviews.ci_note import check_decision_note
+from scopeproof_core.reviews.ci_preparation import append_blocker, manifest_append_blocker
 from scopeproof_core.reviews.ci_shared_sources import ReportSet, SharedCISource, shared_sources
 from scopeproof_core.reviews.ci_status import (
+    MAX_CI_STATUS_BYTES,
     CIStatusManifest,
     CriterionCIStatus,
     load_ci_status_manifest,
@@ -75,6 +79,17 @@ class MemberRecovery(RecoveryLead):
     member: int = Field(ge=1, le=32)
 
 
+class SelectedRecovery(_Entry):
+    """Only the requested report can enter preparation. Never serialize uploaded bytes."""
+
+    lead: MemberRecovery
+    baseline_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    archive_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    archive_size: int = Field(gt=0, le=MAX_CI_ARTIFACT_BYTES)
+    report_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    payload: bytes = Field(min_length=1, max_length=MAX_CI_STATUS_BYTES, exclude=True, repr=False)
+
+
 class ReviewSearch(_Entry):
     review_id: LocalReviewId
     scan: ReportScan
@@ -102,7 +117,7 @@ class ReviewSearch(_Entry):
             f"Candidate ZIP {self.scan.archive_sha256[:12]} · {check.criterion_id} · "
             + ". ".join(parts)
             + ". Unverified leads from the original inbox search. Check the job, checkout and "
-            "mapping separately. No candidate was imported."
+            "mapping separately. The search alone imports nothing."
         )
 
 
@@ -131,6 +146,34 @@ class CIQueue(_Entry):
     without_reports: tuple[LocalReviewId, ...]
     items: tuple[CIFollowUp, ...]
     shared_sources: tuple[SharedCISource, ...] = Field(default=(), exclude_if=lambda v: not v)
+
+    def choose_member(
+        self, rid: str, cid: str, member: int, archive: ReportArchive, payload: bytes,
+    ) -> SelectedRecovery:
+        error = "Choose a current recovery lead from this review and its original ZIP."
+        if (
+            not self.candidate or self.candidate.archive_sha256 != archive.digest
+            or sha256(payload).hexdigest() != archive.digest
+            or type(member) is not int or not 1 <= member <= len(archive.parsed)
+        ):
+            raise ValueError(error)
+        review = next((r for r in self.reviews if r.review_id == rid), None)
+        match = next((r for r in self.candidate.reviews if r.review_id == rid), None)
+        if not review or not match or not any(
+            c.criterion_id == cid and member in c.current.members for c in match.scan.checks
+        ):
+            raise ValueError(error)
+        lead = next((item for item in match.recovery if item.member == member), None)
+        name, parsed = archive.parsed[member - 1]
+        if not lead or not parsed or parsed.format != "manifest":
+            raise ValueError(error)
+        raw = read_ci_artifact_member(payload, name)
+        if sha256(raw).hexdigest() != parsed.artifact_sha256:
+            raise ValueError(error)
+        return SelectedRecovery(
+            lead=lead, baseline_sha256=review.inputs[-1], archive_sha256=archive.digest,
+            archive_size=len(payload), report_sha256=parsed.artifact_sha256, payload=raw,
+        )
 
     def worksheet_options(self) -> dict[str, list[str]]:
         """Keep the priority order and exclude decisions requiring inspection only."""
@@ -182,6 +225,7 @@ class _Inspection:
     previous: CIStatusManifest | None
     rows: tuple[RequirementReview, ...]
     conflicts: set[str]
+    can_extend: bool
 
 
 def _inspect(state: ReviewState, files: Sequence[bytes]) -> _Inspection:
@@ -200,6 +244,7 @@ def _inspect(state: ReviewState, files: Sequence[bytes]) -> _Inspection:
         inputs = (comparison.previous_sha256, comparison.current_sha256)
         if inputs[0] == inputs[1]:
             raise ValueError
+        can_extend = not append_blocker(comparison)
         rows = requirement_reviews(comparison)
         conflicts = {
             cid for item in comparison.conflicting_observations() for cid in item.criterion_ids
@@ -210,6 +255,7 @@ def _inspect(state: ReviewState, files: Sequence[bytes]) -> _Inspection:
             manifest_payload=files[0], source="local-file",
         )
         inputs = (current.manifest_sha256,)
+        can_extend = not manifest_append_blocker(bundle, current.manifest)
         rows = manifest_requirement_reviews(
             bundle, current.manifest, current.criteria, manifest_sha256=current.manifest_sha256,
         )
@@ -220,7 +266,7 @@ def _inspect(state: ReviewState, files: Sequence[bytes]) -> _Inspection:
         fingerprint=JsonReviewStore.state_fingerprint(state), inputs=inputs,
         final_acceptance=accepted, note_inputs=note.status, checked=len(rows),
     )
-    return _Inspection(review, current, previous, rows, conflicts)
+    return _Inspection(review, current, previous, rows, conflicts, can_extend)
 
 
 def _items(
@@ -286,7 +332,10 @@ def _search_archive(inspections: Sequence[_Inspection], archive: ReportArchive) 
                 earlier.update(check.previous.members)
         shared.update(seen & (members | earlier))
         seen.update(members | earlier)
-        leads = recovery_leads(archive, current, head, members - incompatible)
+        leads = (
+            recovery_leads(archive, current, head, members - incompatible)
+            if inspection.can_extend else {}
+        )
         # Keep only the summaries. Inspect the selected mapping on demand in the workbench.
         reviews.append(ReviewSearch(
             review_id=inspection.review.review_id, scan=scan.model_copy(update={"details": {}}),

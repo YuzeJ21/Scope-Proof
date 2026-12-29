@@ -3234,3 +3234,53 @@ def test_search_one_zip_before_issuing_sheets_and_open_only_original_accepted_ci
                for w in app.warning)
     assert not any("private-rerun" in t.value for t in app.text)
     assert all(store.load(k) == s for k, s in states.items())
+
+
+@pytest.mark.parametrize("kind", ["Later rerun", "Missing attempt", "Parallel job"])
+def test_prepare_one_inbox_zip_report_without_reupload_and_retire_confirmation(monkeypatch, kind):
+    from scopeproof_core.reviews.ci_continuation import load_ci_continuation
+    from tests.apps.test_ci_preparation import _CONFIRM, _by_label
+    from tests.storage.test_ci_queue import inbox_candidate
+
+    states, files, payload = inbox_candidate(kind)
+    store = JsonReviewStore(default_local_review_directory())
+    for state in states.values():
+        store.save(state)
+    downloads = _capture_downloads(monkeypatch, "Download CI comparison file")
+    app = load_details(new_app())
+    _check_attempts(app, files)
+    upload = next(u for u in app.file_uploader if u.label == "Search one ZIP across reviews")
+    upload.set_value(("local.zip", payload, "application/zip")).run()
+    label = "Prepare selected ZIP report"
+    picker = _by_label(app.selectbox, "Report to prepare from this ZIP")
+    assert picker.value is None and len(picker.options) == 1
+    assert _by_label(app.button, label).disabled
+    picker.set_value(1).run()
+    _by_label(app.button, label).click().run()
+    assert not app.exception and app.session_state["reopened_review_id"] == "first"
+    title = {"Later rerun": "New rerun", "Missing attempt": "Missing attempt",
+             "Parallel job": "Parallel job"}[kind]
+    assert not any(u.label == f"{title} results" for u in app.file_uploader)
+    inspection = app.session_state["handoff_inspection"]
+    assert inspection.recovery.lead.kind == kind
+    assert inspection.manifests == (files["first"],) and inspection.recovery.lead.member == 1
+    assert not _by_label(app.checkbox, _CONFIRM).value and not downloads
+    expected = _by_label(app.text_input, f"{title} expected ZIP SHA-256")
+    expected.set_value("0" * 64).run()
+    assert not any(c.label == _CONFIRM for c in app.checkbox)
+    app.text_input(key=expected.key).set_value(inspection.recovery.archive_sha256).run()
+    _by_label(app.checkbox, _CONFIRM).check().run()
+    assert not app.exception
+    read = downloads[-1]
+    comparison = load_ci_continuation(states["first"].bundle, read().encode())
+    assert comparison.previous_payload == files["first"]
+    expected_runs = ["initial", "private-rerun"]
+    if kind == "Missing attempt":
+        expected_runs.append("last")
+    assert [r.run_id for r in comparison.current_manifest.runs] == expected_runs
+    assert next(iter(comparison.test_changes())).current.status == "unknown"
+    _by_label(app.toggle, "Recover attempts from this inbox report").set_value(False).run()
+    assert not app.exception
+    with pytest.raises(DeferredExportUnavailable):
+        read()
+    assert all(store.load(k) == s for k, s in states.items())

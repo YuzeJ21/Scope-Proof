@@ -393,6 +393,17 @@ with its existing reports and a reminder of the matching positions. The
 candidate ZIP stays outside the review. Searching leaves the original queue,
 worksheet plans and recorded decisions unchanged.
 
+To try a compatible one-run Actions manifest, choose **Report to prepare
+from this ZIP** and **Prepare selected ZIP report**. Only the selected
+report accompanies the original inputs into preparation. Check the run,
+attempt, job, commit and mapping. The expected digest field checks the
+entire searched ZIP. A matching hash alone cannot establish provenance.
+A missing attempt goes into the gap, a parallel job beside its siblings
+and a later rerun after the saved reports. Confirm the comparison explicitly
+or turn off recovery to return to the original inputs. When extending the
+current input would drop earlier results or links, only inspection is
+available. Supply unbound JUnit through the normal source confirmation form.
+
 When two PRs or commits cite the same Actions job or source link, compare
 their report rows in **Check new CI across reviews** or the shared issue
 view. Each citation uses its own input and mappings. **Inspect shared CI
