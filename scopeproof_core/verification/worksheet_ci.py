@@ -32,10 +32,12 @@ from scopeproof_core.verification.recovery import (
 )
 from scopeproof_core.verification.report_candidates import (
     Positions,
+    RecoveryLead,
     ReportArchive,
     ReportCandidates,
     ReportScan,
     find_reports,
+    recovery_leads,
     scan_parsed,
     scan_reports,
 )
@@ -321,6 +323,7 @@ class WorksheetLead(BaseModel, frozen=True, strict=True, extra="forbid"):
     sheet_number: _Number
     current: _Checks
     previous: _Checks
+    recovery: RecoveryLead | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class WorkbookMember(BaseModel, frozen=True, strict=True, extra="forbid"):
@@ -344,7 +347,8 @@ class WorkbookReportIndex(BaseModel, frozen=True, strict=True, extra="forbid"):
     guidance: str = (
         "Leads only, in original ZIP order. Worksheet numbers follow the opened pack. "
         "Only sheets with all original CI files were searched. Exact test IDs can recur "
-        "across builds. JUnit cannot identify a commit. Inspect each worksheet separately "
+        "across builds. JUnit cannot identify a commit. Each Actions lead is compared "
+        "separately with the current assigned history. Inspect each worksheet separately "
         "and confirm the job, attempt, checkout and mapping. Nothing was imported."
     )
 
@@ -395,17 +399,25 @@ def scan_workbook(
         # Use the same exclusions as single-check inspection. Retain no outcome matrix.
         current: list[list[str]] = [[] for _ in leads]
         previous: list[list[str]] = [[] for _ in leads]
+        different = set()
         for cid in ids:
             detail = archive.detail(cid, head, reports.current, reports.previous)
             for i, row in enumerate(detail.reports):
                 if _matched(row.current):
                     current[i].append(cid)
+                    if row.mapping_differs:
+                        different.add(row.member)
                 if _matched(row.previous):
                     previous[i].append(cid)
+        sources = recovery_leads(
+            archive, reports.current, head,
+            {member for member, hits in enumerate(current, 1) if hits} - different,
+        )
         for i, matches in enumerate(leads):
             if current[i] or previous[i]:
                 matches.append(WorksheetLead(
                     sheet_number=n, current=tuple(current[i]), previous=tuple(previous[i]),
+                    recovery=sources.get(i + 1),
                 ))
 
     kinds = {"junit": "Unverified JUnit", "manifest": "ScopeProof manifest",

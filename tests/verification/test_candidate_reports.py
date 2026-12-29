@@ -83,7 +83,7 @@ def test_missing_attempt_choices_follow_saved_mappings_and_exact_actions_sources
     assert all(s not in job.model_dump_json() for s in ("private", "flaky", "github.com"))
 
 
-def mixed_workbook():
+def mixed_workbook(*, direct_jobs=False):
     from scopeproof_core.importers.ci_attempt import parse_ci_attempt
     from scopeproof_core.verification.session import export_session, read_sheet
     from scopeproof_core.verification.worksheet_archive import WorksheetArchive
@@ -97,6 +97,9 @@ def mixed_workbook():
     sheets, files, reports = [], [], []
     for state, data in ((first, original), (second, other)):
         manifest = json.loads(data)
+        if direct_jobs:
+            for run in manifest["runs"]:
+                run["source_url"] = run["source_url"].split("#")[0]
         manifest["expected_tests"]["AC-01"].append(test_id)
         raw = json.dumps(manifest).encode()
         files.append(raw)
@@ -339,3 +342,69 @@ def test_choose_only_compatible_later_runs_or_unsaved_sibling_jobs():
     assert [r.member for r in options("later", picked)] == [8, 9]
     last = load_ci_status_manifest(report(4, 51, source_url=prefix + "91/attempts/4")).runs[0]
     assert not options("later", last)
+
+
+def recovery_workbook():
+    book, files, _ = mixed_workbook(direct_jobs=True)
+    current = json.loads(files[0])
+    ids = current["expected_tests"]["AC-01"]
+    root = f"https://github.com/{current['repository']}/actions/runs/77/attempts/"
+
+    def member(attempt, job, *, different=False, **fields):
+        run = dict(current["runs"][0], source_url=root + f"{attempt}/job/{job}",
+                   run_id=f"private-{job}", outcomes={ids[-1]: "skipped"})
+        run.update(fields)
+        mapping = dict(current["expected_tests"])
+        if different:
+            mapping["AC-01"] = [ids[-1]]
+        return json.dumps(dict(current, runs=[run], expected_tests=mapping)).encode()
+
+    missing = member(2, 123)
+    reports = archive(
+        ("private/gap.json", missing), ("later.json", member(5, 124)),
+        ("parallel.json", member(1, 125)), ("copy.json", missing),
+        ("saved-job.json", member(1, 14)), ("mapping.json", member(3, 126, different=True)),
+        ("unrelated.json", member(2, 127, head_sha="a" * 40)),
+        ("shared.xml", b'<testsuite name="private"><testcase name="shared"/></testsuite>'),
+    )
+    return book, files, reports
+
+
+def test_locate_recovery_members_across_a_workbook(tmp_path, capsys, monkeypatch):
+    from scopeproof_core.importers import ci_artifact
+
+    book, files, reports = recovery_workbook()
+    path, artifact = tmp_path / "checks.zip", tmp_path / "reports.zip"
+    path.write_bytes(book)
+    artifact.write_bytes(reports)
+    args = ["worksheet-ci", str(path), "--scan-workbook", "--candidate-zip", str(artifact),
+            "--reviewer", "QA"]
+    for i, data in enumerate(files[::-1]):
+        original = tmp_path / f"{i}.json"
+        original.write_bytes(data)
+        args.extend(["--manifest", str(original)])
+    reads = []
+    parse = ci_artifact.parse_ci_attempt
+
+    def counted(payload):
+        reads.append(len(payload))
+        return parse(payload)
+
+    monkeypatch.setattr(ci_artifact, "parse_ci_attempt", counted)
+    assert main(args) == 0
+    assert len(reads) == 8
+    raw = capsys.readouterr().out
+    assert not any(s in raw for s in ("https:", "private", "junit.", ".json", "skipped", ".xml"))
+    members = json.loads(raw)["members"]
+    for member, kind, attempt, job in zip(
+        members[:3], ("Missing attempt", "Later rerun", "Parallel job"),
+        (2, 5, 1), ("123", "124", "125"), strict=True,
+    ):
+        lead, = member["leads"]
+        assert lead["sheet_number"] == 1 and lead["current"] == ["AC-01"]
+        assert lead["recovery"] == {"kind": kind, "run": "77", "attempt": attempt, "job": job}
+    assert members[3]["same_bytes_as"] == 1 and members[7]["multiple_worksheets"]
+    assert all(member["leads"] for member in members[3:6])
+    assert not members[6]["leads"]
+    assert all("recovery" not in lead for member in members[3:] for lead in member["leads"])
+    assert path.read_bytes() == book and artifact.read_bytes() == reports

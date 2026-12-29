@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from scopeproof_core.importers.ci_artifact import iter_ci_reports
 from scopeproof_core.importers.ci_attempt import ParsedCIAttempt
-from scopeproof_core.reviews.ci_history import missing_actions_attempts, saved_actions_runs
+from scopeproof_core.reviews.ci_history import saved_actions_runs
 from scopeproof_core.reviews.ci_preparation import (
     conflicting_assignments,
     extended_attempt_history,
@@ -158,6 +158,19 @@ def _detail(
 RecoveryTarget = Literal["missing", "later"] | tuple[str, int]
 
 
+class RecoveryLead(_Entry):
+    """A direct citation that could extend one pinned history, considered in isolation."""
+
+    kind: Literal["Missing attempt", "Later rerun", "Parallel job"]
+    run: str = Field(pattern=r"^[1-9][0-9]{0,18}$")
+    attempt: int = Field(gt=0, le=999999)
+    job: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$")] | None
+
+    def label(self) -> str:
+        job = f" · Job {self.job}" if self.job else ""
+        return f"{self.kind} · Run {self.run} · Attempt {self.attempt}{job}"
+
+
 class RecoveryChoice(_Entry):
     """Positions refer only to the saved requirement. Member identity is local to this ZIP."""
 
@@ -180,26 +193,28 @@ def missing_report_choices(
     return recovery_choices(archive, saved, head, cid, "missing")
 
 
-def recovery_choices(
-    archive: ReportArchive, saved: CIStatusManifest, head: str, cid: str,
-    target: RecoveryTarget, selected: tuple[CIStatusRun, ...] = (),
-) -> tuple[RecoveryChoice, ...]:
-    """Suggest only direct citations compatible with this mode and earlier selections."""
+def recovery_leads(
+    archive: ReportArchive, saved: CIStatusManifest, head: str, members: set[int], *,
+    target: RecoveryTarget | None = None, selected: tuple[CIStatusRun, ...] = (),
+) -> dict[int, RecoveryLead]:
+    """Check each matching member once per history, regardless of the number of gaps."""
     if (
-        not saved.expected_tests.get(cid) or len(saved.runs) + len(selected) >= MAX_GUIDED_ATTEMPTS
+        not members or len(saved.runs) + len(selected) >= MAX_GUIDED_ATTEMPTS
         or any(r.head_sha != head for r in (*saved.runs, *selected))
     ):
-        return ()
-    latest = {r.run_id: r.latest_saved for r in saved_actions_runs(saved, head)}
-    gaps = missing_actions_attempts(saved, head) if target == "missing" else ()
-    parallel = target if isinstance(target, tuple) else None
-    status, = project_ci_statuses([cid], head, saved)
-    choices = []
-    detail = archive.detail(cid, head, saved, None)
-    for row, (_, report) in zip(detail.reports, archive.parsed, strict=True):
-        matches = row.current
+        return {}
+    histories = {r.run_id: r for r in saved_actions_runs(saved, head)}
+    leads = {}
+    seen = set()
+    for member, (_, report) in enumerate(archive.parsed, 1):
+        if not report or report.format != "manifest" or report.artifact_sha256 in seen:
+            continue
+        seen.add(report.artifact_sha256)
         if (
-            not report or not matches or report.format != "manifest" or row.same_bytes_as
+            member not in members or report.head_sha != head
+            or (report.repository or "").casefold() != saved.repository.casefold()
+            or report.pr_number != saved.pr_number
+            or report.criteria_sha256 != saved.criteria_sha256
             or not report.source_url or any(report.run_id == r.run_id for r in saved.runs)
         ):
             continue
@@ -211,15 +226,19 @@ def recovery_choices(
         ):
             continue
         run, number = source
-        if run not in latest:
+        history = histories.get(run)
+        if not history:
             continue
-        if target == "later" and number <= latest[run]:
+        mode: RecoveryTarget
+        if number > history.latest_saved:
+            mode = "later"
+        elif number not in history.attempts:
+            mode = "missing"
+        elif job:
+            mode = source
+        else:
             continue
-        if target == "missing" and not any(
-            g.run_id == run and g.first <= number <= g.last for g in gaps
-        ):
-            continue
-        if parallel and (not job or source != parallel):
+        if target is not None and mode != target:
             continue
         if conflicting_assignments(saved.expected_tests, report.suggested_mappings):
             continue
@@ -228,9 +247,39 @@ def recovery_choices(
                 run_id=report.run_id, head_sha=head, source_url=link, outcomes=report.outcomes,
             )
             extended_attempt_history(
-                saved, (*selected, incoming), fill_gap=target == "missing", parallel_to=parallel,
+                saved, (*selected, incoming), fill_gap=mode == "missing",
+                parallel_to=mode if isinstance(mode, tuple) else None,
             )
         except ValueError:
+            continue
+        leads[member] = RecoveryLead(
+            kind="Missing attempt" if mode == "missing" else
+            "Later rerun" if mode == "later" else "Parallel job",
+            run=run, attempt=number, job=job[2] if job else None,
+        )
+    return leads
+
+
+def recovery_choices(
+    archive: ReportArchive, saved: CIStatusManifest, head: str, cid: str,
+    target: RecoveryTarget, selected: tuple[CIStatusRun, ...] = (),
+) -> tuple[RecoveryChoice, ...]:
+    """Suggest only direct citations compatible with this mode and earlier selections."""
+    if not saved.expected_tests.get(cid):
+        return ()
+    detail = archive.detail(cid, head, saved, None)
+    leads = recovery_leads(
+        archive, saved, head, {row.member for row in detail.reports if row.current},
+        target=target, selected=selected,
+    )
+    if not leads:
+        return ()
+    status, = project_ci_statuses([cid], head, saved)
+    choices = []
+    for row in detail.reports:
+        matches = row.current
+        lead = leads.get(row.member)
+        if not lead or not matches:
             continue
         executed = set(matches.failed + matches.passed)
         if not executed and not matches.skipped:
@@ -246,7 +295,7 @@ def recovery_choices(
                 continue
             by_reason.setdefault(reason, []).append(pos)
         choices.append(RecoveryChoice(
-            member=row.member, run=run, attempt=number, job=job[2] if job else None,
+            member=row.member, run=lead.run, attempt=lead.attempt, job=lead.job,
             unreported=tuple(by_reason.get("unreported", ())),
             disputed=tuple(by_reason.get("disputed", ())),
             skipped=tuple(by_reason.get("skipped", ())), failed=tuple(by_reason.get("failed", ())),

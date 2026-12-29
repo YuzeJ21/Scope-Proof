@@ -570,3 +570,42 @@ def test_jump_between_offline_shared_sources_without_mutating_return(monkeypatch
     returned = WorksheetArchive.read(returns[-1](), returns_only=True)
     assert returned.sheets[0].checks[0].observation.scenario == "Keep on first sheet"
     assert returned.sheets[1] == WorksheetArchive.read(book).sheets[1]
+
+
+def test_follow_an_actions_lead_without_filling_a_draft(monkeypatch):
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.verification.test_candidate_reports import recovery_workbook
+
+    book, files, reports = recovery_workbook()
+    downloads = _capture_downloads(monkeypatch, "Download return ZIP")
+    app = new_app()
+    _open(app, book)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    _click(app, "Open worksheet 2")
+    _field(app, "What did you check?").set_value("Draft on two").run()
+    original = next(u for u in app.file_uploader if u.label == "Original CI files for this ZIP")
+    original.set_value([("m.json", b, "application/json") for b in files]).run()
+    upload = next(
+        u for u in app.file_uploader if u.label == "Search a report ZIP across worksheets"
+    )
+    upload.set_value(("mixed.zip", reports, "application/zip")).run()
+    assert not app.exception
+    picker, = [s for s in app.selectbox if s.label == "Inspect an Actions lead"]
+    assert picker.value is None and len(picker.options) == 3
+    assert "Missing attempt" in picker.options[0] and "Job 123" in picker.options[0]
+    picker.set_value(picker.options[0]).run()
+    assert not app.exception
+    assert any("Preview only" in t.value for t in app.text)
+    assert any("worksheet 2" in c.value for c in app.caption)
+    frame, = [d.value for d in app.dataframe if "ZIP report" in d.value]
+    assert frame["ZIP report"].iloc[0] == "private/gap.json"
+    assert _field(app, "What did you check?").value == "Draft on two"
+    assert not _field(app, "What did you observe?").value
+    _click(app, "Prepare return ZIP")
+    next(w for w in app.checkbox if w.label.startswith("Include all worksheets")).check().run()
+    payload = downloads[-1]()
+    first, second = WorksheetArchive.read(payload, returns_only=True).sheets
+    assert not any(first.checks[0].observation.model_dump().values())
+    assert second.checks[0].observation.scenario == "Draft on two"
+    assert b"gap.json" not in payload and b"private-123" not in payload

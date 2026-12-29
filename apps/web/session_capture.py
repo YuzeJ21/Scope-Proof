@@ -176,33 +176,52 @@ def _search_workbook(book: WorksheetArchive, inputs: WorkbookInputs, editor: _Ed
             "and tested commit before attributing a result to any PR."
         )
     rows = []
+    choices = {}
     for member in index.members:
         for lead in member.leads or (None,):
+            label = ""
+            if lead and lead.recovery:
+                label = lead.recovery.label()
+                for cid in lead.current:
+                    option = f"Member {member.member} · Worksheet {lead.sheet_number} · {cid}"
+                    choices[f"{option} · {label}"] = (lead.sheet_number, cid)
             rows.append({
                 "Member": member.member, "Report type": member.kind,
                 "Same bytes as": str(member.same_bytes_as or ""),
                 "Worksheet": str(lead.sheet_number) if lead else "No lead",
                 "Current checks": ", ".join(lead.current) if lead else "",
                 "Previous checks": ", ".join(lead.previous) if lead else "",
+                "Possible recovery": label,
             })
     st.dataframe(rows, hide_index=True)
     if not search.targets:
         return
     key = f"workbook_inspect_{editor.ci_key}_{sha256(index.model_dump_json().encode()).hexdigest()}"
-    number = st.selectbox(
-        "Inspect report leads on worksheet", list(search.targets), index=None, key=key,
-        placeholder="Choose a worksheet without switching drafts",
-    )
-    if number is None:
-        return
+    chosen = None
+    if choices:
+        chosen = st.selectbox(
+            "Inspect an Actions lead", list(choices), index=None, key=f"actions_{key}",
+            placeholder="Choose a possible recovery without switching drafts",
+            help="Check the source, checkout and mapping. A lead does not establish a result.",
+        )
+    if chosen:
+        number, focus = choices[chosen]
+    else:
+        number = st.selectbox(
+            "Inspect report leads on worksheet", list(search.targets), index=None, key=key,
+            placeholder="Choose a worksheet without switching drafts",
+        )
+        if number is None:
+            return
     sheet = book.sheets[number - 1]
     context = sheet.context
     st.text(f"Preview only · {context.repository} PR #{context.pr_number} · {context.head_sha}")
     scan = search.inspect(number)
-    focus = next((
-        c.criterion_id for c in scan.checks
-        if c.current.members or (c.previous and c.previous.members)
-    ), sheet.checks[0].criterion_id)
+    if not chosen:
+        focus = next((
+            c.criterion_id for c in scan.checks
+            if c.current.members or (c.previous and c.previous.members)
+        ), sheet.checks[0].criterion_id)
     render_scan(
         scan, focus=focus, key=f"{key}_{number}", label="Inspect workbook ZIP members for",
     )

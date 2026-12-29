@@ -923,9 +923,15 @@ scopeproof worksheet-ci checks.zip --reviewer QA --scan-workbook \
 
 The index lists matching check IDs by worksheet and mapping. It omits file
 names, test names and outcomes. `not_searched` identifies worksheets without
-a complete set of original inputs. A test can appear on several PRs. Choose
-**Inspect report leads on worksheet** to compare one build without moving
-your draft. A match never attaches a report or fills an observation.
+a complete set of original inputs. A test can appear on several PRs.
+
+For an eligible single-run manifest, `recovery` identifies a possible missing
+attempt, later rerun or parallel job relative to the assigned current report.
+Use **Inspect an Actions lead** to open the worksheet and check in place.
+Check each candidate separately. Two options may cite the same job.
+JUnit, repeated bytes and changed check mappings remain available through
+**Inspect report leads on worksheet**. A match never attaches a report,
+switches the active draft or fills an observation.
 
 Omit `--criterion` to scan all checks on one worksheet in a single pass.
 For example, use the first worksheet in a handoff with its pinned comparison.
