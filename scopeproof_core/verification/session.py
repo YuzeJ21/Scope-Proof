@@ -24,6 +24,7 @@ from scopeproof_core.verification.check_ideas import (
     ScenarioGuide,
     scenario_guides,
 )
+from scopeproof_core.verification.interaction_guide import InteractionGuide
 from scopeproof_core.verification.plan import VerificationPlan, verification_plans
 
 MAX_SESSION_BYTES = 512 * 1024
@@ -77,6 +78,7 @@ class _Check(_Record):
     observation: ObservationDraft
     extra: CheckIdea | None = None
     scenarios: tuple[ScenarioGuide, ...] = Field(default=(), max_length=20)
+    interaction: InteractionGuide | None = None
 
     @model_validator(mode="after")
     def grounded_question(self) -> _Check:
@@ -95,12 +97,21 @@ class _Check(_Record):
 
 _PLAIN = "scopeproof-verification-session-v1"
 _GUIDED = "scopeproof-verification-session-v2"
+_PAIRED = "scopeproof-verification-session-v3"
+_Version = Literal[
+    "scopeproof-verification-session-v1", "scopeproof-verification-session-v2",
+    "scopeproof-verification-session-v3",
+]
+
+
+def _version(checks: Sequence[_Check]) -> _Version:
+    if any(c.interaction for c in checks):
+        return _PAIRED
+    return _GUIDED if any(c.scenarios for c in checks) else _PLAIN
 
 
 class VerificationSheet(_Record):
-    schema_version: Literal[
-        "scopeproof-verification-session-v1", "scopeproof-verification-session-v2",
-    ]
+    schema_version: _Version
     context: _Context
     planned_ci: _Inputs = ()
     checks: tuple[_Check, ...] = Field(min_length=1, max_length=MAX_CHECKS)
@@ -109,9 +120,22 @@ class VerificationSheet(_Record):
     def distinct(self) -> VerificationSheet:
         if len({c.criterion_id for c in self.checks}) != len(self.checks):
             raise ValueError("Choose each requirement only once.")
-        if any(c.scenarios for c in self.checks) != (self.schema_version == _GUIDED):
-            raise ValueError("The sheet version does not match its selected cases.")
+        if self.schema_version != _version(self.checks):
+            raise ValueError("The sheet version does not match its selected instructions.")
+        # A remaining or repeat sheet may contain just one member. When both
+        # are present the instructions must agree, including the direction.
+        members = {c.criterion_id: c.interaction for c in self.checks}
+        for cid, guide in members.items():
+            if guide and (cid not in guide.checks or any(
+                members[key] != guide for key in guide.checks if key in members
+            )):
+                raise ValueError("Keep the original interaction with each selected check.")
         return self
+
+    def interaction_text(self, check: _Check) -> str:
+        if check.interaction is None:
+            return ""
+        return check.interaction.instruction({c.criterion_id for c in self.checks})
 
     def for_reviewer(self, reviewer: str) -> bool:
         return bool(reviewer.strip()) and (
@@ -132,7 +156,7 @@ class VerificationSheet(_Record):
         if len({c.criterion_id for c in checks}) != len(checks):
             raise ValueError("Overlapping checks. Review the original sheets separately.")
         return cls(
-            schema_version=_GUIDED if any(c.scenarios for c in checks) else _PLAIN,
+            schema_version=_version(checks),
             context=first.context, checks=checks, planned_ci=first.planned_ci,
         )
 
@@ -140,7 +164,7 @@ class VerificationSheet(_Record):
         """Keep a single check's exact instructions and CI context without any observations."""
         check = self.with_observation(index, _BLANK).checks[index]
         return VerificationSheet(
-            schema_version=_GUIDED if check.scenarios else _PLAIN,
+            schema_version=_version((check,)),
             context=self.context, planned_ci=self.planned_ci, checks=(check,),
         )
 
@@ -279,7 +303,7 @@ class SessionSummary(_Record):
             raise ValueError("Inspect the unfinished checks, review and original inputs again.")
         rows = tuple(c for c in self.resumable.checks if c.observation.missing())
         return VerificationSheet(
-            schema_version=_GUIDED if any(c.scenarios for c in rows) else _PLAIN,
+            schema_version=_version(rows),
             context=self.context, checks=rows, planned_ci=self.planned_ci,
         ).export()
 
@@ -320,6 +344,7 @@ def session_context(bundle: ReviewBundle, reviewer: str) -> _Context:
 def _check(
     bundle: ReviewBundle, plan: VerificationPlan, context: _Context, planned_ci: tuple[str, ...],
     extra: CheckIdea | None, scenarios: tuple[ScenarioGuide, ...] = (),
+    interaction: InteractionGuide | None = None,
 ) -> _Check:
     # A decision on another requirement must not retire unrelated work. Bind the
     # original plan, evidence and decision context even if the wording stays fixed.
@@ -340,11 +365,13 @@ def _check(
         identity.append({"additional_question": extra.text()})
     if scenarios:
         identity.append({"scenarios": [g.model_dump(mode="json") for g in scenarios]})
+    if interaction:
+        identity.append({"interaction": interaction.model_dump(mode="json")})
     raw = json.dumps(identity, sort_keys=True)
     return _Check(
         criterion_id=cid, requirement=plan.requirement, required_level=plan.level, extra=extra,
         question=plan.question, plan_sha256=sha256(raw.encode()).hexdigest(), observation=_BLANK,
-        scenarios=scenarios,
+        scenarios=scenarios, interaction=interaction,
     )
 
 
@@ -352,6 +379,7 @@ def export_session(
     bundle: ReviewBundle, reviewer: str, selected: Sequence[str], *,
     planned_ci: tuple[str, ...] = (), extras: dict[str, CheckIdea] | None = None,
     guides: dict[str, tuple[ScenarioGuide, ...]] | None = None,
+    interaction: InteractionGuide | None = None,
 ) -> str:
     plans = verification_plans(bundle)
     if not 1 <= len(selected) <= MAX_CHECKS or any(cid not in plans for cid in selected):
@@ -360,14 +388,17 @@ def export_session(
     guides = guides or {}
     if (extras.keys() | guides.keys()) - set(selected):
         raise ValueError("Choose questions only for the selected requirements.")
+    if interaction and interaction.checks != tuple(selected):
+        raise ValueError("Choose the same two checks in the reviewed order.")
     context = session_context(bundle, reviewer)
+    checks = tuple(
+        _check(
+            bundle, plans[cid], context, planned_ci, extras.get(cid), guides.get(cid, ()),
+            interaction,
+        ) for cid in selected
+    )
     sheet = VerificationSheet(
-        schema_version=_GUIDED if any(guides.values()) else _PLAIN, context=context,
-        planned_ci=planned_ci,
-        checks=tuple(
-            _check(bundle, plans[cid], context, planned_ci, extras.get(cid), guides.get(cid, ()))
-            for cid in selected
-        ),
+        schema_version=_version(checks), context=context, planned_ci=planned_ci, checks=checks,
     )
     return sheet.export()
 
@@ -454,7 +485,7 @@ def replan_session(
         guidance=(
             "The supplied sheet describes a different review context. Check IDs, wording, "
             "required levels and questions against the current review. A match only suggests "
-            "a check to repeat. Prior notes, extra questions and CI stay behind. "
+            "a check to repeat. Notes, extra questions, pairs and CI stay behind. "
             "Choose any unrun cases again. Observation completeness does not verify a result."
         ),
     )
@@ -481,6 +512,7 @@ def review_session(
             item = ReviewedCheck(criterion_id=cid, status="No longer open")
         elif check.model_copy(update={"observation": _BLANK}) != _check(
             bundle, plan, context, sheet.planned_ci, check.extra, check.scenarios,
+            check.interaction,
         ):
             item = ReviewedCheck(criterion_id=cid, status="Context changed")
         elif alignment == _RESTORE:
@@ -496,6 +528,7 @@ def review_session(
                 criterion_id=cid, status=item.status, missing=item.missing, draft=item.draft,
                 ci_recheck=recheck(cid) if recheck else "",
                 additional_question="\n\n".join([
+                    *([sheet.interaction_text(check)] if check.interaction else []),
                     *([check.extra.text()] if check.extra else []),
                     *(guide.text() for guide in check.scenarios),
                 ]),
@@ -512,7 +545,7 @@ def review_session(
     unfinished = any(c.observation.missing() for c in eligible)
     if subset or unfinished:
         active = VerificationSheet(
-            schema_version=_GUIDED if any(c.scenarios for c in eligible) else _PLAIN,
+            schema_version=_version(eligible),
             context=context, checks=eligible, planned_ci=sheet.planned_ci,
         )
         binding = [

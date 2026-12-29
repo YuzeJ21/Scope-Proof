@@ -288,6 +288,8 @@ def _edit(editor: _Editor, ci: WorkbookCI | None) -> None:
     st.text(f"{check.criterion_id} · Required {check.required_level.value}")
     st.text(check.requirement)
     st.text(check.question)
+    if check.interaction:
+        st.text(editor.sheet.interaction_text(check))
     if check.extra:
         st.caption("Additional question selected for this check. Review the full requirement.")
         st.text(check.extra.text())

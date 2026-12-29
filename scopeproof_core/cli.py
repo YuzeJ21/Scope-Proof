@@ -728,7 +728,8 @@ def _verification_session(args: argparse.Namespace) -> int:
     pairs = bool(args.pair_request or args.pair or args.pair_reply is not None)
     if pairs and (
         not args.criterion or len(args.criterion) < 2 or (args.pair and len(args.criterion) != 2)
-        or args.use_question or args.recovery_plan or args.scenario or args.preview_scenarios
+        or args.use_question or args.recovery_plan
+        or ((args.scenario or args.preview_scenarios) and args.use_pair is None)
     ):
         raise ValueError("Select two checks for a manual pair or at least two for suggestions.")
     if (args.use_pair is None) != (args.pair_sha256 is None) or (
@@ -794,7 +795,10 @@ def _verification_session(args: argparse.Namespace) -> int:
                     output = menu.model_dump_json(indent=2)
                 else:
                     chosen = menu.select(args.use_pair, args.pair_sha256)
-                    output = export_session(state.bundle, args.reviewer, chosen, planned_ci=digests)
+                    output = export_session(
+                        state.bundle, args.reviewer, chosen.checks, planned_ci=digests,
+                        interaction=chosen,
+                    )
         elif args.recovery_plan:
             sheet = export_session(state.bundle, args.reviewer, args.criterion, planned_ci=digests)
             output = recovery_checklist(
@@ -805,17 +809,6 @@ def _verification_session(args: argparse.Namespace) -> int:
             output = related_checks(plans, reports.current).model_dump_json(indent=2)
         elif payload is None:
             output = _plan_session(state.bundle, args, digests, reply)
-            if args.preview_scenarios or args.scenario:
-                blank = read_sheet(output.encode())
-                menu = ScenarioMenu.for_sheet(blank)
-                if args.preview_scenarios:
-                    output = menu.model_dump_json(indent=2)
-                else:
-                    output = export_session(
-                        state.bundle, args.reviewer, args.criterion, planned_ci=digests,
-                        extras={c.criterion_id: c.extra for c in blank.checks if c.extra},
-                        guides=menu.select(args.scenarios_sha256, args.scenario),
-                    )
         elif args.replan:
             preview = replan_session(state.bundle, args.reviewer, payload, supplied_ci=digests)
             if args.repeat_matches is None:
@@ -840,6 +833,18 @@ def _verification_session(args: argparse.Namespace) -> int:
                 else summary.export_remaining(args.remaining) if args.remaining is not None
                 else summary.model_dump_json(indent=2)
             )
+        if args.preview_scenarios or args.scenario:
+            blank = read_sheet(output.encode())
+            menu = ScenarioMenu.for_sheet(blank)
+            if args.preview_scenarios:
+                output = menu.model_dump_json(indent=2)
+            else:
+                output = export_session(
+                    state.bundle, args.reviewer, [c.criterion_id for c in blank.checks],
+                    planned_ci=digests, interaction=blank.checks[0].interaction,
+                    extras={c.criterion_id: c.extra for c in blank.checks if c.extra},
+                    guides=menu.select(args.scenarios_sha256, args.scenario),
+                )
     print(output)
     return 0
 

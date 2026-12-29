@@ -2,33 +2,19 @@
 
 from collections.abc import Sequence
 from hashlib import sha256
-from typing import Annotated, Literal
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from scopeproof_core.reviews.ci_status import CriterionCIStatus
 from scopeproof_core.schemas.strict_json import require_unique_json_fields
 from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES
+from scopeproof_core.verification.interaction_guide import QUESTIONS, Focus, InteractionGuide
 from scopeproof_core.verification.plan import VerificationPlan
 from scopeproof_core.verification.related_checks import related_checks
 from scopeproof_core.verification.session import MAX_CHECKS, VerificationSheet
 from scopeproof_core.verification.session_ideas import SessionIdeaRequest
 
-QUESTIONS = {
-    "overlap": (
-        "Find a case where both apply. Compare with a control where only {a} applies and "
-        "a control where only {b} applies. Which observable effect belongs to each rule?"
-    ),
-    "order": (
-        "Start from a known state. Check {a} then {b}. Reset to the same state and reverse "
-        "the order. Compare intermediate and final effects. Which state must persist?"
-    ),
-    "exception": (
-        "Could {b} limit when {a} applies? Hold the action fixed and vary only that condition. "
-        "Check both the allowed effect and the absence of any prohibited side effect. "
-        "Confirm the observation method with a safe control."
-    ),
-}
 _Number = Annotated[int, Field(ge=1, le=MAX_CHECKS)]
 _Hash = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
@@ -40,7 +26,7 @@ class _Record(BaseModel):
 class Pair(_Record):
     first: _Number
     second: _Number
-    focus: Literal["overlap", "order", "exception"]
+    focus: Focus
 
 
 class _Reply(_Record):
@@ -95,7 +81,7 @@ def interaction_request(sheet: VerificationSheet) -> InteractionRequest:
 
 class Interaction(_Record):
     checks: tuple[str, str]
-    focus: str
+    focus: Focus
     guide: str
 
 
@@ -108,12 +94,13 @@ class InteractionMenu(_Record):
     def preview_sha256(self) -> str:
         return sha256(self.model_dump_json(exclude_computed_fields=True).encode()).hexdigest()
 
-    def select(self, number: int, digest: str) -> tuple[str, str]:
+    def select(self, number: int, digest: str) -> InteractionGuide:
         if digest != self.preview_sha256 or type(number) is not int or not (
             1 <= number <= len(self.options)
         ):
             raise ValueError("Choose a pair from the current interaction preview.")
-        return self.options[number - 1].checks
+        chosen = self.options[number - 1]
+        return InteractionGuide.for_pair(chosen.checks, chosen.focus)
 
 
 def interaction_menu(

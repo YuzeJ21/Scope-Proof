@@ -75,7 +75,9 @@ while keeping each result and decision separate.
 
 Explore overlapping rules, exceptions and order effects between two open
 checks, even without a shared citation. Review a manually selected pair
-or a local assistant suggestion, then take separate blank checks offline.
+or a local assistant suggestion. Keep the ordered question on both blank
+checks through offline capture and return. Record observations separately
+and choose the pair again if the build changes.
 
 Take multiple reviewer-selected scenarios for one requirement into an
 offline session. Compare actual outcomes with the original wording during

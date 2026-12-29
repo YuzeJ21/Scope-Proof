@@ -54,6 +54,44 @@ def test_selected_rule_cases_travel_through_capture_and_return_without_filling_r
     assert not app.session_state["review_state"].review.final_acceptance
 
 
+def test_cli_and_workbench_issue_identical_pair_with_boundary_cases(monkeypatch, capsys):
+    from scopeproof_core.cli import main
+    from tests.verification.test_session_replan import scenario_build
+
+    store = JsonReviewStore(default_local_review_directory())
+    state = scenario_build("a" * 40)
+    path = store.save(state)
+    before = path.read_bytes()
+    args = [
+        "verification-session", state.review.review_id, "--reviewer", "Local reviewer",
+        "--storage-dir", str(store.directory), "--criterion", "AC-01", "--criterion", "AC-02",
+        "--pair", "order",
+    ]
+    assert main(args) == 0
+    pair = json.loads(capsys.readouterr().out)
+    args += ["--use-pair", "1", "--pair-sha256", pair["preview_sha256"]]
+    assert main([*args, "--preview-scenarios"]) == 0
+    pin = json.loads(capsys.readouterr().out)["preview_sha256"]
+    assert main([*args, "--scenarios-sha256", pin, "--scenario", "AC-01.1"]) == 0
+    issued = capsys.readouterr().out
+    assert "Check AC-01 then AC-02" in issued and "Count 11" in issued
+
+    downloads = _capture_downloads(monkeypatch, "Download verification session")
+    app = _reopen(new_app(), state.review.review_id)
+    app.checkbox(key="show_verification_session").check().run()
+    next(m for m in app.multiselect if m.label == "Checks to take offline").set_value(
+        ["AC-01", "AC-02"],
+    ).run()
+    next(t for t in app.toggle if t.label == "Explore interactions").set_value(True).run()
+    next(s for s in app.selectbox if s.label == "Interaction to explore").set_value("order").run()
+    next(c for c in app.checkbox if c.label.startswith("Use only this pair")).check().run()
+    next(t for t in app.toggle if t.label == "Add scenario guides").set_value(True).run()
+    next(m for m in app.multiselect if m.label == "Cases to include").set_value(["AC-01.1"]).run()
+    assert not app.exception
+    assert downloads[-1]() == issued.rstrip()
+    assert path.read_bytes() == before
+
+
 def test_scope_a_session_to_a_reviewed_pair_without_preparing_observations(monkeypatch):
     import pytest
 
@@ -79,14 +117,30 @@ def test_scope_a_session_to_a_reviewed_pair_without_preparing_observations(monke
     assert "reverse the order" in guides[-1]()
     next(c for c in app.checkbox if c.label.startswith("Use only this pair")).check().run()
     chosen, guide = downloads[-1], guides[-1]
-    rows = json.loads(chosen())["checks"]
+    payload = chosen()
+    rows = json.loads(payload)["checks"]
     assert [c["criterion_id"] for c in rows] == ["AC-03", "AC-01"]
+    assert "Check AC-03 then AC-01" in payload
     assert all(not any(c["observation"].values()) for c in rows)
     _field(app, "Proposed pairs (JSON)").set_value(raw + " ").run()
     assert len(json.loads(downloads[-1]())["checks"]) == 3
     for expired in (chosen, guide):
         with pytest.raises(DeferredExportUnavailable):
             expired()
+
+    from tests.apps.test_session_capture import _open
+
+    reviewer = app.text_input(key="decision_reviewer").value
+    capture = new_app()
+    _open(capture, payload.encode())
+    _field(capture, "Session reviewer").set_value(reviewer).run()
+    _click(capture, "Open checks")
+    assert any("Check AC-03 then AC-01" in t.value for t in capture.text)
+    _field(capture, "What did you check?").set_value("Header first").run()
+    _click(capture, "Next check")
+    assert any("reverse the order" in t.value for t in capture.text)
+    assert not _field(capture, "What did you check?").value
+    assert not _field(capture, "What did you observe?").value
     assert path.read_bytes() == before
 
 

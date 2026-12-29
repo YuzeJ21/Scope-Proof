@@ -16,6 +16,7 @@ from apps.web.view_models import EXTERNAL_VERIFICATION_LABEL
 from scopeproof_core.reviews.comparison import ReviewComparison
 from scopeproof_core.schemas.models import ReviewBundle
 from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES, CheckIdea
+from scopeproof_core.verification.interaction_guide import InteractionGuide
 from scopeproof_core.verification.interactions import (
     QUESTIONS,
     Pair,
@@ -157,7 +158,7 @@ def _suggest_setup(
 def _interaction_checks(
     sheet: str, plans: dict[str, VerificationPlan], view: CIStatusView | None,
     prepare: Callable[[ExportRenderer], Callable[[], str]], context: str,
-) -> tuple[str, str] | None:
+) -> InteractionGuide | None:
     key = f"{context}_{sha256(sheet.encode()).hexdigest()}"
     if not st.toggle("Explore interactions", key=f"interact_{key}"):
         return None
@@ -206,7 +207,8 @@ def _interaction_checks(
     st.text(option.guide)
     st.caption(
         "The private guide includes both requirements and available source and test references. "
-        "Keep it beside the verification sheet. Each check needs its own observation."
+        "Choosing the pair puts the interaction question in both checks on a version 3 "
+        "worksheet. Download the guide separately if you need the references."
     )
     lease = st.session_state["interaction_lease"] = Event()
     st.download_button(
@@ -491,16 +493,20 @@ def render_verification_session(
         if selected:
             try:
                 sheet = export_session(bundle, reviewer, selected, planned_ci=digests)
-                if len(selected) >= 2 and (
-                    pair := _interaction_checks(sheet, plans, view, prepare, context)
-                ):
-                    selected = list(pair)
-                    sheet = export_session(bundle, reviewer, selected, planned_ci=digests)
+                pair = None
+                if len(selected) >= 2:
+                    pair = _interaction_checks(sheet, plans, view, prepare, context)
+                if pair:
+                    selected = list(pair.checks)
+                    sheet = export_session(
+                        bundle, reviewer, selected, planned_ci=digests, interaction=pair,
+                    )
                 if view is not None:
                     _offer_recovery(bundle, sheet, view, context, prepare)
                 if choices := _session_questions(sheet, plans, context, view):
                     sheet = export_session(
                         bundle, reviewer, selected, planned_ci=digests, extras=choices,
+                        interaction=pair,
                     )
                 if st.toggle("Add scenario guides", key=f"guides_{context}"):
                     menu = ScenarioMenu.for_sheet(read_sheet(sheet.encode()))
@@ -509,7 +515,7 @@ def render_verification_session(
                         st.caption(
                             "Optional, unrun cases from the first five supported rule reminders "
                             "per requirement. Review the full wording and define expected results. "
-                            "Including guides requires a version 2 verification sheet."
+                            "Guides use version 2, or version 3 for a pair."
                         )
                         keys = st.multiselect(
                             "Cases to include", list(options),
@@ -524,7 +530,7 @@ def render_verification_session(
                                     st.text(guide.text())
                             sheet = export_session(
                                 bundle, reviewer, selected, planned_ci=digests,
-                                extras=choices, guides=guides,
+                                extras=choices, guides=guides, interaction=pair,
                             )
                     else:
                         st.caption("No supported rule prompts. Keep the original checks.")

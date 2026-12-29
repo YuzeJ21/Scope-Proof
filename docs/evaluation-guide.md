@@ -605,15 +605,22 @@ With at least two open checks selected, **Explore interactions** compares
 a pair in order. Choose overlap, order or exception. An optional local
 assistant can suggest up to five pairs using only the selected wording and
 a fingerprint. Inspect the wording first, keep tools disabled and skip
-sensitive requests. A suggestion cannot establish a conflict. Save the
-private guide beside the worksheet. Choose **Use only this pair for the
-session** to narrow the sheet, then record each observation separately.
+sensitive requests. A suggestion cannot establish a conflict. Choose
+**Use only this pair for the session** to keep the ordered interaction
+question on both checks. Download the separate private guide only if you
+need the additional source and test references.
+
+Version 3 sheets keep the question visible during offline capture and return.
+Record observations separately. If one check drops out of an unfinished sheet,
+look up its original context before attempting the combination. On another
+build, choose the pair again after reviewing both requirements.
 
 In `verification-session`, add `--pair order` to two selected checks for a
 manual preview. Alternatively, use `--pair-request` with two or more checks,
 then replace that flag with `--pair-reply FILE`. Repeat the preview command
 with `--use-pair 1 --pair-sha256 PREVIEW_SHA256` to export two blank checks.
-Keep the same reviewer, original selection and CI inputs.
+Keep the same reviewer, original selection and CI inputs. To add specific
+cases, keep those pair arguments when previewing and choosing scenarios.
 
 Choose up to 50 open requirements. Optionally turn on **Plan these checks
 with a local AI assistant**. Review the selected wording before copying the
@@ -680,8 +687,8 @@ From the CLI, add `--preview-scenarios` to the selected session command.
 Replace it with `--scenarios-sha256 PREVIEW_SHA256` and one `--scenario` per
 chosen key, for example `--scenario AC-01.1 --scenario AC-01.2`. Keep the
 reviewer, checks, CI inputs and any selected assistant questions unchanged.
-Sheets with guides use version 2. Use the same development build for capture
-and return. Without guides the original version 1 format remains available.
+Paired checks use version 3. Other sheets use version 2 with scenario guides
+and version 1 without them. Use the same development build for capture and return.
 
 Choose **Fill these checks here**. Record what you checked, where, the
 artifact reference and what you observed. Leave unperformed checks blank. If the next check used the same environment,
