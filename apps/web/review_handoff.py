@@ -52,9 +52,10 @@ from scopeproof_core.verification.assignment_progress import (
     AssignmentProgress,
     AssignmentResume,
     AssignmentUpdate,
+    AssignmentUpdateReview,
     assignment_progress,
     follow_up_plan,
-    reconcile_assignment,
+    inspect_assignment_update,
     resume_assignment,
 )
 from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES
@@ -2200,6 +2201,7 @@ def _offer_private_return(
             "Review": row.review_id, "Check": row.criterion_id, "Source": row.source,
             "Earlier file": str(row.earlier_file or "—"),
             "Updated file": str(row.updated_file or "—"),
+            "Earlier answer retained": row.retained_after_conflict,
             "Added fields": ", ".join(row.added_fields),
             "Missing fields": ", ".join(row.missing_fields),
         } for row in resume.checks], hide_index=True)
@@ -2224,6 +2226,42 @@ def _offer_private_return(
         file_name=name, mime="application/zip",
         key=f"resume_package_{pin}", on_click="ignore",
     )
+
+
+def _resolve_return_conflicts(review: AssignmentUpdateReview) -> AssignmentUpdate | None:
+    if not review.conflicts:
+        return review.confirm()
+    st.warning(review.conflicts[0].label())
+    st.caption(review.guidance)
+    st.caption(
+        f"{len(review.conflicts)} responses to review · "
+        f"{review.independent_additions} other checks with new fields"
+    )
+    pin = review.preview_sha256
+    rows = {f"{c.review_id} · {c.criterion_id}": c for c in review.conflicts}
+    st.dataframe([{
+        "Check": key, "Earlier file": c.earlier_file, "Updated file": c.updated_file,
+        "Earlier complete": c.earlier_complete, "Changed": ", ".join(c.changed_fields),
+        "Cleared": ", ".join(c.cleared_fields), "Set aside": ", ".join(c.set_aside_fields),
+    } for key, c in rows.items()], hide_index=True)
+    if st.toggle("Inspect private conflicting fields", key=f"private_conflicts_{pin}"):
+        name = st.selectbox("Conflicting check", list(rows), key=f"conflicting_{pin}")
+        row = rows[name]
+        for label, draft in (("Earlier", row.earlier), ("Updated", row.updated)):
+            st.text(label)
+            for field, value in draft.model_dump().items():
+                st.text(f"{field} · {value or '—'}")
+    if not review.independent_additions:
+        st.info("No independent additions to combine. Keep both original files.")
+        return None
+    retained = st.multiselect(
+        "Keep earlier responses intact", list(rows), key=f"retain_{pin}",
+        help="Select each conflict to retain its entire earlier response and omit its update.",
+    )
+    if len(retained) != len(rows):
+        st.caption("Review every conflict before preparing a separate return.")
+        return None
+    return review.confirm([(rows[k].review_id, rows[k].criterion_id, pin) for k in retained])
 
 
 def _track_assignments(
@@ -2281,10 +2319,11 @@ def _track_assignments(
             sources, needed, reviewer, input_key="reconcile_assignment_ci", restore=True,
         ) if needed else {}
         if manifests is not None:
-            reconciled = reconcile_assignment(
+            review = inspect_assignment_update(
                 sources, reviewer, issued, payloads, updated, manifests=manifests,
             )
-            _offer_private_return(store, expected, reconciled)
+            if reconciled := _resolve_return_conflicts(review):
+                _offer_private_return(store, expected, reconciled)
         return None
     resume = incomplete > 0 and st.toggle(
         "Resume unfinished assignments privately", key="resume_assignments",

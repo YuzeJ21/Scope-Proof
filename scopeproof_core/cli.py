@@ -181,7 +181,7 @@ from scopeproof_core.verification.assignment_progress import (
     PrivateReturn,
     assignment_progress,
     follow_up_plan,
-    reconcile_assignment,
+    inspect_assignment_update,
     resume_assignment,
 )
 from scopeproof_core.verification.check_ideas import (
@@ -1427,6 +1427,10 @@ def _handoff(args: argparse.Namespace) -> int:
     if (suggest_rules or args.plan_side) and not (args.reviewer and args.reviewer.strip()):
         raise ValueError("Choose the reviewer for this local sentence comparison.")
     rule_reply = _read_idea_reply(args.rule_reply, None) if args.rule_reply is not None else None
+    if (args.inspect_conflicts or args.keep_earlier) and args.updated_return is None:
+        raise ValueError("Choose --updated-return before reviewing response conflicts.")
+    if args.inspect_conflicts and (args.keep_earlier or args.sheet_zip is not None):
+        raise ValueError("Inspect response conflicts separately before choosing what to keep.")
     if args.updated_return is not None and (
         args.from_assignment is None or not args.received or args.resume_unfinished or args.choose
     ):
@@ -1610,10 +1614,14 @@ def _handoff(args: argparse.Namespace) -> int:
                     choices = [(key, cid) for key, checks in options.items() for cid in checks]
                 planning_inputs = {key: planning_inputs[key] for key, _ in choices}
             if args.updated_return is not None:
-                combined = reconcile_assignment(
+                inspection = inspect_assignment_update(
                     sources, args.reviewer, issued, sheets, updated, manifests=planning_inputs,
                 )
-                _output_plan(combined, args)
+                if args.inspect_conflicts:
+                    _print_check(inspection.model_dump_json(indent=2))
+                    return 0
+                retained = [(rid, cid, pin) for rid, cid, pin in args.keep_earlier]
+                _output_plan(inspection.confirm(retained), args)
                 return 0
             if args.resume_unfinished:
                 resume = resume_assignment(
@@ -2923,6 +2931,15 @@ def _parser() -> argparse.ArgumentParser:
     handoff.add_argument(
         "--updated-return", metavar="FILE",
         help="Compare a resumed return ZIP or JSON with earlier responses on the same assignment.",
+    )
+    handoff.add_argument(
+        "--inspect-conflicts", action="store_true",
+        help="List changed fields in a resumed return without printing private observations.",
+    )
+    handoff.add_argument(
+        "--keep-earlier", nargs=3, action="append", default=[],
+        metavar=("REVIEW_ID", "AC_ID", "CONFLICT_SHA256"),
+        help="Retain the whole earlier answer. Repeat once for each reviewed conflict.",
     )
     handoff.add_argument(
         "--resume-unfinished", action="store_true",

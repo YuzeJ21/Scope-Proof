@@ -311,6 +311,7 @@ def resume_assignment(
 
 
 class UpdatedCheck(_Row):
+    retained_after_conflict: bool = Field(default=False, exclude_if=lambda v: not v)
     review_id: LocalReviewId
     criterion_id: str = Field(pattern=r"^AC-\d{2,}$")
     earlier_file: int | None = Field(ge=1, le=DISCOVERY_PAGE_SIZE)
@@ -332,12 +333,71 @@ class AssignmentUpdate(PrivateReturn):
     )
 
 
+class ResponseConflict(_Row):
+    review_id: LocalReviewId
+    criterion_id: str = Field(pattern=r"^AC-\d{2,}$")
+    earlier_file: int = Field(ge=1, le=DISCOVERY_PAGE_SIZE)
+    updated_file: int = Field(ge=1, le=DISCOVERY_PAGE_SIZE)
+    earlier_complete: bool
+    changed_fields: tuple[str, ...]
+    cleared_fields: tuple[str, ...]
+    set_aside_fields: tuple[str, ...]
+    earlier: ObservationDraft = Field(exclude=True, repr=False)
+    updated: ObservationDraft = Field(exclude=True, repr=False)
+
+    def label(self) -> str:
+        parts = [self.review_id, self.criterion_id]
+        if self.earlier_complete:
+            parts.append("Complete earlier response")
+        for label, fields in (
+            ("Changed", self.changed_fields), ("Cleared", self.cleared_fields),
+            ("New fields set aside", self.set_aside_fields),
+        ):
+            if fields:
+                parts.append(f"{label} " + ", ".join(fields))
+        return " · ".join(parts)
+
+
+class AssignmentUpdateReview(_Row):
+    format: Literal["scopeproof-return-conflicts-v1"] = "scopeproof-return-conflicts-v1"
+    preview_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    conflicts: tuple[ResponseConflict, ...]
+    independent_additions: int = Field(ge=0)
+    guidance: str = (
+        "Keep both originals. Retaining an earlier response sets aside the entire update "
+        "for that check, including new fields. Only independent additions can be combined."
+    )
+    candidate: AssignmentUpdate = Field(exclude=True, repr=False)
+
+    def confirm(self, retained: Sequence[tuple[str, str, str]] = ()) -> AssignmentUpdate:
+        required = {(c.review_id, c.criterion_id, self.preview_sha256) for c in self.conflicts}
+        if len(retained) != len(required) or set(retained) != required:
+            raise ValueError(
+                "Review all conflicts with --inspect-conflicts. Keep each earlier response "
+                "explicitly using the current preview or inspect both originals separately."
+            )
+        if not self.independent_additions:
+            raise ValueError("No newly filled fields on these open checks.")
+        return self.candidate
+
+
 def reconcile_assignment(
     sources: Mapping[str, ReviewState], reviewer: str, issued: bytes,
     files: Sequence[bytes], updates: Sequence[bytes], *,
     manifests: Mapping[str, Sequence[bytes]] | None = None,
 ) -> AssignmentUpdate:
-    """Retain prior responses and allow only additive updates to unfinished checks."""
+    """Without an explicit review, continue to reject every conflict."""
+    return inspect_assignment_update(
+        sources, reviewer, issued, files, updates, manifests=manifests,
+    ).confirm()
+
+
+def inspect_assignment_update(
+    sources: Mapping[str, ReviewState], reviewer: str, issued: bytes,
+    files: Sequence[bytes], updates: Sequence[bytes], *,
+    manifests: Mapping[str, Sequence[bytes]] | None = None,
+) -> AssignmentUpdateReview:
+    """Identify all conflicting answers without merging fields or replacing any response."""
     if not files or not updates:
         raise ValueError("Supply both the earlier returns and the updated working copy.")
     prior = assignment_progress(sources, reviewer, issued, files)
@@ -360,6 +420,7 @@ def reconcile_assignment(
 
     selected = {}
     checks = []
+    conflicts = []
     excluded = 0
     for old, new in zip(prior.checks, revised.checks, strict=True):
         key = old.review_id, old.criterion_id
@@ -374,18 +435,25 @@ def reconcile_assignment(
             continue
         before = observation(earlier, old)
         after = observation(later, new)
-        added = []
+        added, changed, cleared = [], [], []
         if after is not None:
-            if old.response == "Observation supplied":
-                raise ValueError(f"{key[0]} · {key[1]} already has a complete response.")
             for name, value in after.model_dump().items():
                 original = getattr(before, name) if before else ""
                 if original.strip() and value != original:
-                    raise ValueError(
-                        f"{key[0]} · {key[1]} · {name} differs. Inspect both originals separately."
-                    )
+                    (changed if value.strip() else cleared).append(name)
                 if value.strip() and not original.strip():
                     added.append(name)
+        complete = old.response == "Observation supplied"
+        retained = False
+        if before and after and (complete or changed or cleared):
+            conflicts.append(ResponseConflict(
+                review_id=key[0], criterion_id=key[1],
+                earlier_file=old.files[0], updated_file=new.files[0], earlier_complete=complete,
+                changed_fields=tuple(changed), cleared_fields=tuple(cleared),
+                set_aside_fields=tuple(added), earlier=before, updated=after,
+            ))
+            retained = True
+            added = []
         chosen = after if added or before is None else before
         if chosen is None:
             raise ValueError("Choose a response for this assignment.")
@@ -396,8 +464,9 @@ def reconcile_assignment(
             updated_file=new.files[0] if new.files else None,
             source="Updated" if chosen is after else "Earlier",
             added_fields=tuple(added), missing_fields=chosen.missing(),
+            retained_after_conflict=retained,
         ))
-    if not any(c.added_fields for c in checks):
+    if not checks:
         raise ValueError("No newly filled fields on these open checks.")
     plan = _original_plan(sources, reviewer, issued, files, prior, list(selected), manifests)
     sheets = []
@@ -411,7 +480,11 @@ def reconcile_assignment(
     for raw in updates:
         pin.update(sha256(raw).digest())
     pin.update(workbook.return_zip())
-    return AssignmentUpdate(
-        checks=tuple(checks), preview_sha256=pin.hexdigest(), workbook=workbook,
-        excluded_closed=excluded,
+    return AssignmentUpdateReview(
+        preview_sha256=sha256(b"return-conflicts-v1\0" + pin.digest()).hexdigest(),
+        conflicts=tuple(conflicts), independent_additions=sum(bool(c.added_fields) for c in checks),
+        candidate=AssignmentUpdate(
+            checks=tuple(checks), preview_sha256=pin.hexdigest(), workbook=workbook,
+            excluded_closed=excluded,
+        ),
     )

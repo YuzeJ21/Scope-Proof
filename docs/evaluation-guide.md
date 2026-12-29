@@ -523,14 +523,21 @@ To bring back the working copy, keep the earlier files selected and turn
 on **Reconcile a resumed return**. Choose the updated ZIP or JSON separately.
 ScopeProof lists the source file, added fields and missing fields for each
 open check. It keeps each observation intact. An update must leave populated
-fields unchanged and cannot replace a complete observation. Resolve conflicts
-against the originals. Only download after reviewing the private contents.
+fields unchanged and cannot replace a complete observation. To keep additions
+on unrelated checks, inspect the changed, cleared and added fields. Turn on
+**Inspect private conflicting fields** only where you can view the answers
+privately. Use **Keep earlier responses intact** for each conflict. This sets
+aside the entire updated answer for that check, including new fields. Keep
+both originals. Only download after reviewing the private contents.
 Inspect the reconciled ZIP by itself against the original assignment.
 
 For the CLI use `--updated-return working.zip` in place of
 `--resume-unfinished`. Keep all earlier `--received` files and restore CI
-for both retained and updated checks. Use the new preview digest with
-`--sheet-zip` and a separate output file.
+for both retained and updated checks. For conflicts, add `--inspect-conflicts`
+to see the field names without their contents. Replace that option with
+`--keep-earlier REVIEW_ID AC_ID CONFLICT_SHA256` for each conflict you reviewed.
+Use the resulting return preview digest with `--sheet-zip` and a separate
+output file.
 
 If a build changed while the worksheets were out, select the replacement
 reviews. Under **Returned verification sheets**, choose **Plan fresh checks

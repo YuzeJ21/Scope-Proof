@@ -370,3 +370,63 @@ def test_changed_original_and_modified_returns_stay_disputed(tmp_path):
     result = assignment_progress(states, "QA", disputed, [raw])
     assert result.checks[0].current == "Context changed"
     assert result.checks[0].response == "Blank"
+
+
+def competing_updates(store):
+    states, issued, earlier, updates = resumed_pack(store)
+    current = json.loads(earlier)
+    current["checks"][0]["observation"]["result"] = "Private replacement"
+    current["checks"][1]["observation"].update(
+        environment="", scenario="Private added field", result="Private added outcome",
+    )
+    revised = WorksheetArchive(sheets=(read_sheet(json.dumps(current).encode()), updates.sheets[1]))
+    return states, issued, earlier, revised
+
+
+def test_retain_complete_and_changed_drafts_as_whole_checks_then_use_independent_additions(
+    tmp_path, capsys,
+):
+    store = JsonReviewStore(tmp_path / "reviews")
+    states, issued, earlier, revised = competing_updates(store)
+    original, other = states
+    path = tmp_path / "working.zip"
+    path.write_bytes(revised.return_zip())
+    args = [*follow_up_args(store, tmp_path, states, issued, earlier),
+            "--updated-return", str(path)]
+    assert main([*args, "--inspect-conflicts"]) == 0
+    raw = capsys.readouterr().out
+    assert all(s not in raw for s in ("Private ", "private environment", "local-run-"))
+    review = json.loads(raw)
+    full, draft = review["conflicts"]
+    assert full["earlier_complete"] and full["changed_fields"] == ["result"]
+    assert not draft["earlier_complete"] and draft["cleared_fields"] == ["environment"]
+    assert set(draft["set_aside_fields"]) == {"scenario", "result"}
+    pin = review["preview_sha256"]
+    keep = ["--keep-earlier", original, "AC-01", pin]
+    rest = ["--keep-earlier", original, "AC-03", pin]
+    for bad in ([], keep, keep * 2, [*keep, "--keep-earlier", other, "AC-01", pin],
+                [*keep, *rest[:-1], "0" * 64], [*keep, *rest, "--inspect-conflicts"]):
+        with pytest.raises(SystemExit):
+            main([*args, *bad])
+        captured = capsys.readouterr()
+        assert not captured.out and "Private " not in captured.err
+    approved = [*args, *keep, *rest]
+    assert main(approved) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["preview_sha256"] != pin
+    assert [r["source"] for r in preview["checks"]] == ["Earlier", "Earlier", "Updated"]
+    assert all(r["retained_after_conflict"] for r in preview["checks"][:2])
+    target = tmp_path / "combined.zip"
+    command = [*approved, "--sheet-zip", preview["preview_sha256"], "--output", str(target)]
+    assert main(command) == 0
+    combined = WorksheetArchive.read(target.read_bytes(), returns_only=True)
+    assert combined.sheets == (read_sheet(earlier), revised.sheets[1])
+    assert path.read_bytes() == revised.return_zip()
+    assert all(store.load(k) == s for k, s in states.items())
+    changed = revised.sheets[0]
+    edit = changed.checks[0].observation.model_copy(update={"result": "Another replacement"})
+    path.write_bytes(WorksheetArchive(
+        sheets=(changed.with_observation(0, edit), revised.sheets[1]),
+    ).return_zip())
+    with pytest.raises(SystemExit):
+        main(approved)

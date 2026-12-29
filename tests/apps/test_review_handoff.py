@@ -2253,3 +2253,48 @@ def test_explicit_batch_idea_selection_is_scoped_and_reversible(monkeypatch, tmp
     with pytest.raises(DeferredExportUnavailable):
         exported()
     assert all(store.load(k) == state for k, state in records.items())
+
+
+def test_resumed_return_conflict_review_preserves_earlier_fields_and_expires(monkeypatch):
+    from scopeproof_core.verification.session import read_sheet
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.verification.test_assignment_progress import competing_updates
+
+    store = JsonReviewStore(default_local_review_directory())
+    states, issued, earlier, updates = competing_updates(store)
+    files = _capture_downloads(monkeypatch, "Download reconciled return ZIP")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(states)).run()
+    app.toggle(key="track_worksheets").set_value(True).run()
+    app.file_uploader(key="issued_worksheets").set_value(
+        ("issued.zip", issued, "application/zip"),
+    ).run()
+    app.text_input(key="handoff_reviewer").set_value("QA").run()
+    app.file_uploader(key="handoff_sheets").set_value([
+        ("old.json", earlier, "application/json"),
+    ]).run()
+    app.toggle(key="reconcile_assignments").set_value(True).run()
+    app.file_uploader(key="updated_return").set_value(
+        ("return.zip", updates.return_zip(), "application/zip"),
+    ).run()
+    assert not app.exception
+    assert not any("Private replacement" in w.value for w in [*app.warning, *app.text])
+    next(t for t in app.toggle if t.label == "Inspect private conflicting fields").set_value(
+        True,
+    ).run()
+    assert any("Private replacement" in t.value for t in app.text)
+    retain = next(m for m in app.multiselect if m.label == "Keep earlier responses intact")
+    assert len(retain.options) == 2 and not retain.value and not files
+    app.multiselect(key=retain.key).set_value(retain.options[:1]).run()
+    assert not any(c.label.startswith("Include private observations") for c in app.checkbox)
+    app.multiselect(key=retain.key).set_value(retain.options).run()
+    choice = next(c for c in app.checkbox if c.label.startswith("Include private observations"))
+    choice.check().run()
+    assert not app.exception
+    download = files[-1]
+    book = WorksheetArchive.read(download(), returns_only=True)
+    assert book.sheets == (read_sheet(earlier), updates.sheets[1])
+    app.multiselect(key=retain.key).set_value([]).run()
+    with pytest.raises(DeferredExportUnavailable):
+        download()
+    assert all(store.load(k) == s for k, s in states.items())
