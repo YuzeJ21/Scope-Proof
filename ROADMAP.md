@@ -91,7 +91,10 @@ without interpreting note presence as execution or coverage.
 
 Compare two saved builds of a PR and plan a session from changes. Inspect
 affected decisions alongside other open checks. When requirements differ,
-review the changed wording separately. When an offline check has the same
+review the changed wording separately. Compare the two selected requirements’
+CI links using a manifest per build. Locate missing and reassigned tests,
+conflicting reports and skips without applying old mappings to new wording.
+When an offline check has the same
 wording under another open ID, compare the question and required evidence
 level before adding a blank check. No earlier decision carries forward.
 

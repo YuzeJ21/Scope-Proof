@@ -133,6 +133,7 @@ from scopeproof_core.reviews.lifecycle import (
     append_runtime_change_request,
     new_review_state,
 )
+from scopeproof_core.reviews.requirement_links import compare_test_links
 from scopeproof_core.reviews.resolution_history import current_change_observation, recheck_cautions
 from scopeproof_core.reviews.saved_comparison import SavedComparisonSelection
 from scopeproof_core.schemas.models import (
@@ -1432,6 +1433,8 @@ def _handoff(args: argparse.Namespace) -> int:
     suggest_rules = args.rule_request or args.rule_reply is not None
     if args.find_rules is not None and (not args.trace or not args.find_rules):
         raise ValueError("Use --find-rules with --trace and another selected build.")
+    if args.test_links and not args.compare_checks:
+        raise ValueError("Use --test-links with --compare-checks and two selected requirements.")
     if args.rule_pair and not args.compare_checks:
         raise ValueError("Use sentence positions only with --compare-checks.")
     if suggest_rules and not (args.compare_checks or args.find_rules or args.issue_rewrites):
@@ -1719,6 +1722,18 @@ def _handoff(args: argparse.Namespace) -> int:
             _print_check(shared_evidence(packet, sources).export())
         elif args.compare_checks:
             pair = compare_selected_checks(packet, sources, *args.compare_checks)
+            if args.test_links:
+                a, cid, b, other = args.compare_checks
+                left, right = [
+                    _read_bounded_regular_file(
+                        Path(file), max_bytes=MAX_CI_STATUS_BYTES, label="CI manifest",
+                    ) for file in args.test_links
+                ]
+                links = compare_test_links(
+                    sources[a].bundle, cid, left, sources[b].bundle, other, right,
+                )
+                _print_check(links.export().rstrip("\n"))
+                return 0
             if args.plan_side:
                 first, second = args.rule_pair
                 plan = rule_sheet_plan(
@@ -2919,6 +2934,10 @@ def _parser() -> argparse.ArgumentParser:
         help="Look for the rule across another build with --trace. Includes private wording.",
     )
     comparison_rules = handoff.add_mutually_exclusive_group()
+    comparison_rules.add_argument(
+        "--test-links", nargs=2, metavar=("A.json", "B.json"),
+        help="Compare one CI manifest per requirement in --compare-checks order",
+    )
     comparison_rules.add_argument(
         "--rule-pair", nargs=2, type=int, metavar=("ANCHOR", "OTHER"),
         help="Show local verification questions for two numbered sentences in --compare-checks",

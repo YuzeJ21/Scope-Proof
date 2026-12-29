@@ -231,6 +231,20 @@ evidence selection. The download omits paths, source text and reviewer notes.
 Use `scopeproof handoff A B --compare-checks A AC-01 B AC-03` for the same
 summary. The comparison never carries a decision from A to B.
 
+Select **Compare test links** here or under **Compare saved requirements**.
+Choose one confirmed requirement per build and the corresponding CI manifest
+for each. For the CLI add `--test-links A.json B.json` to the command above.
+Each file needs its own matching requirements and a run on its reviewed commit.
+Changing the pair within the saved requirements view keeps both reports.
+
+Read A’s test list first. **Linked elsewhere in B** means the same test ID
+appears under another requirement, even if that test passed. **Absent from B**
+means no declared link anywhere in B. A declared test with no result still
+has a position. Check the numbered runs for conflicts, skips and results on
+other commits. **Show local test IDs** reveals names for local inspection.
+The download includes positions and fingerprints and omits names and wording.
+Confirm what the tests assert before relying on any reported result.
+
 If you don’t know where a rule moved, choose **Find related rules across
 this build** before selecting the other requirement. Read the sentences
 that match literally or share at least two words. The list can show one

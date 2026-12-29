@@ -9,6 +9,7 @@ import streamlit as st
 
 from apps.web.deferred_exports import DeferredExportUnavailable, _leased_download
 from apps.web.replan_wording import offer_wording_leads
+from apps.web.requirement_links import render_test_links
 from apps.web.source_attachment import block_source_context, source_authority_guard
 from scopeproof_core.github.attempt_check import inspect_selected_attempts
 from scopeproof_core.github.client import GitHubIngestionError, PrivateOrInaccessibleRepository
@@ -250,6 +251,7 @@ def continue_inbox_after_decision(
 def retire_handoff_download() -> None:
     for name in (
         "file_comparison_lease", "history_comparison_lease", "history_file_lease",
+        "saved_test_links_lease", "inbox_test_links_lease",
         "shared_issue_lease", "issue_pack_lease", "rule_pack_lease", "handoff_differences_lease",
         "requirement_trace_lease", "ci_pack_lease", "reuse_lease", "reassessment_pack_lease",
         "replan_pack_lease", "follow_up_pack_lease", "selected_evidence_lease", "resume_pack_lease",
@@ -1570,6 +1572,11 @@ def _compare_checks(
             ):
                 return InboxTarget(side.review_id, side.check.criterion_id)
 
+    render_test_links(
+        sources[anchor].bundle, sources[other].bundle, context=digest,
+        lease_key="inbox_test_links_lease", pair=(cid, other_id),
+        locked=lambda: locked_handoff_sources(store, tuple(expected), expected=expected),
+    )
     if lead:
         _, sentences, reviewer, context = lead
         first, second = pair.anchor.local.requirement, pair.other.local.requirement

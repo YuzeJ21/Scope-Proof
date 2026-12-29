@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import TYPE_CHECKING
 
 import streamlit as st
 
 from apps.web.criteria_comparison import DefinitionBaseline
 from apps.web.deferred_exports import SavedComparisonExportLease, deferred_saved_requirements_export
+from apps.web.requirement_links import render_test_links
 from apps.web.scope_file_preview import (
     ScopeFileSelection,
     discard_scope_decision_draft,
@@ -506,6 +508,11 @@ def render_saved_comparison_selector(
                     _render_saved_requirements(
                         diff, requirements_selection,
                         decided={item.criterion_id for item in current.bundle.resolutions},
+                    )
+                    render_test_links(
+                        earlier, current.bundle, lease_key="saved_test_links_lease",
+                        context=sha256(requirements_selection.model_dump_json().encode()).hexdigest(),
+                        locked=lambda: locked_saved_definitions(store, requirements_selection),
                     )
                     requirements_lease.selection = requirements_selection
                     st.download_button(
