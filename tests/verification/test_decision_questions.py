@@ -180,3 +180,62 @@ def test_explanation_never_prints_terminal_controls(tmp_path, capsys):
         ])
     result = capsys.readouterr()
     assert not result.out and "unsafe to display" in result.err
+
+
+def test_review_and_choose_cases_outside_an_assistant_reply_without_resubmitting(
+    tmp_path, capsys,
+):
+    from scopeproof_core.verification.session import read_sheet, review_session
+
+    text = "Export at most 10 rows. Never resend. Display completion. Export only if approved."
+    state = new_review_state(_fixture(text=text))
+    path = JsonReviewStore(tmp_path).save(state)
+    before = path.read_bytes()
+    args = [
+        "explain", state.review.review_id, "--criterion", "AC-01", "--storage-dir", str(tmp_path),
+        "--reviewer", "Private QA",
+    ]
+    assert main([*args, "--challenge-request"]) == 0
+    request = json.loads(capsys.readouterr().out.splitlines()[-1])
+    reply = tmp_path / "questions"
+    choices = [{"sentence": 4, "also": 1, "assumption": "consistency"}]
+    reply.write_text(json.dumps({"context": request["context"], "questions": choices}))
+    ask = [*args, "--challenge-reply", str(reply)]
+    assert main([*ask, "--preview-cases"]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["outside_question"] == [2, 3]
+    assert [o["key"] for o in preview["options"]] == ["AC-01.1", "AC-01.3"]
+    extra, = preview["additional_options"]
+    assert extra["key"] == "AC-01.2" and extra["guide"]["quote"] == "Never resend."
+    first, omitted, unsupported, last = preview["sentences"]
+    assert first["questions"] == last["questions"] == [1]
+    assert not omitted["questions"] and omitted["cases"] == ["AC-01.2"]
+    assert not unsupported["cases"] and unsupported["wording"] == "Display completion."
+    pin = ["--cases-sha256", preview["preview_sha256"]]
+    pick = ["--case", "AC-01.3", "--additional-case", "AC-01.2"]
+    assert main([*ask, *pin, *pick]) == 0
+    result = capsys.readouterr().out
+    assert all(v not in result for v in ("consistency", "Private QA", request["context"]))
+    sheet = read_sheet(result.encode())
+    check, = sheet.checks
+    assert [g.sentence for g in check.scenarios] == [2, 4]
+    assert not any(check.observation.model_dump().values())
+    assert review_session(state.bundle, "Private QA", result.encode()).checks[0].status == "Open"
+    for invalid in (
+        ["--case", "AC-01.2"], ["--additional-case", "AC-01.3"],
+        [*pick, "--additional-case", "AC-01.2"],
+    ):
+        with pytest.raises(SystemExit):
+            main([*ask, *pin, *invalid])
+        assert not capsys.readouterr().out
+    reply.write_text(json.dumps({"context": request["context"], "questions": []}))
+    with pytest.raises(SystemExit):
+        main([*ask, *pin, "--additional-case", "AC-01.2"])
+    assert main([*ask, "--preview-cases"]) == 0
+    empty = json.loads(capsys.readouterr().out)
+    assert not empty["options"] and len(empty["additional_options"]) == 3
+    assert main([*ask, "--cases-sha256", empty["preview_sha256"],
+                 "--additional-case", "AC-01.1"]) == 0
+    sheet = read_sheet(capsys.readouterr().out.encode())
+    assert [s.focus for s in sheet.checks[0].scenarios] == ["boundary"]
+    assert path.read_bytes() == before

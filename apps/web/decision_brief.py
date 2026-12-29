@@ -81,7 +81,7 @@ def render_decision_brief(
                 "Plan separate checks for sentences without cases · "
                 + ", ".join(map(str, menu.without_cases))
             )
-        if menu.options:
+        if menu.options or menu.sentences:
             st.caption(menu.guidance)
             offer_question_worksheet(bundle, reviewer, cid, digests, menu, prepare)
 

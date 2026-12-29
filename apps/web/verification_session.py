@@ -17,6 +17,7 @@ from apps.web.view_models import EXTERNAL_VERIFICATION_LABEL
 from scopeproof_core.reviews.comparison import ReviewComparison
 from scopeproof_core.schemas.models import ReviewBundle
 from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES, CheckIdea
+from scopeproof_core.verification.decision_questions import ChallengeCases
 from scopeproof_core.verification.interaction_guide import InteractionGuide
 from scopeproof_core.verification.interactions import (
     QUESTIONS,
@@ -362,22 +363,45 @@ def _offer_sheet(
 
 
 def offer_question_worksheet(
-    bundle: ReviewBundle, reviewer: str, cid: str, digests: tuple[str, ...], menu: ScenarioMenu,
+    bundle: ReviewBundle, reviewer: str, cid: str, digests: tuple[str, ...], menu: ChallengeCases,
     prepare: Callable[[ExportRenderer], Callable[[], str]],
 ) -> None:
-    guides = {item.key: item.guide for item in menu.options}
+    guides = {item.key: item.guide for item in (*menu.options, *menu.additional_options)}
     choices = st.multiselect(
-        "Cases from this question", list(guides), key=f"decision_cases_{menu.preview_sha256}",
+        "Cases from this question", [o.key for o in menu.options],
+        key=f"decision_cases_{menu.preview_sha256}",
         format_func=lambda key: guides[key].label(), max_selections=20,
         help="Select unrun cases. A private worksheet includes the full confirmed requirement.",
-    )
-    if not choices:
+    ) if menu.options else []
+    extra = st.multiselect(
+        "Cases outside the reply", [o.key for o in menu.additional_options],
+        key=f"decision_extra_{menu.preview_sha256}",
+        format_func=lambda key: guides[key].label(), max_selections=20,
+        help="Review local scenarios for sentences the assistant left out. None run automatically.",
+    ) if menu.additional_options else []
+    selected = set(choices + extra)
+    if menu.sentences:
+        st.caption(
+            "Compare the reply with every confirmed sentence. A question or a selected case "
+            "cannot establish coverage. Plan checks separately where no local case is available."
+        )
+        st.dataframe([{
+            "Sentence": row.number,
+            "Confirmed wording": row.wording,
+            "Reply questions": ", ".join(map(str, row.questions)) or "Omitted",
+            "Local cases": ", ".join(row.cases) or "Plan manually",
+            "Selected cases": ", ".join(k for k in row.cases if k in selected) or "—",
+        } for row in menu.sentences], hide_index=True)
+    if not selected:
         return
-    for key in choices:
-        st.text(guides[key].text())
+    if len(selected) > 20:
+        st.warning("Choose up to 20 cases in total across both lists.")
+        return
+    chosen = menu.select_cases(menu.preview_sha256, choices, extra)
+    for guide in chosen[cid]:
+        st.text(guide.text())
     sheet = export_session(
-        bundle, reviewer, [cid], planned_ci=digests,
-        guides=menu.select(menu.preview_sha256, choices),
+        bundle, reviewer, [cid], planned_ci=digests, guides=chosen,
     )
     _offer_sheet(sheet, menu.preview_sha256, prepare, question=True)
 

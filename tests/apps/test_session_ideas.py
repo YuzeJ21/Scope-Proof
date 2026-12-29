@@ -268,3 +268,53 @@ def test_reviewer_selects_one_supplement_and_changing_reply_expires_it(monkeypat
     assert _field(app, "Observed result (required)").value == "A restricted row was exported"
     assert _field(app, "Runtime scenario (required)").value == "Different access scopes"
     assert path.read_bytes() == original
+
+
+def test_review_omitted_rules_and_keep_explicit_choices_separate(monkeypatch):
+    import pytest
+
+    from tests.verification.test_session_scenarios import scenario_state
+
+    downloads = _capture_downloads(monkeypatch, "Download question worksheet")
+    state = scenario_state()
+    path = JsonReviewStore(default_local_review_directory()).save(state)
+    before = path.read_bytes()
+    app = _reopen(new_app(), state.review.review_id)
+    for title in (
+        "Explain this requirement", "Ask a local assistant which assumptions to question",
+    ):
+        next(t for t in app.toggle if t.label == title).set_value(True).run()
+    prompt = next(c.value for c in app.code if "assumptions" in c.value)
+    request = json.loads(prompt.splitlines()[-1])
+
+    def reply(questions):
+        field = next(t for t in app.text_area if t.label == "Decision questions (JSON)")
+        field.set_value(json.dumps({"context": request["context"], "questions": questions})).run()
+        assert not app.exception
+
+    def outside():
+        return next(m for m in app.multiselect if m.label == "Cases outside the reply")
+
+    reply([{"sentence": 3, "assumption": "scope"}])
+    assert len(outside().options) == 2 and not outside().value and not downloads
+    next(m for m in app.multiselect if m.label == "Cases from this question").set_value(
+        ["AC-01.3"],
+    ).run()
+    first = downloads[-1]
+    outside().set_value(["AC-01.2"]).run()
+    with pytest.raises(DeferredExportUnavailable):
+        first()
+    second = downloads[-1]
+    check, = json.loads(second())["checks"]
+    assert [g["sentence"] for g in check["scenarios"]] == [2, 3]
+    assert not any(check["observation"].values())
+    table, = [d.value for d in app.dataframe if "Reply questions" in d.value]
+    assert list(table["Selected cases"]) == ["—", "AC-01.2", "AC-01.3"]
+    reply([])
+    with pytest.raises(DeferredExportUnavailable):
+        second()
+    assert len(outside().options) == 3 and not outside().value
+    outside().set_value(["AC-01.2"]).run()
+    _click(app, "Fill question worksheet here")
+    assert any("Never resend" in t.value for t in app.text)
+    assert not _field(app, "What did you observe?").value and path.read_bytes() == before

@@ -934,14 +934,16 @@ def _print_check(output: str) -> None:
 
 
 def _explain(args: argparse.Namespace) -> int:
-    cases = args.preview_cases or args.case or args.cases_sha256 is not None
+    selected = bool(args.case or args.additional_case)
+    cases = args.preview_cases or selected or args.cases_sha256 is not None
     if cases and (
         not args.reviewer.strip() or (not args.challenge and args.challenge_reply is None)
-        or bool(args.case) != (args.cases_sha256 is not None) or (args.preview_cases and args.case)
+        or selected != (args.cases_sha256 is not None) or (args.preview_cases and selected)
+        or (args.additional_case and args.challenge_reply is None)
     ):
         raise ValueError(
             "Choose a reviewer and a manual question or reply. Use --preview-cases first, "
-            "then --case with --cases-sha256."
+            "then --case or --additional-case with --cases-sha256."
         )
     if (args.challenge_request or args.challenge_reply is not None) and not args.reviewer.strip():
         raise ValueError("Supply --reviewer for a local assistant request or reply.")
@@ -968,7 +970,9 @@ def _explain(args: argparse.Namespace) -> int:
                 else:
                     _print_check(export_session(
                         state.bundle, args.reviewer, [args.criterion], planned_ci=digests,
-                        guides=menu.select(args.cases_sha256, args.case),
+                        guides=menu.select_cases(
+                            args.cases_sha256, args.case, args.additional_case,
+                        ),
                     ))
                 return 0
             text = challenge_text(
@@ -2794,6 +2798,10 @@ def _parser() -> argparse.ArgumentParser:
     explain.add_argument(
         "--case", action="append", default=[], metavar="ID.N",
         help="Create a blank worksheet for the selected cases. Repeat per case.",
+    )
+    explain.add_argument(
+        "--additional-case", action="append", default=[], metavar="ID.N",
+        help="Choose a local case outside the reply from additional_options. Repeat per case.",
     )
     explain.add_argument("--cases-sha256", help="Digest from --preview-cases")
     explain.set_defaults(handler=_explain)

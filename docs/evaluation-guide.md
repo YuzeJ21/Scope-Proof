@@ -1536,16 +1536,21 @@ reviewer, requirement or input files requires a new request. Keep CLI
 requests in the CLI and workbench requests in that workbench.
 
 For an open check, select **Cases from this question**. A manual question
-covers the full requirement. A reviewed reply narrows the cases to the
-sentences it selected, including any paired sentence. Inspect the remaining
-wording separately. The cases come from local rules and have not been run.
-**Fill question worksheet here** opens blank observations. You can also
-download the worksheet for offline use.
+covers the full requirement. For a reviewed reply, compare each sentence
+with the numbered questions and the cases you chose. Use **Cases outside
+the reply** to add a local scenario for an omitted sentence, even when the
+reply suggested nothing. Plan separate checks for wording without a local
+scenario. You can choose up to 20 cases in total. The cases come from
+local rules and have not been run. **Fill question worksheet here** opens
+blank observations. You can also download the worksheet for offline use.
 
 In the CLI add `--preview-cases` to the reply command above or to a manual
 challenge with `--reviewer QA`. Replace the preview flag with
 `--cases-sha256 PREVIEW_SHA256 --case AC-01.1` using a listed case ID.
-Repeat `--case` to select several. Save the JSON as a verification session.
+For a reply, inspect `sentences` for omitted wording and use
+`--additional-case AC-01.2` for an ID listed in `additional_options`.
+Choose cases from either list or both. Repeat each flag for more cases.
+Save the JSON as a verification session.
 The sheet contains confirmed wording, chosen instructions and any planned
 CI fingerprints. It omits the assistant reply and decision notes.
 

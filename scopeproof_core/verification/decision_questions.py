@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Literal, get_args
@@ -13,10 +14,15 @@ from scopeproof_core.reviews.ci_comparison import ConflictingObservation
 from scopeproof_core.reviews.ci_status import CriterionCIStatus
 from scopeproof_core.schemas.models import EvidenceType, ReviewBundle
 from scopeproof_core.schemas.strict_json import require_unique_json_fields
-from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES
+from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES, ScenarioGuide
 from scopeproof_core.verification.decision_brief import DecisionBrief
 from scopeproof_core.verification.plan import sentence_spans
-from scopeproof_core.verification.session import ScenarioMenu, export_session, read_sheet
+from scopeproof_core.verification.session import (
+    ScenarioMenu,
+    ScenarioOption,
+    export_session,
+    read_sheet,
+)
 
 _Assumption = Literal["coverage", "scope", "execution", "consistency"]
 ASSUMPTIONS = get_args(_Assumption)
@@ -194,7 +200,17 @@ def _questions(
     raise ValueError("Choose a supported assumption.")
 
 
+class SentencePlan(BaseModel):
+    model_config = _STRICT
+    number: int = Field(gt=0)
+    wording: str
+    questions: tuple[int, ...]
+    cases: tuple[str, ...]
+
+
 class ChallengeCases(ScenarioMenu):
+    sentences: tuple[SentencePlan, ...] = Field(default=(), exclude_if=lambda v: not v)
+    additional_options: tuple[ScenarioOption, ...] = Field(default=(), exclude_if=lambda v: not v)
     outside_question: tuple[int, ...]
     without_cases: tuple[int, ...]
     guidance: str = (
@@ -202,6 +218,23 @@ class ChallengeCases(ScenarioMenu):
         "Review omitted sentences and plan unsupported cases separately. These suggestions "
         "have not been run. A blank worksheet never records a decision."
     )
+
+    def select_cases(
+        self, digest: str, choices: Sequence[str], additional: Sequence[str],
+    ) -> dict[str, tuple[ScenarioGuide, ...]]:
+        """Reviewers may restore omitted guides, never as if the assistant selected them."""
+        if (
+            set(choices) - {o.key for o in self.options}
+            or set(additional) - {o.key for o in self.additional_options}
+            or len(choices) + len(additional) > 20
+        ):
+            raise ValueError("Choose up to 20 cases from their respective lists in this preview.")
+        # Restore original guide order even when the first sentence came from an omission.
+        options = sorted(
+            (*self.options, *self.additional_options), key=lambda o: int(o.key.rsplit(".", 1)[1]),
+        )
+        full = ScenarioMenu(preview_sha256=self.preview_sha256, options=tuple(options))
+        return full.select(digest, [*choices, *additional])
 
 
 def challenge_cases(
@@ -213,9 +246,8 @@ def challenge_cases(
         raise ValueError("Choose one manual question or inspect a local reply first.")
     request = ChallengeRequest.for_brief(brief, context)
     sentences = set(range(1, len(request.sentences) + 1))
-    focus = sentences if reply is None else {
-        n for row in request.read(reply) for n in _positions(row)
-    }
+    questions = request.read(reply) if reply is not None else ()
+    focus = sentences if reply is None else {n for row in questions for n in _positions(row)}
     sheet = read_sheet(export_session(
         bundle, reviewer, [brief.criterion_id], planned_ci=planned_ci,
     ).encode())
@@ -228,12 +260,23 @@ def challenge_cases(
         raise ValueError("Reopen the current decision brief before selecting cases.")
     menu = ScenarioMenu.for_sheet(sheet)
     options = tuple(item for item in menu.options if item.guide.sentence in focus)
-    source = f"manual:{manual}" if reply is None else f"reply:{sha256(reply.encode()).hexdigest()}"
+    source = (
+        f"manual:{manual}" if reply is None else f"reply-v2:{sha256(reply.encode()).hexdigest()}"
+    )
     pin = sha256(
         f"challenge-cases-v1\0{request.context}\0{menu.preview_sha256}\0{source}".encode()
     )
     return ChallengeCases(
         preview_sha256=pin.hexdigest(), options=options,
+        additional_options=tuple(item for item in menu.options if item.guide.sentence not in focus),
+        sentences=tuple(
+            SentencePlan(
+                number=n, wording=wording,
+                questions=tuple(i for i, q in enumerate(questions, 1) if n in _positions(q)),
+                cases=tuple(o.key for o in menu.options if o.guide.sentence == n),
+            )
+            for n, wording in enumerate(request.sentences, 1)
+        ) if reply is not None else (),
         outside_question=tuple(sorted(sentences - focus)),
         without_cases=tuple(sorted(focus - {item.guide.sentence for item in options})),
     )
@@ -253,12 +296,12 @@ def challenge_text(
     if reply is None:
         return request.prompt()
     choices = request.read(reply)
-    if not choices:
-        return "No questions proposed. Inspect the entire requirement and decision brief."
-    lines = []
+    lines = [] if choices else [
+        "No questions proposed. Inspect the entire requirement and decision brief."
+    ]
     included = set()
-    for row in choices:
-        lines.append(f"Optional question · {row.assumption.title()}")
+    for i, row in enumerate(choices, 1):
+        lines.append(f"Optional question · {row.assumption.title()} · Question {i}")
         for n in _positions(row):
             included.add(n)
             lines.append(f"Sentence {n} · {request.sentences[n - 1]}")
