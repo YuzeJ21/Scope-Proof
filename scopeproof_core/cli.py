@@ -175,7 +175,7 @@ from scopeproof_core.storage.json_store import JsonReviewStore
 from scopeproof_core.storage.reassessment_queue import decision_queue
 from scopeproof_core.storage.requirement_trace import compare_selected_checks, trace_requirement
 from scopeproof_core.storage.review_handoff import MAX_HANDOFF_BYTES, locked_handoff_sources
-from scopeproof_core.storage.shared_issues import shared_issues
+from scopeproof_core.storage.shared_issues import issue_rewrites, shared_issues
 from scopeproof_core.verification.assignment_progress import assignment_progress, follow_up_plan
 from scopeproof_core.verification.check_ideas import (
     MAX_REPLY_BYTES,
@@ -1326,8 +1326,8 @@ def _handoff(args: argparse.Namespace) -> int:
         raise ValueError("Use --find-rules with --trace and another selected build.")
     if args.rule_pair and not args.compare_checks:
         raise ValueError("Use sentence positions only with --compare-checks.")
-    if suggest_rules and not (args.compare_checks or args.find_rules):
-        raise ValueError("Choose --compare-checks or --trace with --find-rules.")
+    if suggest_rules and not (args.compare_checks or args.find_rules or args.issue_rewrites):
+        raise ValueError("Choose --compare-checks, --issue-rewrites or --trace with --find-rules.")
     if (suggest_rules or args.plan_side) and not (args.reviewer and args.reviewer.strip()):
         raise ValueError("Choose the reviewer for this local sentence comparison.")
     rule_reply = _read_idea_reply(args.rule_reply, None) if args.rule_reply is not None else None
@@ -1526,6 +1526,21 @@ def _handoff(args: argparse.Namespace) -> int:
                 return 0
             plan = plan.with_scenarios(sources, args.reviewer, args.scenario)
             _output_plan(plan, args)
+        elif args.issue_rewrites:
+            search, _ = issue_rewrites(packet, sources, *args.issue_rewrites, args.reviewer or "")
+            if args.rule_request:
+                _print_check(search.prompt())
+                return 0
+            hints = search.read(rule_reply) if rule_reply is not None else ()
+            lines = [
+                "Private leads from other PRs missing this exact wording. Inspect each saved "
+                "check independently. These suggestions do not establish a match or coverage."
+            ]
+            for pointer, reason in search.leads(hints).items():
+                lines.append(search.describe(pointer, reason))
+            if len(lines) == 1:
+                lines.append("No leads. Review the confirmed requirements manually.")
+            _print_check("\n\n".join(lines))
         elif args.shared_issues:
             _print_check(shared_issues(packet, sources).export())
         elif args.shared_evidence:
@@ -2671,6 +2686,10 @@ def _parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--check-public", action="store_true",
         help="Read public PR metadata once for eligible live GitHub reviews in this selection",
+    )
+    mode.add_argument(
+        "--issue-rewrites", nargs=2, metavar=("REVIEW", "AC_ID"),
+        help="Look for rewrites on other PRs citing the same issue. Includes private wording.",
     )
     mode.add_argument(
         "--shared-issues", action="store_true",

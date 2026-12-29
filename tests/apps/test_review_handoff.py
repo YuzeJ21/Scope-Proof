@@ -477,6 +477,62 @@ def test_shared_issue_to_fresh_checks_and_independent_records(monkeypatch, capsy
         latest()
 
 
+def test_compare_issue_rewrites_and_choose_only_the_needed_worksheets(monkeypatch):
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.storage.test_shared_issues import split_reviews
+
+    store = JsonReviewStore(default_local_review_directory())
+    records = split_reviews(rewrite=True)
+    files = [store.save(s) for s in records.values()]
+    before = [p.read_bytes() for p in files]
+    packs = _capture_downloads(monkeypatch, "Download shared issue worksheets")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(records)).run()
+    app.toggle(key="inspect_shared_issues").set_value(True).run()
+    next(s for s in app.selectbox if s.label == "Confirmed wording").set_value(2).run()
+    next(t for t in app.toggle if t.label == "Look for rewritten checks").set_value(True).run()
+    next(t for t in app.text_input if t.label == "Shared issue worksheet reviewer").set_value(
+        "QA",
+    ).run()
+    next(t for t in app.toggle if t.label == "Ask about shared issue rewrites").set_value(
+        True,
+    ).run()
+    prompt = next(c.value for c in app.code if "Look for a rule rewritten" in c.value)
+    reply = json.dumps({
+        "context": json.loads(prompt.splitlines()[-1])["context"],
+        "matches": [{"anchor": 1, "requirement": 1, "other": 1}],
+    })
+    next(t for t in app.text_area if t.label == "Proposed issue rewrites").set_value(reply).run()
+    select = next(m for m in app.multiselect if m.label == "Possible rewrites to inspect")
+    assert not select.value and len(select.options) == 2
+    select.set_value([0, 1]).run()
+    assert not app.exception
+    assert any("put category before id" in t.value for t in app.code)
+    assert any("No verbatim match" in t.value for t in app.text)
+    next(t for t in app.toggle if t.label == "Inspect evidence for these issue checks").set_value(
+        True,
+    ).run()
+    assert sum("Decision brief ·" in t.value for t in app.text) == 3
+    assert any("Static sources only" in t.value for t in app.text)
+    picks = next(m for m in app.multiselect if m.label == "Open checks to verify separately")
+    assert not picks.value and len(picks.options) == 3 and not packs
+    picks.set_value([o for o in picks.options if "AC-03" in o]).run()
+    next(c for c in app.checkbox if c.label.startswith("Include the selected")).check().run()
+    issued = packs[-1]
+    sheets = WorksheetArchive.read(issued(), issued_only=True).sheets
+    assert len(sheets) == 2
+    assert [s.checks[0].requirement for s in sheets] == [
+        records[r].bundle.criteria[2].text for r in ["a", "b"]
+    ]
+    next(t for t in app.text_area if t.label == "Proposed issue rewrites").set_value(
+        reply + " ",
+    ).run()
+    with pytest.raises(DeferredExportUnavailable):
+        issued()
+    assert not next(m for m in app.multiselect if m.label == "Possible rewrites to inspect").value
+    assert not app.exception and [p.read_bytes() for p in files] == before
+
+
 def test_check_shared_issue_and_revisit_only_associated_reviews():
     from unittest.mock import patch
 

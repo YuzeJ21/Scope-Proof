@@ -14,13 +14,15 @@ from tests.github.test_selected_public_sources import public_state, ticket_revie
 from tests.verification.test_plan import _refresh
 
 
-def split_reviews():
+def split_reviews(*, rewrite=False):
     first = ticket_review("a", 1)
     second = ticket_review("b", 2, revision="2026-11-30T00:00:00Z")
     bundle = second.bundle
     bundle.resolutions = []
     a, b, c = bundle.criteria
     a.text, b.text, c.text = b.text, a.text, a.text
+    if rewrite:
+        c.text = "Require the CSV header to put category before id."
     b.required_evidence_level = type(b.required_evidence_level).E4
     bundle.source_text = "\n".join(row.text for row in bundle.criteria)
     old = bundle.review.criteria_source_provenance
@@ -67,6 +69,46 @@ def test_split_issue_uses_exact_wording_and_keeps_every_decision_local(tmp_path,
     assert absent["missing_verbatim"] == ["b"]
     assert not absent["decisions_differ"]
     assert all(store.load(k) == v for k, v in records.items())
+
+
+def test_search_missing_wording_only_in_other_prs_and_pin_local_suggestions(tmp_path, capsys):
+    records = split_reviews(rewrite=True)
+    records["sibling"] = ticket_review("sibling", 1)
+    store = JsonReviewStore(tmp_path)
+    for s in records.values():
+        store.save(s)
+    args = ["handoff", *records, "--storage-dir", str(tmp_path),
+            "--issue-rewrites", "a", "AC-03"]
+    assert main(args) == 0
+    local = capsys.readouterr().out
+    assert "Shared words" in local and "PR #2 · b · AC-03" in local
+    assert "sibling" not in local and "PRIVATE" not in local
+    args.extend(["--reviewer", "Private QA"])
+    assert main([*args, "--rule-request"]) == 0
+    prompt = capsys.readouterr().out
+    data = json.loads(prompt.splitlines()[-1])
+    assert set(data) == {"anchor", "requirements", "context"}
+    assert len(data["requirements"]) == 3
+    assert all(t not in prompt for t in (
+        "PRIVATE", "AC-03", "constructed/export", "Private QA", records["b"].review.head_sha,
+    ))
+    reply = tmp_path / "pointer.json"
+    reply.write_text(json.dumps({
+        "context": data["context"],
+        "matches": [{"anchor": 1, "requirement": 1, "other": 1}],
+    }))
+    inspect = [*args, "--rule-reply", str(reply)]
+    assert main(inspect) == 0
+    leads = capsys.readouterr().out
+    assert "Local suggestion" in leads and "PR #2 · b · AC-01" in leads
+    with pytest.raises(SystemExit):
+        main([*inspect, "--reviewer", "Other"])
+    with pytest.raises(SystemExit):
+        main([*args[:args.index("--issue-rewrites")], "--issue-rewrites", "a", "AC-01"])
+    records["b"].review.tool_version = records["b"].bundle.review.tool_version = "changed"
+    store.save(records["b"])
+    with pytest.raises(SystemExit):
+        main(inspect)
 
 
 def test_same_pr_unsupported_sources_and_changed_selection_do_not_join():

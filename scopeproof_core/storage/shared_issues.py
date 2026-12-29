@@ -1,6 +1,7 @@
 """Offline review of confirmed issue wording across independently decided PRs."""
 
 from collections.abc import Mapping
+from hashlib import sha256
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -22,6 +23,7 @@ from scopeproof_core.storage.review_handoff import (
     ReviewHandoff,
     handoff_from_sources,
 )
+from scopeproof_core.verification.rule_pairs import RuleSearch
 
 
 class _Row(BaseModel):
@@ -141,3 +143,39 @@ def shared_issues(packet: ReviewHandoff, sources: Mapping[str, ReviewState]) -> 
     )
     included = {b.review_id for issue in issues for b in issue.builds}
     return SharedIssues(issues=issues, excluded=tuple(sorted(expected.keys() - included)))
+
+
+def issue_rewrites(
+    packet: ReviewHandoff, sources: Mapping[str, ReviewState], anchor: str, cid: str,
+    reviewer: str,
+) -> tuple[RuleSearch, tuple[tuple[str, str], ...]]:
+    """Search only missing exact matches from different PRs sharing the confirmed issue."""
+    comparison = shared_issues(packet, sources)
+    for issue in comparison.issues:
+        origin = next((b for b in issue.builds if b.review_id == anchor), None)
+        if origin is None:
+            continue
+        rule = next((r for r in issue.rules if any(
+            m.review_id == anchor and m.check.criterion_id == cid for m in r.matches
+        )), None)
+        if not rule:
+            break
+        wording = {}
+        positions = []
+        for build in issue.builds:
+            rid = build.review_id
+            if rid not in rule.missing_verbatim or build.pr_number == origin.pr_number:
+                continue
+            for c in sources[rid].bundle.criteria:
+                wording[f"PR #{build.pr_number} · {rid} · {c.criterion_id}"] = c.text
+                positions.append((rid, c.criterion_id))
+        if not wording:
+            break
+        source = next(c.text for c in sources[anchor].bundle.criteria if c.criterion_id == cid)
+        pin = sha256(comparison.export().encode()).hexdigest()
+        search = RuleSearch.for_build(
+            source, wording, selection=f"issue:{pin}:{anchor}:{cid}",
+            other="missing-exact-wording", reviewer=reviewer,
+        )
+        return search, tuple(positions)
+    raise ValueError("Choose wording missing from another PR citing the same issue.")

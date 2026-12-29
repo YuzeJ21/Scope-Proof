@@ -46,7 +46,7 @@ from scopeproof_core.storage.review_handoff import (
     locked_handoff_sources,
     locked_review_handoff,
 )
-from scopeproof_core.storage.shared_issues import SharedIssue, shared_issues
+from scopeproof_core.storage.shared_issues import SharedIssue, issue_rewrites, shared_issues
 from scopeproof_core.verification.assignment_progress import (
     AssignmentProgress,
     assignment_progress,
@@ -58,6 +58,7 @@ from scopeproof_core.verification.ci_files import (
     match_ci_files,
     restored_ci_files,
 )
+from scopeproof_core.verification.decision_brief import decision_brief
 from scopeproof_core.verification.handoff_returns import compare_returns, reconcile_returns
 from scopeproof_core.verification.plan import verification_plans
 from scopeproof_core.verification.reassessment import compare_for_rechecks, distinct_recheck_target
@@ -684,7 +685,7 @@ def _offer_sheets(
         lease_key, title, receipt_label = "replan_pack_lease", "replanned", "replanned"
     elif reassessment:
         lease_key, title, receipt_label = "reassessment_pack_lease", "reassessment", "reassessment"
-    elif batch == "shared_issue":
+    elif batch.startswith("shared_issue_"):
         lease_key, title, receipt_label = "issue_pack_lease", "shared issue", "shared issue"
     elif batch:
         lease_key, title, receipt_label = "ci_pack_lease", "CI follow-up", "CI follow-up"
@@ -777,6 +778,79 @@ def _issue_checks(
     return choices
 
 
+def _inspect_issue_rewrites(
+    packet: ReviewHandoff, sources: dict[str, ReviewState], origin: tuple[str, str],
+    reviewer: str, key: str,
+) -> tuple[dict[str, tuple[str, str]], str]:
+    anchor, cid = origin
+    try:
+        search, positions = issue_rewrites(packet, sources, anchor, cid, reviewer)
+    except ValueError:
+        st.caption("Select fewer reviews or inspect the original requirements individually.")
+        return {}, key
+    suggestions = ()
+    raw = ""
+    if st.toggle("Ask about shared issue rewrites", key=f"issue_ai_{key}"):
+        if not reviewer:
+            st.caption("Enter the worksheet reviewer before preparing a local request.")
+        else:
+            st.caption(
+                "Includes the chosen wording and all confirmed requirements on the other "
+                "selected PRs missing it. Inspect for sensitive text before copying to a local "
+                "assistant with tools disabled. ScopeProof sends nothing."
+            )
+            st.code(search.prompt(), language=None, wrap_lines=True)
+            raw = st.text_area(
+                "Proposed issue rewrites", max_chars=MAX_REPLY_BYTES,
+                key=f"issue_reply_{search.context}",
+            )
+            if raw:
+                try:
+                    suggestions = search.read(raw)
+                except ValueError as error:
+                    st.warning(str(error))
+                    return {}, key
+    leads = search.leads(suggestions)
+    if not leads:
+        st.caption("No leads found. Inspect the complete requirements separately.")
+        return {}, key
+    st.caption(
+        "Look for changed limits, conditions or exceptions. A lead leaves the missing match "
+        "open. Review the full requirements before choosing which checks to verify."
+    )
+    options = [search.describe(p, reason).replace("\n", " · ") for p, reason in leads.items()]
+    pin = search.context + sha256(raw.encode()).hexdigest()
+    chosen = st.multiselect(
+        "Possible rewrites to inspect", range(len(options)), key=f"issue_leads_{pin}",
+        format_func=options.__getitem__,
+    )
+    checks = {}
+    if chosen:
+        pointers = list(leads)
+        text = next(c.text for c in sources[anchor].bundle.criteria if c.criterion_id == cid)
+        for index in chosen:
+            pointer = pointers[index]
+            offset = pointer.requirement - 1
+            label = search.ids[offset]
+            rid, other = positions[offset]
+            target = next(c.text for c in sources[rid].bundle.criteria if c.criterion_id == other)
+            st.text(f"Possible rewrite · {label}")
+            if label not in checks:
+                st.code(target, language=None, wrap_lines=True)
+                checks[label] = (rid, other)
+            pair = RuleComparison.for_selection(text, target, selection=pin, reviewer=reviewer)
+            st.text(pair.guide(pointer.sentences(), text, target))
+        if st.toggle("Inspect evidence for these issue checks", key=f"issue_facts_{pin}"):
+            for rid, check in (origin, *checks.values()):
+                state = sources[rid]
+                st.text(f"PR #{state.review.pr_number} · {rid}")
+                try:
+                    st.text(decision_brief(state.bundle, check).text())
+                except ValueError:
+                    st.warning("Reopen this saved review to inspect its incomplete analysis.")
+    return checks, sha256(repr((pin, chosen)).encode()).hexdigest()
+
+
 def _shared_issues(
     store: JsonReviewStore, packet: ReviewHandoff, sources: dict[str, ReviewState],
     expected: dict[str, str], *, blocked: bool,
@@ -825,17 +899,40 @@ def _shared_issues(
         return InboxTarget(*choices[target])
     if blocked:
         return None
-    available = {
-        rid: verification_plans(sources[rid].bundle) for rid in {r for r, _ in choices.values()}
-    }
-    eligible = [title for title, (rid, cid) in choices.items() if cid in available[rid]]
-    if not eligible:
+    origin = choices[target]
+    matches = {rid for rid, _ in choices.values()}
+    missing = any(
+        b.review_id not in matches and b.pr_number != sources[origin[0]].review.pr_number
+        for b in issues[title].builds
+    )
+    explore = missing and st.toggle(
+        "Look for rewritten checks", key=f"issue_rewrites_{selection}_{target}",
+        help="Use the selected issue check to search other PRs missing this exact wording.",
+    )
+    available = {rid: verification_plans(sources[rid].bundle) for rid in matches}
+    eligible = [label for label, (rid, cid) in choices.items() if cid in available[rid]]
+    if not eligible and not explore:
         st.caption("No open checks for this wording in the selected reviews.")
         return None
     reviewer = st.text_input("Shared issue worksheet reviewer", key=f"issue_actor_{pin}").strip()
+    alternatives = {}
+    if explore:
+        alternatives, selection = _inspect_issue_rewrites(
+            packet, sources, origin, reviewer, f"{selection}_{target}",
+        )
+        for label, (rid, cid) in alternatives.items():
+            if rid not in available:
+                available[rid] = verification_plans(sources[rid].bundle)
+            if cid in available[rid]:
+                eligible.append(label)
+        choices.update(alternatives)
+        if not eligible:
+            st.caption("None of these checks are open for verification.")
+            return None
     if reviewer:
         picked = st.multiselect(
-            "Open checks for this wording", eligible, key=f"issue_checks_{selection}",
+            "Open checks to verify separately" if alternatives else "Open checks for this wording",
+            eligible, key=f"issue_checks_{selection}",
             help="Choose the checks to verify independently. Each build gets its own blank sheet.",
         )
         if picked:
@@ -844,7 +941,9 @@ def _shared_issues(
             except ValueError as error:
                 st.warning(str(error))
                 return None
-            _offer_sheets(store, sources, expected, reviewer, plan, batch="shared_issue")
+            _offer_sheets(
+                store, sources, expected, reviewer, plan, batch=f"shared_issue_{selection}",
+            )
     return None
 
 

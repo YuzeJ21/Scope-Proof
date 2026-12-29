@@ -353,6 +353,14 @@ Pick a wording to see its exact matches, missing matches, required evidence,
 exceptions and outstanding checks. Check rewritten or intentionally split
 scope in the original issue. Each decision stays with its own saved build.
 
+If wording is missing on another PR, select the original check and turn on
+**Look for rewritten checks**. Search the other PRs for shared words and
+inspect possible rewrites, including split rules. The optional assistant
+request contains confirmed wording and a fingerprint. Check it for sensitive
+data before using a local assistant with tools disabled. Only numbered
+sentence pointers are accepted. **Inspect evidence for these issue checks**
+keeps decisions and sources separate. A suggestion never closes a missing match.
+
 Use **Open issue check** to inspect a specific decision. To take work offline,
 choose a reviewer and the eligible checks for that wording, then preview and
 confirm the private ZIP. It contains one blank worksheet per chosen build.
@@ -391,6 +399,11 @@ scopeproof handoff REVIEW_A REVIEW_B --shared-issues
 scopeproof handoff REVIEW_A REVIEW_B > handoff.json
 scopeproof handoff REVIEW_A REVIEW_B --check handoff.json
 ```
+
+For a private list of possible rewrites including wording, use
+`scopeproof handoff REVIEW_A REVIEW_B --issue-rewrites REVIEW_A AC-03`.
+Optionally add `--rule-request --reviewer NAME`, then replace
+`--rule-request` with `--rule-reply FILE` to inspect a local reply.
 
 When one PR moves to a different build, select the records you want to
 compare and turn on **Reconcile a changed selection**. The differences
