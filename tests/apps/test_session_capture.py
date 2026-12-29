@@ -29,6 +29,62 @@ def _open(app, raw):
     assert not app.exception
 
 
+def test_record_a_skipped_and_executed_case_without_losing_the_existing_draft(monkeypatch):
+    from scopeproof_core.verification.session import read_sheet
+    from tests.verification.test_session_scenarios import case_sheet
+
+    downloads = _capture_downloads(monkeypatch, "Download return file")
+    state, original = case_sheet()
+    app = new_app()
+    _open(app, original.export().encode())
+    _click(app, "Open checks")
+    _field(app, "Where did you run it?").set_value("Private test lab").run()
+    _field(app, "Artifact reference").set_value("local-run-7").run()
+    _field(app, "What did you check?").set_value("Existing setup").run()
+
+    def select_case(guide, case):
+        choice = next(s for s in app.selectbox if s.label == "Case to record")
+        choice.set_value((guide, case)).run()
+
+    select_case(2, 1)
+    _click(app, "Record why this case was not run")
+    _field(app, "Reason not run").set_value("No second account").run()
+    assert not any(b.label == "Prepare return file" for b in app.button)
+    _click(app, "Add to limitations")
+    assert not _field(app, "What did you observe?").value
+    assert "No second account" in _field(app, "Limitations (optional)").value
+    select_case(1, 2)
+    _click(app, "Record actual case result")
+    assert not _field(app, "Actual input or action").value
+    assert not _field(app, "Observed case result").value
+    _field(app, "Actual input or action").set_value("Used ten rows").run()
+    _click(app, "Append case observation")
+    assert _field(app, "Actual input or action").value == "Used ten rows"
+    _field(app, "Observed case result").set_value("Only nine appeared").run()
+    _click(app, "Append case observation")
+    assert _field(app, "What did you check?").value.startswith("Existing setup\n")
+    assert _field(app, "Where did you run it?").value == "Private test lab"
+    _click(app, "Prepare return file")
+    old = downloads[-1]
+    returned = read_sheet(old().encode())
+    check, = returned.checks
+    assert check.observation.result == "Sentence 1 · Boundary · Case 2 — Only nine appeared"
+    assert "No second account" in check.observation.limitations
+    assert check.observation.artifact_reference == "local-run-7"
+    assert review_session(
+        state.bundle, "Local reviewer", old().encode(),
+    ).checks[0].status == "Inspect observation"
+    _click(app, "Continue editing")
+    with pytest.raises(DeferredExportUnavailable):
+        old()
+    select_case(1, 1)
+    _click(app, "Record actual case result")
+    _field(app, "Actual input or action").set_value("Abandoned edit").run()
+    _click(app, "Cancel case note")
+    assert _field(app, "What did you check?").value == check.observation.scenario
+    assert not app.session_state["review_state"]
+
+
 def test_navigate_to_shared_reference_across_worksheets_without_losing_drafts():
     from scopeproof_core.verification.session import read_sheet
     from scopeproof_core.verification.worksheet_archive import WorksheetArchive

@@ -18,6 +18,51 @@ def scenario_state():
     return new_review_state(_fixture(text=RULES))
 
 
+def case_sheet():
+    from scopeproof_core.verification.check_ideas import scenario_guides
+    from scopeproof_core.verification.session import export_session
+
+    state = scenario_state()
+    sheet = read_sheet(export_session(
+        state.bundle, "Local reviewer", ["AC-01"], guides={"AC-01": scenario_guides(RULES)[:2]},
+    ).encode())
+    return state, sheet
+
+
+def test_case_notes_keep_actuals_and_omissions_separate_with_no_schema_change():
+    from scopeproof_core.verification.session import CaseNote
+
+    state, original = case_sheet()
+    starting = original.export()
+    skipped = original.with_case_note(0, CaseNote(guide=2, case=1, not_run="No second account"))
+    draft = skipped.checks[0].observation
+    assert draft.limitations == "Not run · Sentence 2 · Prohibition · Case 1 — No second account"
+    assert not draft.scenario and not draft.result and len(draft.missing()) == 4
+    observed = skipped.with_case_note(0, CaseNote(
+        guide=1, case=2, setup="Exactly ten rows", result="The file contained only nine rows",
+    ))
+    draft = observed.checks[0].observation
+    assert draft.result == "Sentence 1 · Boundary · Case 2 — The file contained only nine rows"
+    assert draft.scenario == "Sentence 1 · Boundary · Case 2 — Exactly ten rows"
+    assert draft.missing() == ("artifact_reference", "environment")
+    assert original.schema_version == observed.schema_version
+    assert original.checks[0].plan_sha256 == observed.checks[0].plan_sha256
+    assert original.export() == starting
+    assert review_session(
+        state.bundle, "Local reviewer", observed.export().encode(),
+    ).checks[0].status == "Incomplete"
+    for unsafe in (
+        {"setup": "only an input"}, {"result": "only a claim"}, {"not_run": " "},
+        {"setup": "a", "result": "b", "not_run": "c"},
+        {"setup": "a", "result": "x" * 4096}, {"setup": "a", "result": "x\ny"},
+    ):
+        with pytest.raises(ValueError):
+            observed.with_case_note(0, CaseNote(guide=1, case=1, **unsafe))
+    for guide, case in ((1, 99), (3, 1), (0, 1)):
+        with pytest.raises(ValueError):
+            observed.with_case_note(0, CaseNote(guide=guide, case=case, not_run="No control"))
+
+
 def test_select_several_grounded_scenarios_preserving_original_versions(tmp_path, capsys):
     state = scenario_state()
     path = JsonReviewStore(tmp_path).save(state)

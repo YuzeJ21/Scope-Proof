@@ -740,6 +740,15 @@ Choose **Fill these checks here**. Record what you checked, where, the
 artifact reference and what you observed. Leave unperformed checks blank. If the next check used the same environment,
 choose **Reuse environment**. Scenarios, artifacts, results and limitations
 stay separate.
+
+For a guided check, use **Case to record** to add individual case notes.
+**Record actual case result** asks for your input or action and what you
+observed. Both are appended with the sentence, focus and case number.
+**Record why this case was not run** adds only a limitation. Review the
+combined text before returning it. The environment and artifact reference
+apply to the whole check. Explain any exceptions and keep the original
+evidence separate. A note does not confirm coverage of other cases.
+
 Choose **Prepare return file** and then **Review these observations** to
 inspect the draft in the same workbench. Nothing is saved automatically.
 

@@ -40,6 +40,25 @@ class _Record(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True, hide_input_in_errors=True)
 
 
+class CaseNote(_Record):
+    """An explicit reviewer entry. Only append human text and a local case position."""
+
+    guide: int = Field(ge=1, le=20)
+    case: int = Field(ge=1)
+    setup: _Line = ""
+    result: _Line = ""
+    not_run: _Line = ""
+
+    @model_validator(mode="after")
+    def distinct_actions(self) -> CaseNote:
+        if self.not_run:
+            if self.setup or self.result or not self.not_run.strip():
+                raise ValueError("Supply only the reason this case was not run.")
+        elif not self.setup.strip() or not self.result.strip():
+            raise ValueError("Describe both the action and what you observed.")
+        return self
+
+
 class ObservationDraft(_Record):
     artifact_reference: _Line
     scenario: _Text
@@ -179,6 +198,30 @@ class VerificationSheet(_Record):
             schema_version=self.schema_version, context=self.context,
             planned_ci=self.planned_ci, checks=tuple(checks),
         )
+
+    def with_case_note(self, index: int, note: CaseNote) -> VerificationSheet:
+        if not 0 <= index < len(self.checks):
+            raise ValueError("Choose a check on this sheet.")
+        check = self.checks[index]
+        if note.guide > len(check.scenarios):
+            raise ValueError("Choose a guide included in this check.")
+        guide = check.scenarios[note.guide - 1]
+        if note.case > len(guide.cases):
+            raise ValueError("Choose a case in this guide.")
+        label = f"Sentence {guide.sentence} · {guide.focus.title()} · Case {note.case}"
+        fields = check.observation.model_dump()
+
+        def append(field: str, text: str, separator: str = "\n") -> None:
+            fields[field] = separator.join(filter(None, (fields[field], text)))
+
+        if note.not_run:
+            append("limitations", f"Not run · {label} — {note.not_run}")
+        else:
+            append("scenario", f"{label} — {note.setup}")
+            append("result", f"{label} — {note.result}", " | ")
+        updated = self.with_observation(index, ObservationDraft(**fields))
+        updated.export()  # A successful append must still fit in a portable sheet.
+        return updated
 
     def export(self) -> str:
         output = self.model_dump_json(indent=2, exclude_defaults=True)

@@ -15,6 +15,7 @@ from scopeproof_core.schemas.models import ReviewBundle
 from scopeproof_core.verification.ci_files import check_upload_sizes
 from scopeproof_core.verification.handoff_returns import shared_references
 from scopeproof_core.verification.session import (
+    CaseNote,
     ObservationDraft,
     VerificationSheet,
     read_sheet,
@@ -42,6 +43,8 @@ class _Editor:
     editable: tuple[int, ...] = ()
     workbook: WorksheetArchive | None = field(default=None, repr=False)
     position: int = 0
+    case_entry: tuple[int, int, bool] | None = None
+    edit_number: int = 0
 
     def updated_archive(self) -> WorksheetArchive:
         if (
@@ -344,12 +347,80 @@ def _worksheet_list(editor: _Editor, ci: WorkbookCI | None = None) -> None:
         _open_worksheet(book, position, index=index, ci_key=editor.ci_key)
 
 
+def _choose_case(editor: _Editor, key: str) -> None:
+    guides = editor.sheet.checks[editor.index].scenarios
+    labels = {
+        (number, case): f"Sentence {guide.sentence} · {guide.focus.title()} · Case {case} · {text}"
+        for number, guide in enumerate(guides, 1)
+        for case, text in enumerate(guide.cases, 1)
+    }
+    selected = st.selectbox(
+        "Case to record", list(labels), index=None, key=f"{key}_case",
+        format_func=labels.__getitem__, placeholder="Optional · choose a case from this check",
+    )
+    if selected is None:
+        return
+    observed, skipped = st.columns(2)
+    record = observed.button("Record actual case result", key=f"{key}_observed_{selected}")
+    omit = skipped.button("Record why this case was not run", key=f"{key}_skip_{selected}")
+    if record or omit:
+        editor.case_entry = (*selected, omit)
+        st.rerun()
+
+
+def _case_entry(editor: _Editor, key: str, entry: tuple[int, int, bool]) -> None:
+    number, case, skipped = entry
+    guide = editor.sheet.checks[editor.index].scenarios[number - 1]
+    st.text(f"{guide.label()}\nCase {case} · {guide.cases[case - 1]}")
+    st.caption(
+        "This adds an editable note to the current check. Use the same environment and "
+        "artifact reference only if they apply. Leave out credentials and private logs."
+    )
+    values = {}
+    if skipped:
+        values["not_run"] = st.text_input("Reason not run", key=f"{key}_reason", max_chars=4096)
+    else:
+        values["setup"] = st.text_input(
+            "Actual input or action", key=f"{key}_input", max_chars=4096,
+        )
+        values["result"] = st.text_input(
+            "Observed case result", key=f"{key}_actual", max_chars=4096,
+        )
+    if st.button(
+        "Add to limitations" if skipped else "Append case observation", key=f"{key}_append",
+    ):
+        if not all(value.strip() for value in values.values()):
+            st.warning("Enter the reason." if skipped else "Enter both your action and the result.")
+        else:
+            try:
+                note = CaseNote(guide=number, case=case, **values)
+                updated = editor.sheet.with_case_note(editor.index, note)
+            except ValueError:
+                st.warning(
+                    "The note was not added. Remove control characters or shorten the entry "
+                    "to fit the current fields and the 512 KiB worksheet limit."
+                )
+            else:
+                editor.sheet = updated
+                editor.case_entry = None
+                editor.edit_number += 1
+                st.rerun()
+    if st.button("Cancel case note", key=f"{key}_cancel"):
+        editor.case_entry = None
+        editor.edit_number += 1
+        st.rerun()
+
+
 def _edit(editor: _Editor, ci: WorkbookCI | None) -> None:
     check = editor.sheet.checks[editor.index]
     st.markdown(f"**Check {editor.index + 1} of {len(editor.sheet.checks)}**")
     st.text(f"{check.criterion_id} · Required {check.required_level.value}")
     st.text(check.requirement)
     st.text(check.question)
+    key = f"capture_{editor.key}_{editor.index}_{editor.edit_number}"
+    if editor.case_entry:
+        _case_entry(editor, key, editor.case_entry)
+        return
     if check.interaction:
         st.text(editor.sheet.interaction_text(check))
     if check.extra:
@@ -366,7 +437,6 @@ def _edit(editor: _Editor, ci: WorkbookCI | None) -> None:
         "Describe what you observed, including failures. Keep credentials and sensitive logs "
         "out of the file. You can leave checks unfinished and download your progress."
     )
-    key = f"capture_{editor.key}_{editor.index}"
     original = check.observation
     try:
         draft = ObservationDraft(
@@ -391,6 +461,8 @@ def _edit(editor: _Editor, ci: WorkbookCI | None) -> None:
         return
     if draft != original:
         editor.sheet = editor.sheet.with_observation(editor.index, draft)
+    if check.scenarios:
+        _choose_case(editor, key)
     if not draft.environment:
         previous = next((
             row for row in reversed(editor.sheet.checks[:editor.index])

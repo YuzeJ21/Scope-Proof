@@ -83,7 +83,9 @@ Take multiple reviewer-selected scenarios for one requirement into an
 offline session. Compare actual outcomes with the original wording during
 capture and return. On a new build, select unfinished matches or individual
 checks and regenerate chosen cases when the confirmed criteria still match.
-Every fresh observation starts blank.
+Every fresh observation starts blank. During capture, record each case’s
+actual inputs and observations against its guide. Record unrun cases only
+as limitations and keep the combined draft editable before return.
 
 Compare two saved builds of a PR and plan a session from changes. Inspect
 affected decisions alongside other open checks. When requirements differ,
