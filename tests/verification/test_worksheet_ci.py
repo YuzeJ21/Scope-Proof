@@ -260,3 +260,64 @@ def test_route_reruns_across_pack_and_reject_ambiguous_or_incomplete_batches(tmp
     assert "several worksheets" in capsys.readouterr().err
     assert main([*args, "--compare-rerun", c]) == 0
     assert json.loads(capsys.readouterr().out)["without_reruns"] == [2]
+
+
+def offline_shared_jobs():
+    from scopeproof_core.verification.session import read_sheet
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.storage.test_ci_queue import cited_run
+    from tests.storage.test_shared_issues import split_reviews
+
+    records = split_reviews()
+    a, b = records["a"], records["b"]
+    root = "https://github.com/constructed/export/actions/runs/77/"
+    original = cited_run(a, root + "attempts/1/job/42#step:3", cid="AC-02")
+    earlier = cited_run(b, root + "job/42", "skipped")
+    current = cited_run(b, root + "job/43")
+    proposed = cited_run(b, root + "job/42", "failed")
+    unrelated = cited_run(b, root + "job/42", "failed", cid="AC-03")
+
+    def member(state, cid, files):
+        return read_sheet(export_session(
+            state.bundle, "QA", [cid], planned_ci=tuple(sha256(f).hexdigest() for f in files),
+        ).encode())
+
+    book = WorksheetArchive(sheets=(
+        member(a, "AC-02", [original]), member(b, "AC-01", [earlier, current]),
+    ))
+    return book.return_zip(), [original, earlier, current], proposed, unrelated
+
+
+def test_offline_shared_jobs_compare_pinned_and_proposed_rows_inside_selected_checks(
+    tmp_path, capsys,
+):
+    book, files, proposed, unrelated = offline_shared_jobs()
+    path = tmp_path / "assigned.zip"
+    path.write_bytes(book)
+    args = ["worksheet-ci", str(path), "--reviewer", "QA"]
+    for i, raw in enumerate(reversed(files)):
+        manifest = tmp_path / f"{i}.json"
+        manifest.write_bytes(raw)
+        args.extend(["--manifest", str(manifest)])
+    assert main(args) == 0
+    assigned, = json.loads(capsys.readouterr().out)["shared_sources"]
+    assert not assigned["opposing_results"] and assigned["kind"] == "Actions job"
+    update = tmp_path / "change.json"
+    update.write_bytes(proposed)
+    args.extend(["--compare-rerun", str(update)])
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    for secret in ("private_", "github.com", "job/42", "review_id", "constructed/export"):
+        assert secret not in raw
+    group, = json.loads(raw)["shared_sources"]
+    assert group["opposing_results"]
+    assert [(u["sheet_number"], u["role"], u["report_row"], u.get("opposed_criteria"))
+            for u in group["uses"]] == [
+        (1, "current", 1, ["AC-02"]), (2, "previous", 1, None), (2, "proposed", 1, ["AC-01"]),
+    ]
+    update.write_bytes(unrelated)
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["shared_sources"] == [assigned]
+    assert main([*args[:8], *args[-2:]]) == 0
+    assert "shared_sources" not in json.loads(capsys.readouterr().out)
+    assert path.read_bytes() == book

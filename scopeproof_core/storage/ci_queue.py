@@ -18,13 +18,11 @@ from scopeproof_core.reporting.ci_snapshot import (
     reported_skips,
 )
 from scopeproof_core.reviews.ci_comparison import compare_ci_status
-from scopeproof_core.reviews.ci_history import ActionsJob, attempt_source_key
 from scopeproof_core.reviews.ci_note import check_decision_note
+from scopeproof_core.reviews.ci_shared_sources import ReportSet, SharedCISource, shared_sources
 from scopeproof_core.reviews.ci_status import (
     CIStatusManifest,
-    CIStatusRun,
     CriterionCIStatus,
-    criteria_by_test,
     load_ci_status_manifest,
 )
 from scopeproof_core.reviews.inbox import SavedSignals
@@ -63,21 +61,6 @@ class CIFollowUp(_Entry):
     test_positions: tuple[int, ...]
     lost_report_rows: tuple[int, ...]
     worksheet_eligible: bool
-
-
-class SourceUse(_Entry):
-    review_id: LocalReviewId
-    role: Literal["previous", "current"]
-    report_row: int = Field(ge=1, le=100)
-    criterion_ids: tuple[str, ...] = Field(min_length=1)
-    opposed_criteria: tuple[str, ...] = Field(default=(), exclude_if=lambda ids: not ids)
-
-
-class SharedCISource(_Entry):
-    kind: Literal["Actions job", "source link"]
-    different_heads: bool
-    opposing_results: bool
-    uses: tuple[SourceUse, ...] = Field(min_length=2)
 
 
 class CIQueue(_Entry):
@@ -143,65 +126,6 @@ class _Inspection:
     previous: CIStatusManifest | None
     rows: tuple[RequirementReview, ...]
     conflicts: set[str]
-
-
-@dataclass(frozen=True, repr=False)
-class _Citation:
-    build: tuple[str, int, str]
-    review_id: str
-    role: Literal["previous", "current"]
-    row: int
-    run: CIStatusRun
-    mapping: dict[str, list[str]]
-
-
-def _shared_sources(
-    sources: Mapping[str, ReviewState], inspections: Sequence[_Inspection],
-) -> tuple[SharedCISource, ...]:
-    """Compare cited rows only. Never join a stale observation or transfer a test mapping."""
-    groups = defaultdict(list)
-    for scan in inspections:
-        rid = scan.review.review_id
-        review = sources[rid].review
-        build = (review.repository.casefold(), review.pr_number, review.head_sha)
-        for role, manifest in (("previous", scan.previous), ("current", scan.current.manifest)):
-            if manifest is None:
-                continue
-            mapping = criteria_by_test(manifest.expected_tests)
-            for n, run in enumerate(manifest.runs, 1):
-                if run.head_sha == review.head_sha and run.outcomes:
-                    key = (review.input_origin, attempt_source_key(run))
-                    groups[key].append(_Citation(build, rid, role, n, run, mapping))
-
-    shared = []
-    for (_, source), citations in groups.items():
-        builds = {c.build for c in citations}
-        if len(builds) < 2:
-            continue
-        observed = defaultdict(set)
-        for c in citations:
-            for test, result in c.run.outcomes.items():
-                observed[test, result].add(c.build)
-        uses = []
-        opposite = {"passed": "failed", "failed": "passed"}
-        for c in citations:
-            affected, opposed = set(), set()
-            for test, result in c.run.outcomes.items():
-                affected.update(c.mapping[test])
-                if result in opposite:
-                    others = observed.get((test, opposite[result]))
-                    if others and (len(others) > 1 or c.build not in others):
-                        opposed.update(c.mapping[test])
-            uses.append(SourceUse(
-                review_id=c.review_id, role=c.role, report_row=c.row,
-                criterion_ids=tuple(sorted(affected)), opposed_criteria=tuple(sorted(opposed)),
-            ))
-        shared.append(SharedCISource(
-            kind="Actions job" if isinstance(source, ActionsJob) else "source link",
-            different_heads=len({build[2] for build in builds}) > 1,
-            opposing_results=any(u.opposed_criteria for u in uses), uses=tuple(uses),
-        ))
-    return tuple(shared)
 
 
 def _inspect(state: ReviewState, files: Sequence[bytes]) -> _Inspection:
@@ -305,7 +229,13 @@ def ci_queue(sources: Mapping[str, ReviewState], reports: Mapping[str, Sequence[
                 f"Choose one or two distinct manifests for {key}. Check the PR, reviewed "
                 "commit and confirmed requirements."
             ) from None
-    shared = _shared_sources(sources, inspections)
+    shared = shared_sources([
+        ReportSet(
+            key=s.review.review_id, head=s.review.head_sha,
+            origin=sources[s.review.review_id].review.input_origin,
+            current=s.current.manifest, previous=s.previous,
+        ) for s in inspections
+    ])
     warnings = defaultdict(set)
     for group in shared:
         for use in group.uses:

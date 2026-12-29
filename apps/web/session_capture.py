@@ -11,6 +11,7 @@ from apps.web.deferred_exports import _leased_download
 from apps.web.report_candidates import render_scan
 from scopeproof_core.importers.ci_artifact import MAX_CI_ARTIFACT_BYTES
 from scopeproof_core.reviews.ci_continuation import MAX_CI_CONTINUATION_BYTES
+from scopeproof_core.reviews.ci_shared_sources import SharedCISource
 from scopeproof_core.schemas.models import ReviewBundle
 from scopeproof_core.verification.ci_files import check_upload_sizes
 from scopeproof_core.verification.handoff_returns import shared_references
@@ -383,11 +384,60 @@ def _report_context(
                 render_scan(scan, focus=cid, key=f"inspect_zip_{editor.key}")
 
 
+def _shared_ci_rows(
+    groups: tuple[SharedCISource, ...], key: str,
+) -> dict[tuple[int, str], str]:
+    if not groups:
+        return {}
+    conflicts = sum(g.opposing_results for g in groups)
+    st.warning(
+        f"{len(groups)} CI sources cited across worksheets for different PRs or commits. "
+        "Check the tested commit and the mapping on each worksheet."
+    )
+    if conflicts:
+        st.warning(f"Opposing results across builds for the same test · {conflicts} sources")
+    flags = {}
+    for group in groups:
+        for use in group.uses:
+            for cid in use.criterion_ids:
+                flags.setdefault((use.sheet_number, cid), "Shared CI source")
+            for cid in use.opposed_criteria:
+                flags[use.sheet_number, cid] = "Opposing CI results"
+    index = 0
+    if len(groups) > 1:
+        index = st.selectbox(
+            "Shared CI citation", range(len(groups)), key=f"offline_shared_{key}",
+            format_func=lambda i: f"{i + 1} · {groups[i].kind} · {len(groups[i].uses)} rows"
+            + (" · Opposing results" if groups[i].opposing_results else ""),
+        )
+    group = groups[index]
+    st.caption(f"{group.kind} · Count report rows from one within each input")
+    if group.different_heads:
+        st.warning("These citations refer to different commits.")
+    offset = 0
+    if len(group.uses) > 10:
+        page = st.selectbox(
+            "Shared citation page", range(1, (len(group.uses) + 9) // 10 + 1),
+            key=f"offline_rows_{key}_{index}",
+        )
+        offset = (page - 1) * 10
+    for use in group.uses[offset:offset + 10]:
+        st.text(
+            f"Worksheet {use.sheet_number} · {use.role} row {use.report_row} · "
+            + ", ".join(use.criterion_ids)
+        )
+        if use.opposed_criteria:
+            st.text("Opposing results · " + ", ".join(use.opposed_criteria))
+    return flags
+
+
 def _worksheet_list(
     editor: _Editor, ci: WorkbookCI | None = None, reruns: WorkbookReruns | None = None,
 ) -> None:
     book = editor.updated_archive()
     st.markdown("**Worksheets in this ZIP**")
+    reports = reruns or ci
+    source_flags = _shared_ci_rows(reports.shared_sources, editor.ci_key) if reports else {}
     groups = shared_references(book.sheets)
     shared = {
         (use.file_number, use.criterion_id): n
@@ -426,6 +476,8 @@ def _worksheet_list(
             progress = "Missing " + ", ".join(fields) if fields else "Awaiting inspection"
             group_id = shared.get((n, check.criterion_id))
             suffix = f" · Shared reference group {group_id}" if group_id else ""
+            if flag := source_flags.get((n, check.criterion_id)):
+                suffix += f" · {flag}"
             if hint := hints.get((n, check.criterion_id)):
                 suffix += f" · {hint}"
             if update := updates.get((n, check.criterion_id)):

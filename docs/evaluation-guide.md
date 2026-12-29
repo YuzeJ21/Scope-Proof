@@ -874,6 +874,13 @@ match. Clear the batch and choose a specific worksheet if several reviews
 share a build. A mismatched file prevents the entire rerun preview. The
 original evidence remains available.
 
+When different builds cite the same Actions job or report link, compare
+the previous, current and proposed row numbers across worksheets. A rerun
+can conflict with a report on another worksheet even when that worksheet
+has no rerun. The check list flags opposite outcomes for the same mapped
+test. Only selected checks with their original inputs restored participate.
+These warnings stay outside the return.
+
 To find a missing report, use **Find mapped tests in a report ZIP** or
 add `--candidate-zip artifact.zip` to the command above. Compare the
 member numbers with `scopeproof inspect-ci-artifact artifact.zip` in the

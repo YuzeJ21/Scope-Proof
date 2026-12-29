@@ -16,6 +16,7 @@ from scopeproof_core.reviews.ci_history import (
     reused_sources_by_run_id,
     source_link_warning,
 )
+from scopeproof_core.reviews.ci_shared_sources import ReportSet, SharedCISource, shared_sources
 from scopeproof_core.reviews.ci_status import (
     MAX_CI_STATUS_BYTES,
     MAX_TESTS_PER_CRITERION,
@@ -93,6 +94,15 @@ class _Reports:
     current: CIStatusManifest
     sources: tuple[RecoverySource, ...]
     conflicts: tuple[ConflictingObservation, ...]
+
+    def for_comparison(
+        self, sheet: VerificationSheet, number: int, proposed: CIStatusManifest | None = None,
+    ) -> ReportSet:
+        return ReportSet(
+            key=number, head=sheet.context.head_sha, previous=self.previous,
+            current=self.current, proposed=proposed,
+            selected=frozenset(c.criterion_id for c in sheet.checks),
+        )
 
     def recovery(self, sheet: VerificationSheet, cid: str) -> RecoveryChecklist:
         statuses = project_ci_statuses([cid], sheet.context.head_sha, self.current)
@@ -215,6 +225,7 @@ class WorkbookCI(BaseModel, frozen=True, strict=True, extra="forbid"):
         "of that worksheet. Check sources and mappings separately. No test or decision is made."
     )
     items: tuple[WorkbookCheck, ...]
+    shared_sources: tuple[SharedCISource, ...] = Field(default=(), exclude_if=lambda v: not v)
 
 
 @dataclass(frozen=True)
@@ -273,6 +284,7 @@ def workbook_inputs(book: WorksheetArchive, uploads: Sequence[bytes]) -> Workboo
             ) from None
     files = []
     items = []
+    comparisons = []
     for index, sheet in enumerate(book.sheets):
         planned = sheet.planned_ci
         if index in pairs and set(planned).intersection(loose):
@@ -282,6 +294,8 @@ def workbook_inputs(book: WorksheetArchive, uploads: Sequence[bytes]) -> Workboo
         )
         inputs = pairs.get(index) or (() if missing else tuple(loose[p] for p in planned))
         reports = _reports(sheet, inputs) if inputs else None
+        if reports:
+            comparisons.append(reports.for_comparison(sheet, index + 1))
         files.append(inputs)
         for check in sheet.checks:
             view = reports.recovery(sheet, check.criterion_id) if reports else None
@@ -292,7 +306,8 @@ def workbook_inputs(book: WorksheetArchive, uploads: Sequence[bytes]) -> Workboo
                 attempt_gaps=len(view.missing_attempts) if view else 0,
                 lost_reports=len(view.lost_observations) if view else 0,
             ))
-    return WorkbookInputs(WorkbookCI(items=tuple(items)), tuple(files))
+    summary = WorkbookCI(items=tuple(items), shared_sources=shared_sources(comparisons))
+    return WorkbookInputs(summary, tuple(files))
 
 
 _Number = Annotated[int, Field(ge=1, le=10)]
@@ -585,6 +600,7 @@ class WorkbookReruns(BaseModel, frozen=True, strict=True, extra="forbid"):
     without_reruns: tuple[_Number, ...]
     missing_originals: tuple[_Number, ...]
     no_ci_planned: tuple[_Number, ...]
+    shared_sources: tuple[SharedCISource, ...] = Field(default=(), exclude_if=lambda v: not v)
     guidance: str = (
         "Proposed file numbers follow the order supplied. Worksheet numbers follow the original "
         "ZIP. Missing reports leave verification open. No report is attached to a return."
@@ -600,6 +616,7 @@ def compare_workbook_reruns(
         raise ValueError("Choose up to one new report for each worksheet in the ZIP.")
     check_upload_sizes([len(raw) for raw in updates], size)
     matches = {}
+    comparisons = {}
     for number, raw in enumerate(updates, 1):
         try:
             i, proposed, digest = _proposed_manifest(book.sheets, raw)
@@ -609,13 +626,20 @@ def compare_workbook_reruns(
                 raise ValueError(f"Restore the original CI files for worksheet {i + 1} first.")
             sheet = book.sheets[i]
             original = _reports(sheet, inputs.files[i])
+            comparisons[i] = original.for_comparison(sheet, i + 1, proposed)
             matches[i] = RerunMatch(
                 sheet_number=i + 1, file_number=number,
                 report=_compare_proposal(sheet, original, proposed, digest),
             )
         except ValueError as error:
             raise ValueError(f"Proposed input {number} · {error}") from None
+    # A proposal may cite a job from another worksheet even when that worksheet
+    # has no new report. Include only fully restored originals in this comparison.
+    for i, sheet in enumerate(book.sheets):
+        if i not in comparisons and inputs.files[i]:
+            comparisons[i] = _reports(sheet, inputs.files[i]).for_comparison(sheet, i + 1)
     return WorkbookReruns(
+        shared_sources=shared_sources([comparisons[i] for i in sorted(comparisons)]),
         matches=tuple(matches[i] for i in sorted(matches)),
         without_reruns=tuple(i + 1 for i in range(size) if i not in matches),
         missing_originals=tuple(

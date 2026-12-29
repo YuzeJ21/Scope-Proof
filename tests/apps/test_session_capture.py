@@ -533,3 +533,40 @@ def test_revisit_an_unlabelled_case_from_pack_preview_without_losing_notes(monke
     check, = returned.sheets[1].checks
     assert check.observation.result == draft.result
     assert "No extra data" in check.observation.limitations
+
+
+def test_jump_between_offline_shared_sources_without_mutating_return(monkeypatch):
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.verification.test_worksheet_ci import offline_shared_jobs
+
+    book, files, proposed, unrelated = offline_shared_jobs()
+    returns = _capture_downloads(monkeypatch, "Download return ZIP")
+    app = new_app()
+    _open(app, book)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    _field(app, "What did you check?").set_value("Keep on first sheet").run()
+
+    def upload(label, data):
+        picker = next(u for u in app.file_uploader if u.label == label)
+        picker.set_value([("same.json", d, "application/json") for d in data]).run()
+        assert not app.exception
+
+    upload("Original CI files for this ZIP", files)
+    assert any("Worksheet 2 · previous row 1 · AC-01" in t.value for t in app.text)
+    label = "Compare new CI reports across worksheets"
+    upload(label, [proposed])
+    assert any("Opposing results across builds" in w.value for w in app.warning)
+    assert any("Worksheet 2 · proposed row 1 · AC-01" in t.value for t in app.text)
+    jump = next(t for t in app.selectbox if t.label == "Jump to a worksheet check")
+    assert all("Opposing CI results" in option for option in jump.options)
+    jump.select(jump.options[1]).run()
+    _click(app, "Open selected check")
+    assert not _field(app, "What did you check?").value
+    upload(label, [unrelated])
+    assert not any("Opposing results across builds" in w.value for w in app.warning)
+    _click(app, "Prepare return ZIP")
+    next(w for w in app.checkbox if w.label.startswith("Include all worksheets")).check().run()
+    returned = WorksheetArchive.read(returns[-1](), returns_only=True)
+    assert returned.sheets[0].checks[0].observation.scenario == "Keep on first sheet"
+    assert returned.sheets[1] == WorksheetArchive.read(book).sheets[1]
