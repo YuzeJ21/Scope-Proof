@@ -142,9 +142,10 @@ metadata, untracked issue text and CI separate from this comparison.
 Compare confirmed wording across distinct PRs citing the same dated issue
 offline. Inspect different decisions and missing matches. Open one check or
 prepare separate blank worksheets without transferring evidence between PRs.
-Compare the issued ZIP with those PRs after decisions. Identify checks
-outside the assignment and issue selected open checks separately. Keep
-unexpected returns and changed contexts out of new assignments.
+Compare issued ZIPs with those PRs after decisions. Flag overlapping
+requests without crediting one response twice. Issue selected open checks
+outside the supplied assignments separately. Keep unexpected returns and
+changed contexts out of new assignments.
 For a live comparison, check the closing reference before and after the
 explicit issue read. Distinguish
 a newer revision from local edits. Keep the discrepancy visible after a PR

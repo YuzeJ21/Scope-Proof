@@ -50,6 +50,9 @@ def render_issue_assignments(
         st.text("Outside the shared issue groups · " + ", ".join(report.excluded))
     pin = sha256((selection + report.model_dump_json()).encode()).hexdigest()
     _download(report, store, expected, pin)
+    if report.additional_sha256:
+        for n, digest in enumerate((report.issued_sha256, *report.additional_sha256), 1):
+            st.text(f"ZIP {n} · SHA-256 {digest}")
     groups = {f"{g.repository} #{g.issue_number}": g for g in report.issues}
     name = st.selectbox("Issue to reconcile", list(groups), key=f"assignment_group_{pin}")
     issue = groups[name]
@@ -80,6 +83,7 @@ def render_issue_assignments(
             rows.append({
                 "Wording": str(number), "PR": str(builds[rid].pr_number),
                 "Review": rid, "Check": cid, "In this assignment": check.assignment,
+                "ZIPs": ", ".join(map(str, check.zip_numbers)),
                 "Response": check.response or "—", "Original check": check.current or "—",
                 "Current decision": (
                     check.decision.value.replace("_", " ") if check.decision else "—"
@@ -89,6 +93,11 @@ def render_issue_assignments(
                 "Different decisions": rule.decisions_differ,
                 "No exact wording in": ", ".join(rule.missing_verbatim),
             })
+    if any(len(c.zip_numbers) > 1 for rule in issue.rules for c in rule.checks):
+        st.warning(
+            "Multiple ZIPs ask for the same check. Inspect each assignment separately. "
+            "No response is attributed to an overlapping check here."
+        )
     st.dataframe(rows, hide_index=True)
     key = f"{pin}_{name}"
     target = st.selectbox(
@@ -102,7 +111,8 @@ def render_issue_assignments(
     if not eligible:
         st.caption("No additional checks available to assign for this issue.")
         return None, []
-    st.text(f"{len(eligible)} open checks outside this ZIP available to assign")
+    scope = "all selected ZIPs" if report.additional_sha256 else "this ZIP"
+    st.text(f"{len(eligible)} open checks outside {scope} available to assign")
     chosen = st.multiselect(
         "Unassigned checks to prepare", eligible, format_func=options.get,
         key=f"new_issue_checks_{key}",

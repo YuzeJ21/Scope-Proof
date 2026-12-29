@@ -215,7 +215,7 @@ from scopeproof_core.verification.interactions import (
     interaction_menu,
     interaction_request,
 )
-from scopeproof_core.verification.issue_assignments import issue_assignments, plan_unassigned
+from scopeproof_core.verification.issue_assignments import compare_issued, plan_unassigned
 from scopeproof_core.verification.junit_pack import check_report_count, pack_junit_reports
 from scopeproof_core.verification.plan import (
     VerificationPlan,
@@ -1583,6 +1583,10 @@ def _handoff(args: argparse.Namespace) -> int:
     if args.from_ci and not args.plan_checks:
         raise ValueError("Use --from-ci only with --plan-checks.")
     tracking = args.track_worksheets is not None or args.from_assignment is not None
+    if args.also_issued and (
+        not args.issue_assignments or len(args.also_issued) >= DISCOVERY_PAGE_SIZE
+    ):
+        raise ValueError("Add up to nine ZIPs with --issue-assignments.")
     if args.issue_assignments and (
         not tracking or args.updated_return is not None or args.resume_unfinished
         or args.compare_progress is not None or args.trace_reassessment is not None
@@ -1665,6 +1669,15 @@ def _handoff(args: argparse.Namespace) -> int:
         Path(args.track_worksheets if args.track_worksheets is not None else args.from_assignment),
         max_bytes=MAX_WORKBOOK_BYTES, label="Issued worksheets",
     ) if tracking else None
+    other_zips = []
+    if args.also_issued:
+        remaining = MAX_WORKBOOK_BYTES - len(issued)
+        for name in args.also_issued:
+            raw = _read_bounded_regular_file(
+                Path(name), max_bytes=remaining, label="Additional assignment",
+            )
+            other_zips.append(raw)
+            remaining -= len(raw)
     updated = returned_files([_read_bounded_regular_file(
         Path(args.updated_return), max_bytes=MAX_WORKBOOK_BYTES, label="Updated return",
     )]) if args.updated_return is not None else ()
@@ -1731,7 +1744,9 @@ def _handoff(args: argparse.Namespace) -> int:
                 reassessment_plan=trace_plan,
             )
             if args.issue_assignments:
-                _print_check(issue_assignments(sources, progress).export())
+                _print_check(compare_issued(
+                    sources, args.reviewer, issued, sheets, progress, other_zips,
+                ).export())
                 return 0
             report = (
                 compare_progress(progress, prior_progress) if prior_progress is not None
@@ -1785,6 +1800,7 @@ def _handoff(args: argparse.Namespace) -> int:
             if args.issue_assignments:
                 plan = plan_unassigned(
                     sources, args.reviewer, issued, sheets, choices, manifests=planning_inputs,
+                    others=other_zips,
                 )
                 _output_plan(plan, args)
                 return 0
@@ -3198,6 +3214,10 @@ def _parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--track-worksheets", metavar="ISSUED_ZIP",
         help="Compare an original blank ZIP with saved decisions and optional responses",
+    )
+    handoff.add_argument(
+        "--also-issued", action="append", default=[], metavar="ZIP",
+        help="With --issue-assignments, include another blank ZIP, up to ten sheets total",
     )
     handoff.add_argument(
         "--issue-assignments", action="store_true",

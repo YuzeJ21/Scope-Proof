@@ -76,7 +76,7 @@ from scopeproof_core.verification.ci_files import (
 from scopeproof_core.verification.decision_brief import decision_brief
 from scopeproof_core.verification.handoff_returns import compare_returns, reconcile_returns
 from scopeproof_core.verification.interaction_guide import QUESTIONS
-from scopeproof_core.verification.issue_assignments import issue_assignments, plan_unassigned
+from scopeproof_core.verification.issue_assignments import compare_issued, plan_unassigned
 from scopeproof_core.verification.plan import verification_plans
 from scopeproof_core.verification.reassessment import compare_for_rechecks, distinct_recheck_target
 from scopeproof_core.verification.replan_returns import ReturnOptions, return_options
@@ -2826,24 +2826,43 @@ def _track_assignments(
         "Check assignments across shared issues", key="issue_assignments",
         help="Find open checks outside this ZIP on PRs citing the same dated GitHub issue.",
     ):
+        uploads = st.file_uploader(
+            "Other issued worksheet ZIPs", type=["zip"], accept_multiple_files=True,
+            key=f"other_assignments_{progress.issued_sha256}", max_upload_size=6,
+            help="Optional. Same reviewer, up to ten blank sheets total across all ZIPs.",
+        )
+        if (
+            len(uploads) >= DISCOVERY_PAGE_SIZE
+            or sum(item.size for item in uploads) + len(issued) > MAX_WORKBOOK_BYTES
+        ):
+            st.warning("Choose up to ten worksheets within the original ZIP size limit.")
+            return None
+        others = [item.getvalue() for item in uploads]
+        comparison = compare_issued(sources, reviewer, issued, payloads, progress, others)
         selection = sha256(progress.model_dump_json().encode())
-        for raw in payloads:
+        for raw in (*payloads, *others):
             selection.update(sha256(raw).digest())
         token = selection.hexdigest()
-        target, choices = render_issue_assignments(
-            issue_assignments(sources, progress), store, expected, sources, token,
-        )
+        target, choices = render_issue_assignments(comparison, store, expected, sources, token)
         if target:
             return InboxTarget(*target)
         if choices:
             try:
-                fresh = plan_unassigned(sources, reviewer, issued, payloads, choices)
+                fresh = plan_unassigned(
+                    sources, reviewer, issued, payloads, choices, others=others,
+                )
             except ValueError as error:
                 st.warning(str(error))
             else:
                 _offer_sheets(
                     store, sources, expected, reviewer, fresh, batch=f"unassigned_{token}",
                 )
+        if others:
+            st.caption(
+                "The counts above the issue comparison refer to ZIP 1. Remove additional ZIPs "
+                "to resume, reissue or compare progress for that assignment alone."
+            )
+            return None
     if request := _progress_history(store, expected, progress):
         return request
     if request := _inspect_decided_returns(progress, payloads):

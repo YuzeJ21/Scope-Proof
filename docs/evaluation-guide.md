@@ -554,8 +554,16 @@ A completed assignment can leave work on another PR. Select the related
 reviews and turn on **Check assignments across shared issues**. Compare the
 separate decisions and responses for each wording group. Missing wording
 can mean a rewrite. Check for other assignments before selecting open checks
-outside this ZIP. A changed review context pauses new assignments for the
+outside these ZIPs. A changed review context pauses new assignments for the
 affected issue. Inspect unrequested returns separately.
+
+If work was split across batches, add **Other issued worksheet ZIPs** or
+repeat `--also-issued FILE.zip` on both commands below. Keep the same
+reviewer and use at most ten sheets within the original combined size
+limit. ZIP 1 is the original. Additional ZIPs follow selection order.
+A check in more than one ZIP is flagged for separate inspection. No answer
+is credited to either batch in that case. Inspect CI follow-ups for one
+batch at a time with that ZIP as the original.
 
 ```sh
 scopeproof handoff REVIEW_A REVIEW_B --reviewer QA --issue-assignments \

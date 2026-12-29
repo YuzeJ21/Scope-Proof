@@ -2809,3 +2809,51 @@ def test_plan_unassigned_issue_work_and_expire_on_a_new_return(monkeypatch, caps
     assert not app.exception and app.session_state["reopened_review_id"] == "b"
     assert app.session_state["selected_criterion"] == "AC-03"
     assert all(store.load(k) == v for k, v in states.items())
+
+
+def test_reconcile_a_second_issue_assignment_without_duplicating_checks(monkeypatch):
+    from scopeproof_core.verification.sheet_pack import sheet_plan
+    from tests.verification.test_issue_assignments import partial_issue
+    from tests.verification.test_session import filled_sheet
+
+    store = JsonReviewStore(default_local_review_directory())
+    states, issued, first = partial_issue(store)
+    second = sheet_plan(states, "QA", [("b", "AC-01")])
+    extra = ("two.zip", second.archive(second.preview_sha256), "application/zip")
+    answer = filled_sheet(second.sheets[0].sheet.export())
+    overlaps = sheet_plan(states, "QA", [("b", "AC-01"), ("b", "AC-03")])
+    third = ("three.zip", overlaps.archive(overlaps.preview_sha256), "application/zip")
+    snapshots = _capture_downloads(monkeypatch, "Download issue assignments")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(states)).run()
+    app.toggle(key="track_worksheets").set_value(True).run()
+    app.file_uploader(key="issued_worksheets").set_value(
+        ("one.zip", issued, "application/zip"),
+    ).run()
+    app.file_uploader(key="handoff_sheets").set_value([
+        ("b.json", answer, "application/json"), ("first.json", first, "application/json"),
+    ]).run()
+    app.text_input(key="handoff_reviewer").set_value("QA").run()
+    app.toggle(key="issue_assignments").set_value(True).run()
+
+    def upload(batches):
+        uploader = next(f for f in app.file_uploader if f.label == "Other issued worksheet ZIPs")
+        uploader.set_value(batches).run()
+        assert not app.exception
+
+    upload([extra])
+    prior = snapshots[-1]
+    check = json.loads(prior())["issues"][0]["rules"][1]["checks"][1]
+    assert check["zip_numbers"] == [2] and check["response"] == "Observation supplied"
+    assert len(next(m for m in app.multiselect if m.label == "Unassigned checks to prepare")
+               .options) == 2
+    upload([extra, third])
+    with pytest.raises(DeferredExportUnavailable):
+        prior()
+    assert any("Multiple ZIPs" in w.value for w in app.warning)
+    grid, = [d.value for d in app.dataframe if "In this assignment" in d.value]
+    overlap = grid[grid["In this assignment"] == "Overlapping ZIPs"].iloc[0]
+    assert overlap["ZIPs"] == "2, 3" and overlap["Response"] == "—"
+    upload([extra, extra])
+    assert any("distinct assignment ZIP" in w.value for w in app.warning)
+    assert not any(m.label == "Unassigned checks to prepare" for m in app.multiselect)

@@ -143,3 +143,59 @@ def test_edited_definition_cannot_rejoin_a_decided_check(tmp_path, closed):
             check = report.issues[0].rules[1].checks[0]
             assert check.assignment == "Other context" and check.response is None
             assert not report.available()
+
+
+def test_compare_separate_batches_and_dispute_overlaps_before_reissuing(tmp_path, capsys):
+    from hashlib import sha256
+
+    store = JsonReviewStore(tmp_path / "saved")
+    states, issued, first = partial_issue(store)
+    original = tmp_path / "first.zip"
+    original.write_bytes(issued)
+
+    def batch(filename, checks, reviewer="QA"):
+        plan = sheet_plan(states, reviewer, [("b", cid) for cid in checks])
+        file = tmp_path / filename
+        file.write_bytes(plan.archive(plan.preview_sha256))
+        return file, filled_sheet(plan.sheets[0].sheet.export())
+
+    second, answer = batch("second.zip", ["AC-01"])
+    third, _ = batch("third.zip", ["AC-01", "AC-03"])
+    other, _ = batch("other.zip", ["AC-03"], "Other")
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    a.write_bytes(first)
+    b.write_bytes(answer)
+    args = ["handoff", *states, "--storage-dir", str(store.directory), "--reviewer", "QA",
+            "--received", str(b), "--received", str(a), "--issue-assignments"]
+    view = [*args, "--track-worksheets", str(original)]
+    later = ["--also-issued", str(second)]
+    assert main([*view, *later]) == 0
+    raw = capsys.readouterr().out
+    assert not any(t in raw for t in ("PRIVATE", "second.zip", "Observed a missing"))
+    summary = json.loads(raw)
+    assert summary["additional_sha256"] == [sha256(second.read_bytes()).hexdigest()]
+    a1, b1 = summary["issues"][0]["rules"][1]["checks"]
+    assert a1["zip_numbers"] == [1] and b1["zip_numbers"] == [2]
+    assert b1["response"] == "Observation supplied" and not b1["can_assign"]
+    overlap = [*later, "--also-issued", str(third)]
+    assert main([*view, *overlap]) == 0
+    issue = json.loads(capsys.readouterr().out)["issues"][0]
+    contested = issue["rules"][1]["checks"][1]
+    assert contested["zip_numbers"] == [2, 3]
+    assert contested["assignment"] == "Overlapping ZIPs" and contested["response"] is None
+    assert not contested["can_assign"] and not contested["current"]
+    fresh = [*args, "--plan-checks", "--from-assignment", str(original), *later]
+    assert main([*fresh, "--choose", "b", "AC-03"]) == 0
+    pin = json.loads(capsys.readouterr().out)["preview_sha256"]
+    dest = tmp_path / "out.zip"
+    for invalid in (
+        [*view, *later, *later], [*view, "--also-issued", str(original)],
+        [*view, "--also-issued", str(other)], [*view, *later * 10],
+        [*fresh, "--choose", "b", "AC-01"],
+        [*fresh, "--choose", "b", "AC-03", "--also-issued", str(third)],
+        [*fresh[:-2], "--choose", "b", "AC-03", "--sheet-zip", pin, "--output", str(dest)],
+    ):
+        with pytest.raises(SystemExit):
+            main(invalid)
+        assert not capsys.readouterr().out and not dest.exists()
+    assert all(store.load(key) == state for key, state in states.items())
