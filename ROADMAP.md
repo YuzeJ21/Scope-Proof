@@ -167,8 +167,10 @@ mapped tests across the saved requirements before choosing a member.
 Use the selected requirement to locate missing attempts, later reruns or
 other jobs from a saved attempt in one-run JSON reports. Choose several
 reports from the same ZIP without uploading it again.
-During offline verification, compare a proposed rerun with the original
-assignment. Surface lost reports, changed mappings and contradictions
+During offline verification, plan retests from one worksheet's original
+reports. Group shared test positions, inspect skips alongside passes and
+check lost executions separately. Reveal exact IDs for local lookup only
+on request. Compare a proposed rerun with the original assignment. Surface lost reports, changed mappings and contradictions
 without changing the return. Match incoming reports across the pack
 and jump to the checks affected by conflicts or changed mappings.
 Search a report ZIP across worksheets once, flag shared test IDs

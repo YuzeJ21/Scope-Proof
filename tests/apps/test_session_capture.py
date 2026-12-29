@@ -609,3 +609,43 @@ def test_follow_an_actions_lead_without_filling_a_draft(monkeypatch):
     assert not any(first.checks[0].observation.model_dump().values())
     assert second.checks[0].observation.scenario == "Draft on two"
     assert b"gap.json" not in payload and b"private-123" not in payload
+
+
+def test_inspect_retest_ids_locally_and_leave_the_return_untouched(monkeypatch):
+    from tests.verification.test_worksheet_ci import retest_inputs
+
+    downloads = _capture_downloads(monkeypatch, "Download return file")
+    worksheet, files = retest_inputs()
+    app = new_app()
+    _open(app, worksheet)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    _field(app, "What did you check?").set_value("Keep my draft").run()
+
+    def attach(payloads):
+        label = "Original CI files for this worksheet"
+        field = next(u for u in app.file_uploader if u.label == label)
+        uploads = [(f"{n}.json", b, "application/json") for n, b in enumerate(payloads)]
+        field.set_value(uploads).run()
+        assert not app.exception
+
+    attach(files)
+    plan = next(t for t in app.toggle if t.label == "Plan retests for this worksheet")
+    plan.set_value(True).run()
+    table, = [d.value for d in app.dataframe if "Current test positions" in d.value]
+    assert len(table) == 6 and "AC-03.2" in table["Current test positions"].iloc[1]
+    assert "Conflicting outcomes" in table["Why inspect"].iloc[0]
+    assert not any("shared_failure" in c.value for c in app.code)
+    reveal = next(c for c in app.checkbox if c.label == "Show exact test IDs for local lookup")
+    reveal.check().run()
+    text, = [c.value for c in app.code if "shared_failure" in c.value]
+    assert text.count("shared_failure") == 1 and "private_conflict" in text
+    assert "removed_case" not in text and "clean_case" not in text
+    assert _field(app, "What did you check?").value == "Keep my draft"
+    assert not _field(app, "What did you observe?").value
+    attach(files[:1])
+    assert not any("shared_failure" in c.value for c in app.code)
+    _click(app, "Prepare return file")
+    result = downloads[-1]()
+    assert "shared_failure" not in str(result) and "private_conflict" not in str(result)
+    assert json.loads(result)["checks"][0]["observation"]["scenario"] == "Keep my draft"

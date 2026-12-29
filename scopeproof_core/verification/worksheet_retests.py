@@ -1,0 +1,142 @@
+"""Find tests to investigate within one offline assignment. Never generate runner commands."""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from hashlib import sha256
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, computed_field
+
+from scopeproof_core.reviews.ci_status import (
+    MAX_TEST_MAPPINGS,
+    CIStatusManifest,
+    ci_test_ids_text,
+    project_ci_statuses,
+)
+from scopeproof_core.verification.recovery import RecoveryChecklist, recovery_checklist
+from scopeproof_core.verification.session import VerificationSheet
+from scopeproof_core.verification.worksheet_ci import pinned_reports, report_rows_for_test
+
+_Position = Annotated[str, Field(pattern=r"^AC-[0-9]{2,}\.[1-9][0-9]*$")]
+_Row = Annotated[int, Field(ge=1, le=100)]
+_Reason = Literal[
+    "Conflicting outcomes", "Failure", "Skipped", "Skipped alongside a pass",
+    "Other commit only", "Missing result", "Earlier execution missing",
+]
+
+
+class _Entry(BaseModel):
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid", hide_input_in_errors=True)
+
+
+class RetestRows(_Entry):
+    passed_rows: tuple[_Row, ...]
+    failed_rows: tuple[_Row, ...]
+    skipped_rows: tuple[_Row, ...]
+    other_commit_rows: tuple[_Row, ...]
+
+    def label(self) -> str:
+        return " · ".join(
+            f"{name} " + ", ".join(map(str, rows))
+            for name, rows in (
+                ("Pass", self.passed_rows), ("Failure", self.failed_rows),
+                ("Skip", self.skipped_rows), ("Other commit", self.other_commit_rows),
+            ) if rows
+        ) or "No report row"
+
+
+class RetestItem(_Entry):
+    links: tuple[_Position, ...] = Field(min_length=1)
+    earlier_links: tuple[_Position, ...]
+    reasons: tuple[_Reason, ...] = Field(min_length=1)
+    previous: RetestRows | None
+    current: RetestRows
+
+
+class RetestPlan(_Entry):
+    format: Literal["scopeproof-worksheet-retests-v1"] = "scopeproof-worksheet-retests-v1"
+    tests: tuple[RetestItem, ...] = Field(max_length=MAX_TEST_MAPPINGS)
+    removed_links: tuple[_Position, ...] = Field(max_length=MAX_TEST_MAPPINGS)
+    recovery: RecoveryChecklist
+    guidance: str = (
+        "Each test appears once for these checks. AC-01.2 means the second test for AC-01 "
+        "in that input. Compare report rows in each original file. Check removed links, "
+        "lost reports and missing attempts separately. A short or empty list cannot prove "
+        "coverage. Verify the mapping, actual job and checkout before rerunning."
+    )
+
+    @computed_field
+    @property
+    def preview_sha256(self) -> str:
+        return sha256(self.model_dump_json(exclude_computed_fields=True).encode()).hexdigest()
+
+
+@dataclass(frozen=True, repr=False)
+class RetestSelection:
+    preview: RetestPlan
+    _ids: tuple[str, ...]
+
+    def reveal(self, digest: str) -> str:
+        if digest != self.preview.preview_sha256 or not self._ids:
+            raise ValueError("Preview a nonempty retest list for this worksheet and CI selection.")
+        return ci_test_ids_text(list(self._ids))
+
+
+def _links(manifest: CIStatusManifest, ids: tuple[str, ...]) -> dict[str, list[str]]:
+    links: dict[str, list[str]] = {}
+    for cid in ids:
+        for position, test in enumerate(manifest.expected_tests.get(cid, ()), 1):
+            links.setdefault(test, []).append(f"{cid}.{position}")
+    return links
+
+
+def plan_retests(
+    sheet: VerificationSheet, files: Sequence[bytes], *, only: str | None = None,
+) -> RetestSelection:
+    reports = pinned_reports(sheet, files)
+    current, previous = reports.current, reports.previous
+    head = sheet.context.head_sha
+    selected = tuple(c.criterion_id for c in sheet.checks)
+    statuses = project_ci_statuses(selected, head, current)
+    recovery = recovery_checklist(
+        sheet, reports.sources, tuple(statuses), reports.conflicts, only=only,
+    )
+    links = _links(current, recovery.selected)
+    earlier = _links(previous, recovery.selected) if previous else {}
+    # Compare membership by ID within each check, independent of report and mapping order.
+    memberships = {cid: set(current.expected_tests.get(cid, ())) for cid in recovery.selected}
+    removed = tuple(
+        link for test, refs in earlier.items() for link in refs
+        if test not in memberships[link.split(".")[0]]
+    )
+    lost = {
+        previous.expected_tests[row.criterion_id][pos - 1]
+        for row in recovery.lost_observations for pos in row.previous_tests
+    } if previous else set()
+    conflicts = {row.test_id for row in reports.conflicts}
+    items, names = [], []
+    for test, refs in links.items():
+        now = RetestRows(**report_rows_for_test(current, test, head))
+        reasons = []
+        if test in conflicts or (now.passed_rows and now.failed_rows):
+            reasons.append("Conflicting outcomes")
+        if now.failed_rows:
+            reasons.append("Failure")
+        if now.skipped_rows:
+            reasons.append("Skipped alongside a pass" if now.passed_rows else "Skipped")
+        if not (now.passed_rows or now.failed_rows or now.skipped_rows):
+            reasons.append("Other commit only" if now.other_commit_rows else "Missing result")
+        if test in lost:
+            reasons.append("Earlier execution missing")
+        if reasons:
+            names.append(test)
+            items.append(RetestItem(
+                links=tuple(refs), earlier_links=tuple(earlier.get(test, ())),
+                reasons=tuple(reasons), current=now,
+                previous=(
+                    RetestRows(**report_rows_for_test(previous, test, head)) if previous else None
+                ),
+            ))
+    return RetestSelection(
+        RetestPlan(tests=tuple(items), removed_links=removed, recovery=recovery), tuple(names),
+    )

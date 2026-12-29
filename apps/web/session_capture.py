@@ -35,6 +35,7 @@ from scopeproof_core.verification.worksheet_ci import (
     scan_worksheet,
     workbook_inputs,
 )
+from scopeproof_core.verification.worksheet_retests import plan_retests
 
 
 @dataclass
@@ -341,6 +342,48 @@ def _batch_reruns(
     return True, result
 
 
+def _retests(editor: _Editor, files: tuple[bytes, ...]) -> None:
+    if not st.toggle(
+        "Plan retests for this worksheet", key=f"retest_{editor.ci_key}_{editor.position}",
+        help="Group unresolved tests using only the original CI files for this worksheet.",
+    ):
+        return
+    try:
+        selection = plan_retests(editor.sheet, files)
+    except ValueError as error:
+        st.warning(str(error))
+        return
+    plan = selection.preview
+    st.caption(plan.guidance)
+    if plan.removed_links:
+        st.warning("Removed links at earlier positions · " + ", ".join(plan.removed_links))
+    if plan.recovery.missing_attempts or plan.recovery.lost_observations:
+        st.warning("Check missing attempts and lost reports separately from this list.")
+    with st.expander("Original CI follow-up for these checks"):
+        st.text(f"Reviewed commit · {plan.recovery.reviewed_head}")
+        for line in plan.recovery.lines():
+            st.text(line)
+    if not plan.tests:
+        st.caption("No current test IDs to list. Check for missing mappings and reports.")
+        return
+    st.dataframe([{
+        "Current test positions": ", ".join(row.links),
+        "Why inspect": " · ".join(row.reasons),
+        "Current report rows": row.current.label(),
+        "Earlier test positions": ", ".join(row.earlier_links) or "—",
+        "Earlier report rows": row.previous.label() if row.previous else "—",
+    } for row in plan.tests], hide_index=True)
+    if st.checkbox(
+        "Show exact test IDs for local lookup",
+        key=f"retest_ids_{editor.ci_key}_{plan.preview_sha256}",
+    ):
+        st.caption(
+            "Private identifiers in table order. Check the original cases before using your "
+            "test runner. These IDs stay out of the return."
+        )
+        st.code(selection.reveal(plan.preview_sha256), language=None)
+
+
 def _report_context(
     editor: _Editor, selection: WorkbookInputs | None, *, batch: bool,
 ) -> None:
@@ -348,9 +391,11 @@ def _report_context(
     if not sheet.planned_ci:
         return
     cid = sheet.checks[editor.index].criterion_id
-    if not batch and selection and selection.files[editor.position]:
-        with st.expander("Check for CI changes since assignment"):
-            _rerun_preview(editor, selection.files[editor.position])
+    if selection and selection.files[editor.position]:
+        _retests(editor, selection.files[editor.position])
+        if not batch:
+            with st.expander("Check for CI changes since assignment"):
+                _rerun_preview(editor, selection.files[editor.position])
     with st.expander(f"Inspect original CI for {cid}"):
         for index, digest in enumerate(sheet.planned_ci, 1):
             role = "Current" if index == len(sheet.planned_ci) else "Previous"

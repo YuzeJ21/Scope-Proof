@@ -321,3 +321,91 @@ def test_offline_shared_jobs_compare_pinned_and_proposed_rows_inside_selected_ch
     assert main([*args[:8], *args[-2:]]) == 0
     assert "shared_sources" not in json.loads(capsys.readouterr().out)
     assert path.read_bytes() == book
+
+
+def retest_inputs():
+    state, previous, current = gap_sources()
+    a, b = json.loads(previous), json.loads(current)
+    a["expected_tests"] = {"AC-01": ["private_conflict", "removed_case"]}
+    failures = {"private_conflict": "failed", "removed_case": "failed"}
+    a["runs"] = [dict(a["runs"][1], outcomes=failures)]
+    b["expected_tests"] = {
+        "AC-01": ["private_conflict", "shared_failure", "clean_case", "skip_and_pass"],
+        "AC-03": ["absent_case", "shared_failure", "stale_case", "skipped_case"],
+        "AC-04": ["unselected_case"],
+    }
+    b["runs"][0]["outcomes"] = {
+        "private_conflict": "passed", "shared_failure": "failed", "clean_case": "passed",
+        "skip_and_pass": "skipped", "unselected_case": "failed",
+    }
+    b["runs"][1]["outcomes"] = {"skip_and_pass": "passed", "skipped_case": "skipped"}
+    b["runs"][2].update(head_sha="1" * 40, outcomes={"stale_case": "passed"})
+    files = [json.dumps(m).encode() for m in (a, b)]
+    raw = export_session(
+        state.bundle, "QA", ["AC-01", "AC-03"],
+        planned_ci=tuple(sha256(data).hexdigest() for data in files),
+    ).encode()
+    return raw, files
+
+
+def test_plan_retests_without_disclosing_ids_or_replaying_removed_mappings(tmp_path, capsys):
+    raw, files = retest_inputs()
+    path = tmp_path / "sheet.json"
+    path.write_bytes(raw)
+    args = ["worksheet-ci", str(path), "--reviewer", "QA", "--plan-retests"]
+    for i, data in enumerate(files[::-1]):
+        manifest = tmp_path / f"input{i}"
+        manifest.write_bytes(data)
+        args.extend(["--manifest", str(manifest)])
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    assert all(s not in out for s in ("private", "shared_failure", "removed_case", "https:"))
+    report = json.loads(out)
+    conflict, shared, skip, missing, stale, skipped = report["tests"]
+    assert conflict["previous"]["failed_rows"] == [1] and conflict["current"]["passed_rows"] == [1]
+    assert "Conflicting outcomes" in conflict["reasons"]
+    assert shared["links"] == ["AC-01.2", "AC-03.2"] and shared["current"]["failed_rows"] == [1]
+    assert "Skipped alongside a pass" in skip["reasons"]
+    assert "Missing result" in missing["reasons"]
+    assert stale["current"]["other_commit_rows"] == [3] and not stale["current"]["passed_rows"]
+    assert skipped["current"]["skipped_rows"] == [2]
+    assert report["removed_links"] == ["AC-01.2"]
+    assert report["recovery"]["missing_attempts"]
+    reveal = ["--reveal-test-ids", report["preview_sha256"]]
+    assert main([*args, *reveal]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "private_conflict", "shared_failure", "skip_and_pass", "absent_case",
+        "stale_case", "skipped_case",
+    ]
+    for bad in (
+        [*args, "--criterion", "AC-03", *reveal], [*args, "--criterion", "AC-04"],
+        [*args, "--reviewer", "Another"], [*args[:-2], *reveal],
+        [*args, "--reveal-test-ids", "0" * 64], [*args, "--scan-workbook"],
+    ):
+        with pytest.raises(SystemExit):
+            main(bad)
+        assert not capsys.readouterr().out
+    assert path.read_bytes() == raw
+
+
+def test_plan_retests_for_one_sheet_from_a_saved_pair(tmp_path, capsys):
+    book, pair, single = offline_zip()
+    path = tmp_path / "assigned.zip"
+    path.write_bytes(book)
+    args = ["worksheet-ci", str(path), "--reviewer", "QA", "--plan-retests"]
+    for i, data in enumerate((pair, single)):
+        file = tmp_path / f"{i}.json"
+        file.write_bytes(data)
+        args.extend(["--manifest", str(file)])
+    with pytest.raises(SystemExit):
+        main(args)
+    assert main([*args, "--sheet-number", "1"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert len(plan["recovery"]["manifest_sha256"]) == 2
+    token = ["--reveal-test-ids", plan["preview_sha256"]]
+    with pytest.raises(SystemExit):
+        main([*args, "--sheet-number", "2", *token])
+    assert not capsys.readouterr().out
+    assert main([*args, "--sheet-number", "1", *token]) == 0
+    names = capsys.readouterr().out.splitlines()
+    assert "category_filter" in names and "private_other_test" not in names

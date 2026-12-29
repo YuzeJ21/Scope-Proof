@@ -257,6 +257,7 @@ from scopeproof_core.verification.worksheet_ci import (
     scan_worksheet,
     workbook_inputs,
 )
+from scopeproof_core.verification.worksheet_retests import plan_retests
 from scopeproof_core.version import __version__
 
 _BINARY = getattr(os, "O_BINARY", 0)
@@ -718,6 +719,22 @@ def _worksheet_ci(args: argparse.Namespace) -> int:
         _read_bounded_regular_file(Path(p), max_bytes=MAX_CI_CONTINUATION_BYTES, label="CI input")
         for p in args.manifest
     ])
+    if args.plan_retests or args.reveal_test_ids is not None:
+        number = args.sheet_number if archive else 1
+        if (
+            not args.plan_retests or args.compare_rerun or args.scan_workbook
+            or args.candidate_zip is not None or (not archive and args.sheet_number is not None)
+            or number is None or not 1 <= number <= len(book.sheets)
+        ):
+            raise ValueError("Use --plan-retests alone with one worksheet. Select a ZIP sheet.")
+        selection = plan_retests(
+            book.sheets[number - 1], sources.files[number - 1], only=args.criterion,
+        )
+        _print_check(
+            selection.reveal(args.reveal_test_ids) if args.reveal_test_ids is not None
+            else selection.preview.model_dump_json(indent=2)
+        )
+        return 0
     if args.compare_rerun is not None:
         batch = archive and args.sheet_number is None
         number = args.sheet_number if archive else 1
@@ -2624,6 +2641,14 @@ def _parser() -> argparse.ArgumentParser:
     worksheet_ci.add_argument(
         "--scan-workbook", action="store_true",
         help="Index one candidate ZIP against each worksheet with its original CI files.",
+    )
+    worksheet_ci.add_argument(
+        "--plan-retests", action="store_true",
+        help="Group tests needing investigation on one worksheet. Test IDs stay hidden.",
+    )
+    worksheet_ci.add_argument(
+        "--reveal-test-ids", metavar="PREVIEW_SHA256",
+        help="Print private test identifiers for a matching --plan-retests preview.",
     )
     worksheet_ci.set_defaults(handler=_worksheet_ci)
     session = commands.add_parser(

@@ -914,6 +914,26 @@ has no rerun. The check list flags opposite outcomes for the same mapped
 test. Only selected checks with their original inputs restored participate.
 These warnings stay outside the return.
 
+Choose **Plan retests for this worksheet** to group tests shared by several
+assigned checks. The list includes conflicts, failures, skips even alongside
+a pass, missing results, results only on other commits and lost executions.
+Removed links use earlier positions and stay out of the current lookup list.
+Review missing attempts separately. Even an empty list cannot verify a build.
+
+For a local preview in the CLI, use the same original files as above.
+
+```sh
+scopeproof worksheet-ci checks.zip --reviewer QA --sheet-number 1 \
+  --manifest comparison.json --plan-retests
+```
+
+For a single JSON sheet omit `--sheet-number`. Add `--criterion AC-01` to
+focus on one assigned check. To see the private test IDs in preview order,
+repeat the command with `--reveal-test-ids PREVIEW_SHA256`, or choose
+**Show exact test IDs for local lookup** in the workbench. These are manifest
+identifiers. Check the actual runner names before use. They stay out of
+the returned worksheet.
+
 To find a missing report, use **Find mapped tests in a report ZIP** or
 add `--candidate-zip artifact.zip` to the command above. Compare the
 member numbers with `scopeproof inspect-ci-artifact artifact.zip` in the

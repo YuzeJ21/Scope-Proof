@@ -70,6 +70,19 @@ class WorksheetCI(BaseModel, frozen=True, strict=True, extra="forbid"):
     candidates: ReportCandidates | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
+def report_rows_for_test(
+    manifest: CIStatusManifest, test: str, head: str,
+) -> dict[str, tuple[int, ...]]:
+    reports: dict[str, list[int]] = {
+        "passed_rows": [], "failed_rows": [], "skipped_rows": [], "other_commit_rows": [],
+    }
+    for n, run in enumerate(manifest.runs, 1):
+        if test in run.outcomes:
+            outcome = run.outcomes[test] if run.head_sha == head else "other_commit"
+            reports[outcome + "_rows"].append(n)
+    return {key: tuple(numbers) for key, numbers in reports.items()}
+
+
 def _positions(
     manifest: CIStatusManifest, other: CIStatusManifest | None, cid: str, head: str,
 ) -> tuple[TestPosition, ...]:
@@ -78,13 +91,8 @@ def _positions(
     } if other else {}
     rows = []
     for i, test in enumerate(manifest.expected_tests.get(cid, []), 1):
-        reports: dict[str, list[int]] = {"passed": [], "failed": [], "skipped": [], "other": []}
-        for n, run in enumerate(manifest.runs, 1):
-            if test in run.outcomes:
-                reports[run.outcomes[test] if run.head_sha == head else "other"].append(n)
         rows.append(TestPosition(
-            position=i, passed_rows=tuple(reports["passed"]), failed_rows=tuple(reports["failed"]),
-            skipped_rows=tuple(reports["skipped"]), other_commit_rows=tuple(reports["other"]),
+            position=i, **report_rows_for_test(manifest, test, head),
             corresponding_position=indexes.get(test),
         ))
     return tuple(rows)
@@ -121,7 +129,7 @@ def _matches_sheet(sheet: VerificationSheet, manifest: CIStatusManifest) -> bool
     )
 
 
-def _reports(sheet: VerificationSheet, payloads: Sequence[bytes]) -> _Reports:
+def pinned_reports(sheet: VerificationSheet, payloads: Sequence[bytes]) -> _Reports:
     pins = sheet.planned_ci
     if not 1 <= len(payloads) <= 2 or any(len(data) > MAX_CI_STATUS_BYTES for data in payloads):
         raise ValueError("Select one or two original CI files up to 1 MiB each.")
@@ -156,7 +164,7 @@ def inspect_worksheet_ci(
     pins = sheet.planned_ci
     if cid not in {check.criterion_id for check in sheet.checks} or not pins:
         raise ValueError("Choose a check included in a worksheet planned with CI.")
-    reports = _reports(sheet, payloads)
+    reports = pinned_reports(sheet, payloads)
     previous, current = reports.previous, reports.current
     head = sheet.context.head_sha
     return WorksheetCI(
@@ -182,7 +190,7 @@ class WorksheetScan(ReportScan):
 def scan_worksheet(
     sheet: VerificationSheet, payloads: Sequence[bytes], candidate_zip: bytes,
 ) -> WorksheetScan:
-    reports = _reports(sheet, payloads)
+    reports = pinned_reports(sheet, payloads)
     scan = scan_reports(
         candidate_zip, tuple(check.criterion_id for check in sheet.checks),
         sheet.context.head_sha, reports.current, reports.previous,
@@ -295,7 +303,7 @@ def workbook_inputs(book: WorksheetArchive, uploads: Sequence[bytes]) -> Workboo
             n for n, pin in enumerate(planned, 1) if pin not in loose and index not in pairs
         )
         inputs = pairs.get(index) or (() if missing else tuple(loose[p] for p in planned))
-        reports = _reports(sheet, inputs) if inputs else None
+        reports = pinned_reports(sheet, inputs) if inputs else None
         if reports:
             comparisons.append(reports.for_comparison(sheet, index + 1))
         files.append(inputs)
@@ -392,7 +400,7 @@ def scan_workbook(
         if not files:
             skipped.append(n)
             continue
-        reports = _reports(sheet, files)
+        reports = pinned_reports(sheet, files)
         head = sheet.context.head_sha
         ids = tuple(check.criterion_id for check in sheet.checks)
         targets[n] = _SearchTarget(ids, head, reports)
@@ -533,7 +541,7 @@ def compare_worksheet_rerun(
     sheet: VerificationSheet, originals: Sequence[bytes], raw: bytes,
 ) -> WorksheetRerun:
     """Inspect proposed evidence separately. Never rewrite the sheet's original input pins."""
-    reports = _reports(sheet, originals)
+    reports = pinned_reports(sheet, originals)
     _, proposed, digest = _proposed_manifest((sheet,), raw)
     return _compare_proposal(sheet, reports, proposed, digest)
 
@@ -637,7 +645,7 @@ def compare_workbook_reruns(
             if not inputs.files[i]:
                 raise ValueError(f"Restore the original CI files for worksheet {i + 1} first.")
             sheet = book.sheets[i]
-            original = _reports(sheet, inputs.files[i])
+            original = pinned_reports(sheet, inputs.files[i])
             comparisons[i] = original.for_comparison(sheet, i + 1, proposed)
             matches[i] = RerunMatch(
                 sheet_number=i + 1, file_number=number,
@@ -649,7 +657,7 @@ def compare_workbook_reruns(
     # has no new report. Include only fully restored originals in this comparison.
     for i, sheet in enumerate(book.sheets):
         if i not in comparisons and inputs.files[i]:
-            comparisons[i] = _reports(sheet, inputs.files[i]).for_comparison(sheet, i + 1)
+            comparisons[i] = pinned_reports(sheet, inputs.files[i]).for_comparison(sheet, i + 1)
     return WorkbookReruns(
         shared_sources=shared_sources([comparisons[i] for i in sorted(comparisons)]),
         matches=tuple(matches[i] for i in sorted(matches)),
