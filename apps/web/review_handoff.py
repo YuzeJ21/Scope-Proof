@@ -183,6 +183,7 @@ def continue_inbox_after_decision(
 
 def retire_handoff_download() -> None:
     for name in (
+        "file_comparison_lease",
         "shared_issue_lease", "issue_pack_lease", "rule_pack_lease", "handoff_differences_lease",
         "requirement_trace_lease", "ci_pack_lease", "reuse_lease", "reassessment_pack_lease",
         "replan_pack_lease", "follow_up_pack_lease", "selected_evidence_lease", "resume_pack_lease",

@@ -127,6 +127,16 @@ any listed check. **Download review handoff** validates every selected record
 again and saves one JSON summary. A changed or missing record blocks the whole
 download. Reload details before making a fresh selection.
 
+On a machine without those records, choose **Compare two review handoff
+files** or run `scopeproof compare-handoffs A.json B.json`. Choose two
+review summaries up to 1 MiB each. File order is yours. Inspect changed
+decisions, prerequisite and JUnit warnings and builds present on only one
+side. A missing build says nothing about revocation. Check IDs are paired
+only within matching saved scopes with full commits, confirmed criteria
+and active analyses. **Download file comparison** includes both input
+digests, review identifiers and the changed check summaries. Verify the
+original records before acting. Neither file can restore acceptance.
+
 Use **Prepare blank worksheets** to choose open checks across several
 saved PRs. Review the exact wording, then opt in to a private ZIP with one
 JSON worksheet per chosen review. Open the original ZIP in **Fill a

@@ -171,6 +171,7 @@ from scopeproof_core.storage.discovery import (
     review_inbox,
 )
 from scopeproof_core.storage.evidence_reuse import shared_evidence
+from scopeproof_core.storage.handoff_files import compare_handoffs
 from scopeproof_core.storage.json_store import JsonReviewStore
 from scopeproof_core.storage.reassessment_queue import decision_queue
 from scopeproof_core.storage.requirement_trace import compare_selected_checks, trace_requirement
@@ -1354,6 +1355,16 @@ def _output_plan(plan: SheetPlan | PrivateReturn, args: argparse.Namespace) -> N
     if destination.suffix.lower() != ".zip":
         raise ValueError("Choose a new .zip file for the selected worksheets.")
     atomic_create_bytes(destination, plan.archive(args.sheet_zip))
+
+
+def _compare_handoffs(args: argparse.Namespace) -> int:
+    def read(path: str) -> bytes:
+        return _read_bounded_regular_file(
+            Path(path), max_bytes=MAX_HANDOFF_BYTES, label="Review handoff",
+        )
+
+    _print_check(compare_handoffs(read(args.file_a), read(args.file_b)).export().rstrip("\n"))
+    return 0
 
 
 def _handoff(args: argparse.Namespace) -> int:
@@ -2748,6 +2759,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     inbox.add_argument("--query", default="", help="Filter this page by PR URL, ID, head or repo")
     inbox.set_defaults(handler=_inbox)
+
+    files = commands.add_parser(
+        "compare-handoffs", help="Compare two review handoff files without local records",
+    )
+    files.add_argument("file_a", metavar="A.json")
+    files.add_argument("file_b", metavar="B.json")
+    files.set_defaults(handler=_compare_handoffs)
 
     handoff = commands.add_parser(
         "handoff", help="Hand off follow-ups across selected local reviews or compare a prior file",

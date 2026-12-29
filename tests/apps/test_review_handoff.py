@@ -2067,3 +2067,34 @@ def test_shared_issue_ci_pins_each_build_and_opens_only_the_selected_reports(
     assert app.session_state["handoff_inspection"].manifests == (other,)
     assert app.session_state["selected_criterion"] == "AC-01"
     assert [p.read_bytes() for p in files] == original
+
+
+def test_compare_files_without_saved_reviews_and_expire_on_replacement(
+    monkeypatch, tmp_path, capsys,
+):
+    from scopeproof_core.cli import main
+    from tests.storage.test_handoff_files import comparison_inputs
+
+    left, right, _, _, kept = comparison_inputs(tmp_path / "on_another_machine")
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    a.write_bytes(left)
+    b.write_bytes(right)
+    downloads = _capture_downloads(monkeypatch, "Download file comparison")
+    app = new_app()
+    app.toggle(key="compare_handoff_files").set_value(True).run()
+    app.file_uploader(key="handoff_file_a").set_value(("a.json", left, "application/json")).run()
+    assert not downloads
+    app.file_uploader(key="handoff_file_b").set_value(("b.json", right, "application/json")).run()
+    assert not app.exception and not app.session_state["review_state"]
+    assert any(kept in t.value and "AC-01" in t.value and "accepted exception" in t.value
+               for t in app.text)
+    assert main(["compare-handoffs", str(a), str(b)]) == 0
+    output = downloads[-1]
+    assert output() == capsys.readouterr().out
+    field = app.file_uploader(key="handoff_file_a")
+    field.set_value(("a.json", b"secret", "application/json")).run()
+    assert not app.exception and len(downloads) == 1
+    assert all("secret" not in w.value for w in app.warning)
+    with pytest.raises(DeferredExportUnavailable):
+        output()
+    assert not list(default_local_review_directory().glob("*.json"))

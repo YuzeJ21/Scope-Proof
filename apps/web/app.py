@@ -55,6 +55,7 @@ from apps.web.deferred_exports import (
     deferred_saved_comparison_export,
 )
 from apps.web.final_acceptance_comparison import render_final_acceptance_comparison
+from apps.web.handoff_files import render_handoff_files
 from apps.web.historical_analysis import (
     clear_historical_analysis_selection,
     render_historical_analysis_selector,
@@ -2213,6 +2214,7 @@ render_source_attachment(
 )
 
 render_session_capture(current_review_state.bundle if current_review_state else None)
+render_handoff_files()
 visible_saved_review_ids = saved_review_ids
 saved_discovery_entries = {}
 with st.expander("Resume a saved review", expanded=False):

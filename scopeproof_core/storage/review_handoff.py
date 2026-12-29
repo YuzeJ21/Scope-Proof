@@ -98,7 +98,7 @@ class ReviewHandoff(_Row):
         return text
 
     @staticmethod
-    def _read(payload: bytes) -> "ReviewHandoff":
+    def read(payload: bytes) -> "ReviewHandoff":
         if len(payload) > MAX_HANDOFF_BYTES:
             raise ValueError("Handoff exceeds 1 MiB.")
         try:
@@ -108,7 +108,7 @@ class ReviewHandoff(_Row):
             raise ValueError("Invalid review handoff. Use the original JSON download.") from None
 
     def compare(self, payload: bytes) -> "HandoffComparison":
-        previous = self._read(payload)
+        previous = self.read(payload)
         old = {r.review_id: r for r in previous.records}
         if old.keys() != {r.review_id for r in self.records}:
             raise ValueError("Choose the same saved review IDs as the previous handoff.")
@@ -118,7 +118,7 @@ class ReviewHandoff(_Row):
 
     def reconcile(self, payload: bytes) -> "HandoffDifferences":
         """Group by PR and origin only. The supplied IDs never select a local record."""
-        prior = self._read(payload)
+        prior = self.read(payload)
         before = {r.review_id: r for r in prior.records}
         current = {r.review_id: r for r in self.records}
         retained = tuple(
@@ -205,18 +205,22 @@ class HandoffDifferences(_Row):
         return raw
 
 
+def scope_changes(a: HandoffRecord, b: HandoffRecord) -> tuple[str, ...]:
+    """The same check ID is meaningful only inside the same saved scope."""
+    fields = (
+        "repository", "pr_number", "head_sha", "input_origin",
+        "criteria_revision_sha256", "criteria_revision_number",
+    )
+    return tuple(name for name in fields if getattr(a, name) != getattr(b, name))
+
+
 def _compare(old: HandoffRecord, saved: HandoffRecord) -> RecordComparison:
     if old.state_fingerprint == saved.state_fingerprint:
         if old != saved:
             raise ValueError("The handoff disagrees with the saved record it identifies.")
         return RecordComparison(review_id=saved.review_id, status="matches_saved_record")
     acceptance_differs = old.recorded_final_acceptance != saved.recorded_final_acceptance
-    if (
-        old.repository != saved.repository or old.pr_number != saved.pr_number
-        or old.head_sha != saved.head_sha or old.input_origin != saved.input_origin
-        or old.criteria_revision_sha256 != saved.criteria_revision_sha256
-        or old.criteria_revision_number != saved.criteria_revision_number
-    ):
+    if scope_changes(old, saved):
         return RecordComparison(
             review_id=saved.review_id, status="scope_changed",
             recorded_acceptance_differs=acceptance_differs,

@@ -97,7 +97,9 @@ Hand off work across selected PRs from the inbox or CLI. Open a specific
 check, keep different heads and unassigned results separate, then compare
 a returned handoff with the selected local records. When the selection
 changes, keep the retained decisions visible, account for added and omitted
-builds and explicitly choose a local pair for fresh checks.
+builds and explicitly choose a local pair for fresh checks. Without local
+records, compare two exported summaries offline. Inspect changed human
+decisions and report warnings within each matching review scope.
 
 Prepare blank worksheets across selected PRs in one private ZIP. Keep each
 review's chosen checks and scenarios separate and revalidate every record
