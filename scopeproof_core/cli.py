@@ -1340,6 +1340,29 @@ def _inbox(args: argparse.Namespace) -> int:
     return 0
 
 
+def _combined_worksheet_reply(args: argparse.Namespace) -> str | None:
+    """Read one bounded reply outside the review lock. Route questions after validation."""
+    if (
+        not args.plan_checks or args.idea_request is not None or args.idea_reply
+        or args.from_assignment is not None or (args.from_returns and not args.repeat_on)
+        or not 2 <= len(args.batch_ideas) <= DISCOVERY_PAGE_SIZE
+        or len(set(args.batch_ideas)) != len(args.batch_ideas)
+        or set(args.batch_ideas) - set(args.review_ids)
+    ):
+        raise ValueError("Repeat --batch-ideas for separate worksheets in a new plan.")
+    if not args.use_question and (args.sheet_zip is not None or args.preview_scenarios
+                                  or args.scenario):
+        raise ValueError("Choose questions before previewing cases or exporting the combined plan.")
+    if args.batch_reply is None:
+        if args.use_question:
+            raise ValueError("Supply --batch-reply before selecting suggestions.")
+        return None
+    pins = {digest for _, _, digest in args.use_question}
+    if len(pins) > 1:
+        raise ValueError("Select questions from the same combined reply.")
+    return _read_idea_reply(args.batch_reply, next(iter(pins), None))
+
+
 def _worksheet_replies(args: argparse.Namespace) -> dict[str, tuple[str, list[str]]]:
     """Bound local reads before acquiring any review lock, including standard input."""
     if not (args.idea_request is not None or args.idea_reply or args.use_question):
@@ -1448,7 +1471,12 @@ def _handoff(args: argparse.Namespace) -> int:
         ])
     elif args.repeat_on or args.unfinished_only:
         raise ValueError("Use --repeat-on or --unfinished-only with --from-returns.")
-    replies = _worksheet_replies(args)
+    combined_reply = None
+    if args.batch_ideas or args.batch_reply is not None:
+        combined_reply = _combined_worksheet_reply(args)
+        replies = {}
+    else:
+        replies = _worksheet_replies(args)
     if args.from_reassessment and (not args.plan_checks or args.from_ci):
         raise ValueError("Use --from-reassessment with --plan-checks separately from --from-ci.")
     if args.from_ci and not args.plan_checks:
@@ -1608,10 +1636,23 @@ def _handoff(args: argparse.Namespace) -> int:
             if args.idea_request is not None:
                 _print_check(plan.idea_request(args.idea_request).prompt())
                 return 0
-            if replies and not args.use_question:
+            if args.batch_ideas and combined_reply is None:
+                request = plan.batch_idea_request(args.batch_ideas)
+                _print_check(request.prompt(independent=True))
+                return 0
+            if (replies or combined_reply is not None) and not args.use_question:
                 lines = ["Local preview only. No checks ran. Each question is optional."]
-                for key, (raw, _) in replies.items():
-                    ideas = plan.read_ideas(key, raw)
+                combined_ideas = (
+                    plan.read_batch_ideas(args.batch_ideas, combined_reply)
+                    if combined_reply is not None else {}
+                )
+                for key in args.batch_ideas or replies:
+                    if combined_reply is not None:
+                        raw = combined_reply
+                        ideas = {cid: v for (rid, cid), v in combined_ideas.items() if rid == key}
+                    else:
+                        raw = replies[key][0]
+                        ideas = plan.read_ideas(key, raw)
                     row = next(s for s in plan.sheets if s.review_id == key)
                     current = verification_plans(sources[key].bundle)
                     lines.append(f"Worksheet {key}")
@@ -1622,7 +1663,13 @@ def _handoff(args: argparse.Namespace) -> int:
                     )
                 _print_check("\n\n".join(lines))
                 return 0
-            plan = plan.with_questions(sources, args.reviewer, replies)
+            if combined_reply is not None:
+                plan = plan.with_batch_questions(
+                    sources, args.reviewer, args.batch_ideas, combined_reply,
+                    [(key, cid) for key, cid, _ in args.use_question],
+                )
+            else:
+                plan = plan.with_questions(sources, args.reviewer, replies)
             if args.preview_scenarios is not None:
                 _print_check(plan.scenario_menu(args.preview_scenarios).model_dump_json(indent=2))
                 return 0
@@ -2912,6 +2959,14 @@ def _parser() -> argparse.ArgumentParser:
         "--scenario", nargs=3, action="append", default=[],
         metavar=("REVIEW_ID", "AC_ID.N", "MENU_SHA256"),
         help="Include a previewed guide on this worksheet. Repeat for additional scenarios.",
+    )
+    handoff.add_argument(
+        "--batch-ideas", action="append", default=[], metavar="REVIEW_ID",
+        help="Repeat for each worksheet to include in one offline question request.",
+    )
+    handoff.add_argument(
+        "--batch-reply", metavar="FILE",
+        help="Inspect one local reply for the same ordered --batch-ideas selection.",
     )
     handoff.add_argument(
         "--idea-request", metavar="REVIEW_ID",

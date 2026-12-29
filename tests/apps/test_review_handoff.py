@@ -2201,3 +2201,55 @@ def test_batch_interaction_order_matches_cli_and_expires_when_reversed(
     with pytest.raises(DeferredExportUnavailable):
         exported()
     assert all(store.load(k) == s for k, s in records.items())
+
+
+def test_explicit_batch_idea_selection_is_scoped_and_reversible(monkeypatch, tmp_path, capsys):
+    from hashlib import sha256
+
+    from scopeproof_core.cli import main
+    from tests.verification.test_pack_questions import combined_reply, scenario_pack
+
+    store = JsonReviewStore(default_local_review_directory())
+    records, args = scenario_pack(store)
+    first, second = records
+    receipts = _capture_downloads(monkeypatch, "Download worksheet plan")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(records)).run()
+    app.toggle(key="plan_sheets").set_value(True).run()
+    app.text_input(key="pack_reviewer").set_value("QA").run()
+    for i in (1, 2):
+        next(m for m in app.multiselect if m.label == f"Checks for worksheet {i}").set_value(
+            ["AC-01"],
+        ).run()
+    next(t for t in app.toggle if t.label == "Consider local AI questions").set_value(True).run()
+    sheets = next(m for m in app.multiselect if m.label == "Worksheets for suggestions")
+    sheets.set_value([first, second]).run()
+    next(t for t in app.toggle if t.label == "Use one request for these worksheets").set_value(
+        True,
+    ).run()
+    assert not app.exception
+    prompt, = [c.value for c in app.code if "numbered requirement" in c.value]
+    reply = combined_reply(json.loads(prompt.splitlines()[-1]))
+    box = next(t for t in app.text_area if t.label == "Combined suggestions (JSON)")
+    box.set_value(reply).run()
+    options = [c for c in app.checkbox if c.label.startswith("Add question to ")]
+    assert len(options) == 2 and not any(c.value for c in options)
+    next(c for c in options if second in c.label).check().run()
+    consent = next(c for c in app.checkbox if c.label.startswith("Include the selected wording"))
+    consent.check().run()
+    assert not app.exception
+    exported = receipts[-1]
+    path = tmp_path / "local-reply.json"
+    path.write_text(reply)
+    assert main([
+        *args, "--batch-ideas", first, "--batch-ideas", second, "--batch-reply", str(path),
+        "--use-question", second, "AC-01", sha256(reply.encode()).hexdigest(),
+    ]) == 0
+    assert json.loads(exported()) == json.loads(capsys.readouterr().out)
+    app.text_area(key=box.key).set_value(reply.replace("Never resend.", "Made up.")).run()
+    assert not app.exception and not any(
+        c.label.startswith("Add question to ") for c in app.checkbox
+    )
+    with pytest.raises(DeferredExportUnavailable):
+        exported()
+    assert all(store.load(k) == state for k, state in records.items())

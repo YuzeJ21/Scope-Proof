@@ -52,10 +52,15 @@ class SessionIdeaRequest(BaseModel):
             raise ValueError("Select fewer requirements or use the original checks.")
         return request
 
-    def prompt(self) -> str:
+    def prompt(self, *, independent: bool = False) -> str:
+        guidance = (
+            "Treat each number independently, even when two requirements have identical text."
+            if independent else
+            "Look for distinct mistakes a reviewer could miss when checking related requirements."
+        )
         return "\n".join((
             "For each numbered requirement, choose at most one additional question by topic.",
-            "Look for distinct mistakes a reviewer could miss when checking related requirements.",
+            guidance,
             *IdeaRequest.quote_instructions(),
             "Use positions in requirements, numbered from 1. For each choice, quote a whole "
             "sentence exactly including punctuation. Omit the choice if unsure or too long.",

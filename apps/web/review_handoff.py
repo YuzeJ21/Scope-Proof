@@ -647,6 +647,50 @@ def _worksheet_interactions(
     return plan.with_interactions(sources, reviewer, selections)
 
 
+def _combined_worksheet_ideas(
+    sources: dict[str, ReviewState], reviewer: str, plan: SheetPlan, targets: list[str],
+    batch: str,
+) -> SheetPlan:
+    request = plan.batch_idea_request(targets)
+    rows = {s.review_id: s for s in plan.sheets}
+    token = request.context + batch
+    st.caption(
+        "Copy only the request. The worksheet and check numbers below stay local. "
+        "Review each proposal against its own evidence."
+    )
+    positions = [(rid, cid) for rid in targets for cid in rows[rid].criteria]
+    st.text(" · ".join(f"{i} → {rid} / {cid}" for i, (rid, cid) in enumerate(positions, 1)))
+    st.code(request.prompt(independent=True), language=None, wrap_lines=True)
+    raw = st.text_area(
+        "Combined suggestions (JSON)", max_chars=MAX_REPLY_BYTES + 1,
+        key=f"combined_reply_{token}",
+    )
+    if not raw.strip():
+        return plan
+    try:
+        ideas = plan.read_batch_ideas(targets, raw)
+    except ValueError as error:
+        st.error(str(error))
+        st.caption("No suggestions applied. The original checks remain available.")
+        return plan
+    digest = sha256(raw.encode()).hexdigest()
+    choices = []
+    for rid in targets:
+        with st.container(border=True):
+            st.text(f"Worksheet · {rid}")
+            plans = verification_plans(sources[rid].bundle)
+            for cid in rows[rid].criteria:
+                idea = ideas.get((rid, cid))
+                st.text(compare_question(plans[cid], idea))
+                if idea and st.checkbox(
+                    f"Add question to {rid} · {cid}", key=f"combined_{token}_{digest}_{rid}_{cid}",
+                ):
+                    choices.append((rid, cid))
+    if not choices:
+        return plan
+    return plan.with_batch_questions(sources, reviewer, targets, raw, choices)
+
+
 def _worksheet_ideas(
     sources: dict[str, ReviewState], reviewer: str, plan: SheetPlan, batch: str,
 ) -> SheetPlan:
@@ -663,6 +707,11 @@ def _worksheet_ideas(
         "Worksheets for suggestions", list(rows), key=f"pack_targets_{token}",
         format_func=lambda k: f"{k} · {', '.join(rows[k].criteria)}",
     )
+    if len(targets) > 1 and st.toggle(
+        "Use one request for these worksheets", key=f"combine_requests_{token}",
+        help="Up to 50 checks and 32 KiB. Each proposed question is optional.",
+    ):
+        return _combined_worksheet_ideas(sources, reviewer, plan, targets, batch)
     selected = {}
     for key in targets:
         with st.container(border=True):

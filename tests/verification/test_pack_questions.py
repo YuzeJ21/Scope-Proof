@@ -171,3 +171,92 @@ def test_target_questions_are_redacted_pinned_and_reissued_without_replaying_the
     with pytest.raises(SystemExit):
         main(preview)
     assert "different session" in capsys.readouterr().err
+
+
+def combined_reply(request):
+    return json.dumps({
+        "context": request["context"],
+        "suggestions": [
+            {"check": 2, "quote": "Never resend.", "focus": "prohibition"},
+            {"check": 1, "quote": "Export at most 10 rows.", "focus": "boundary"},
+        ],
+    })
+
+
+def test_one_private_reply_for_separate_worksheets_selects_only_reviewed_questions(
+    tmp_path, capsys,
+):
+    from scopeproof_core.verification.sheet_pack import restore_sheet_plan
+
+    sources, args = scenario_pack(JsonReviewStore(tmp_path / "saved"))
+    first, second = sources
+    assert main(args) == 0
+    original = json.loads(capsys.readouterr().out)
+    batch = [*args, "--batch-ideas", first, "--batch-ideas", second]
+    assert main(batch) == 0
+    prompt = capsys.readouterr().out
+    request = json.loads(prompt.splitlines()[-1])
+    assert set(request) == {"context", "requirements"}
+    assert len(request["requirements"]) == 2
+    assert request["requirements"][0] == request["requirements"][1]
+    for secret in (*sources, "AC-01", "QA", "EV-one", "https:", "a" * 40):
+        assert secret not in prompt
+    path = tmp_path / "reply.json"
+    path.write_text(combined_reply(request))
+    pin = sha256(path.read_bytes()).hexdigest()
+    preview = [*batch, "--batch-reply", str(path)]
+    assert main(preview) == 0
+    local = capsys.readouterr().out
+    assert local.count("Optional question") == 2 and pin in local
+    chosen = [*preview, "--use-question", second, "AC-01", pin]
+    assert main(chosen) == 0
+    raw = capsys.readouterr().out
+    assert all(s not in raw for s in ("Never resend", "quote", pin))
+    plan = restore_sheet_plan(sources, "QA", raw.encode())
+    assert json.loads(raw)["sheets"][0] == original["sheets"][0]
+    check, = plan.sheets[1].sheet.checks
+    assert check.extra.quote == "Never resend." and not any(check.observation.model_dump().values())
+    assert main([*chosen, "--preview-scenarios", second]) == 0
+    assert json.loads(capsys.readouterr().out)["options"]
+    for invalid in (
+        [*args, "--batch-ideas", first], [*batch, "--batch-ideas", first],
+        [*preview, "--idea-request", first], [*chosen, "--use-question", second, "AC-01", pin],
+        [*args, "--batch-reply", str(path)], [*preview, "--use-question", first, "AC-02", pin],
+    ):
+        with pytest.raises(SystemExit):
+            main(invalid)
+        assert not capsys.readouterr().out
+    path.write_text(path.read_text() + " ")
+    with pytest.raises(SystemExit):
+        main(chosen)
+    assert "reply changed" in capsys.readouterr().err
+
+
+def test_combined_reply_is_bound_to_worksheet_order_reviewer_and_other_ci():
+    from scopeproof_core.verification.sheet_pack import sheet_plan
+    from tests.verification.test_return_manifests import planned_returns
+
+    states, _, inputs = planned_returns()
+    sources = {s.review.review_id: s for s in states}
+    first, second = keys = list(sources)
+    checks = [(first, "AC-03"), (second, "AC-01")]
+    reports = {first: [inputs[2]], second: [inputs[1]]}
+    plan = sheet_plan(sources, "QA", checks, manifests=reports)
+    request = plan.batch_idea_request(keys)
+    for name in ("private_other_test", "category_filter"):
+        assert name not in request.prompt(independent=True)
+    raw = json.dumps({"context": request.context, "suggestions": []})
+    assert plan.read_batch_ideas(keys, raw) == {}
+    for changed, ordered in (
+        (plan, keys[::-1]),
+        (sheet_plan(sources, "Other", checks, manifests=reports), keys),
+        (sheet_plan(sources, "QA", checks, manifests={**reports, first: [inputs[0]]}), keys),
+    ):
+        with pytest.raises(ValueError, match="different session"):
+            changed.read_batch_ideas(ordered, raw)
+    ungrounded = {"check": 1, "quote": "Invented requirement.", "focus": "empty"}
+    valid = dict(ungrounded, quote=request.requirements[0])
+    for rows in [[ungrounded], [valid, valid]]:
+        with pytest.raises(ValueError):
+            reply = json.dumps({"context": request.context, "suggestions": rows})
+            plan.read_batch_ideas(keys, reply)

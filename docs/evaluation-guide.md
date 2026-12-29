@@ -363,7 +363,16 @@ copying the request to a local assistant with tools disabled. Inspect each
 question against the original and choose which to include. The plan keeps
 the topic and sentence number. The worksheet includes the actual question.
 
-For the CLI, keep the same planning arguments and add `--idea-request TARGET`.
+For several worksheets, choose **Use one request for these worksheets**.
+The request contains the numbered wording and an opaque reference. Keep
+the local list mapping positions to builds separate. The combined request
+allows up to 50 checks and 32 KiB. Replies must fit within 8 KiB. In the
+CLI, add `--batch-ideas REVIEW_A --batch-ideas REVIEW_B` to the plan, then
+repeat it in that order with `--batch-reply FILE`. Inspect the suggestions
+and add `--use-question TARGET AC_ID REPLY_SHA256` for each one you want.
+A changed worksheet order, reviewer or CI input requires a fresh request.
+
+For a single worksheet in the CLI, add `--idea-request TARGET` to the plan.
 Preview a reply with `--idea-reply TARGET FILE` in place of the request.
 Keep the reply argument and add `--use-question TARGET AC_ID REPLY_SHA256`
 for each selected question. Preview the new plan before exporting its ZIP.

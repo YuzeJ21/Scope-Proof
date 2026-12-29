@@ -181,6 +181,39 @@ class SheetPlan(_PlanFields):
         row = next(s for s in self.sheets if s.review_id == key)
         return {row.criteria[n - 1]: idea for n, idea in suggestions.items()}
 
+    def batch_idea_request(self, keys: Sequence[str]) -> SessionIdeaRequest:
+        """Keep the position-to-worksheet routing local and bind the complete ordered selection."""
+        if not 2 <= len(keys) <= DISCOVERY_PAGE_SIZE or len(set(keys)) != len(keys):
+            raise ValueError("Choose two or more different worksheets for a combined request.")
+        requests = [self.idea_request(key) for key in keys]
+        requirements = tuple(text for req in requests for text in req.requirements)
+        if len(requirements) > MAX_CHECKS:
+            raise ValueError(f"Choose up to {MAX_CHECKS} checks across the selected worksheets.")
+        binding = "\0".join(["pack-batch-v1", *(req.context for req in requests)])
+        request = SessionIdeaRequest(
+            context=sha256(binding.encode()).hexdigest(), requirements=requirements,
+        )
+        if len(request.prompt(independent=True).encode()) > 32 * 1024:
+            raise ValueError("Choose fewer worksheets for a combined request up to 32 KiB.")
+        return request
+
+    def read_batch_ideas(
+        self, keys: Sequence[str], raw: str,
+    ) -> dict[tuple[str, str], CheckIdea]:
+        ideas = self.batch_idea_request(keys).read(raw)
+        criteria = {row.review_id: row.criteria for row in self.sheets}
+        positions = [(key, cid) for key in keys for cid in criteria[key]]
+        return {positions[n - 1]: idea for n, idea in ideas.items()}
+
+    def with_batch_questions(
+        self, sources: Mapping[str, ReviewState], reviewer: str, keys: Sequence[str],
+        raw: str, selected: Sequence[tuple[str, str]],
+    ) -> SheetPlan:
+        ideas = self.read_batch_ideas(keys, raw)
+        if len(set(selected)) != len(selected) or set(selected) - ideas.keys():
+            raise ValueError("Choose each suggested question once on its original worksheet.")
+        return self._add_questions(sources, reviewer, {k: ideas[k] for k in selected})
+
     def with_questions(
         self, sources: Mapping[str, ReviewState], reviewer: str,
         selected: Mapping[str, tuple[str, Sequence[str]]],
@@ -190,21 +223,29 @@ class SheetPlan(_PlanFields):
             return self
         if selected.keys() - {row.review_id for row in self.sheets}:
             raise ValueError("Review the current worksheet selection and reviewer again.")
-        refs = {}
-        for row in self.sheets:
-            if row.review_id not in selected:
-                continue
-            raw, ids = selected[row.review_id]
-            ideas = self.read_ideas(row.review_id, raw)
+        chosen = {}
+        for key, (raw, ids) in selected.items():
+            ideas = self.read_ideas(key, raw)
             if not ids or len(set(ids)) != len(ids) or set(ids) - ideas.keys():
                 raise ValueError("Choose each suggested question once on its own worksheet.")
+            chosen.update({(key, cid): ideas[cid] for cid in ids})
+        return self._add_questions(sources, reviewer, chosen)
+
+    def _add_questions(
+        self, sources: Mapping[str, ReviewState], reviewer: str,
+        ideas: Mapping[tuple[str, str], CheckIdea],
+    ) -> SheetPlan:
+        if not ideas:
+            return self
+        refs = {}
+        for row in self.sheets:
             chosen = []
             for check in row.sheet.checks:
-                if check.criterion_id not in ids:
+                idea = ideas.get((row.review_id, check.criterion_id))
+                if idea is None:
                     continue
-                idea = ideas[check.criterion_id]
                 text = check.requirement
-                # read_ideas already requires a complete sentence from this exact check.
+                # Both request readers require a complete sentence from this exact check.
                 number = next(n for n, (a, b) in enumerate(sentence_spans(text), 1)
                               if text[a:b].strip() == idea.quote)
                 chosen.append(_Question(
