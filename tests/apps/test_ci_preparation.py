@@ -4576,3 +4576,57 @@ def test_a_stale_manual_subset_cannot_assign_hidden_tests_or_revert_to_bulk(guid
     assert _by_label(app.selectbox, "Destination requirement").value is None
     assert not any(m.label.startswith("Tests to assign to") for m in app.multiselect)
     assert record.read_bytes() == before
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_choose_rerun_or_parallel_job_from_mixed_zip(guided, monkeypatch, parallel):
+    from scopeproof_core.reviews.ci_comparison import compare_ci_status
+    from scopeproof_core.reviews.ci_continuation import export_ci_continuation
+    from scopeproof_core.reviews.ci_preparation import prepare_ci_inputs
+    from tests.importers.test_ci_artifact import archive
+    from tests.reviews.test_ci_preparation import _actions_job
+
+    app, record = guided
+    before = record.read_bytes()
+    packages = _capture_downloads(monkeypatch, "Download CI comparison file")
+    state, source, *_ = ci_comparison_inputs()
+    saved = prepare_ci_inputs(
+        state.bundle, _actions_job(1, 41, "passed"), _actions_job(2, 44, "passed"),
+        expected_tests=source.expected_tests,
+    )
+    if parallel:
+        pair = compare_ci_status(state.bundle, saved.initial, saved.combined)
+        app = _upload_resume_file(_resume(app), export_ci_continuation(pair).encode())
+        _by_label(app.checkbox, "Add parallel jobs").check().run()
+        label, member = "Parallel job", 2
+    else:
+        _by_label(app.checkbox, "Start from a prepared manifest").check().run()
+        _upload(app, "Prepared CI manifest", "saved.json", saved.combined)
+        label, member = "New rerun", 1
+    entries = (
+        ("later.json", _actions_job(3, 45, "failed").payload),
+        ("sibling.json", _actions_job(1, 42, "failed").payload),
+        ("old.json", _actions_job(2, 44, "passed").payload),
+    )
+    _upload(app, f"{label} results", "bundle.zip", archive(*entries))
+    _by_label(app.toggle, f"Find mapped tests in {label.lower()} ZIP").set_value(True).run()
+    assert not app.exception and not app.error
+    choices = [b for b in app.button if b.label.startswith("Choose member")]
+    assert [b.label.split(" · ")[0] for b in choices] == [f"Choose member {member}"]
+    assert not any(c.label.startswith(_CONFIRM) for c in app.checkbox)
+    choices[0].click().run()
+    assert not _by_label(app.checkbox, _CONFIRM).value
+    rows, = [f.value for f in app.dataframe if {"Preview", "Mapped test"} <= set(f.value)]
+    assert rows.set_index("Mapped test").loc["csv_header", "Result"] == "Unknown"
+    _by_label(app.checkbox, _CONFIRM).check().run()
+    download = packages[-1]
+    result = load_ci_continuation(state.bundle, download().encode())
+    assert result.previous_payload == saved.combined
+    assert [r.run_id for r in result.current_manifest.runs] == (
+        ["job-41", "job-42", "job-44"] if parallel else ["job-41", "job-44", "job-45"]
+    )
+    assert "bundle.zip" not in download() and "sibling.json" not in download()
+    _upload(app, f"{label} results", "bundle.zip", archive(*reversed(entries)))
+    with pytest.raises(DeferredExportUnavailable):
+        download()
+    assert record.read_bytes() == before

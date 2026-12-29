@@ -1827,6 +1827,14 @@ the saved assignments, map any new tests and confirm the preview. A new download
 compares the saved current results with the extended history. Keep the original
 file to reproduce the earlier comparison.
 
+For a mixed ZIP, use **Find mapped tests** to locate a check. The picker
+offers later attempts of saved runs, missing attempts or other jobs on
+the selected attempt, according to your recovery choice. Shortcuts require
+a matching one-run JSON report with an explicit Actions citation. Choose
+a member to preview it. Verify the job and checkout before confirming.
+Use the manual picker for JUnit and supply the original source. Reusing
+the ZIP for additional reports keeps earlier choices in the history check.
+
 **To restore several reports together**, supply the first file and set
 **Additional reports**. For example, if the saved history includes attempts 1
 and 4, use the missing-attempt option and add attempts 2 and 3 in order. For

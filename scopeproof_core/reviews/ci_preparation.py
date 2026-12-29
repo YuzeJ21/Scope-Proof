@@ -664,6 +664,40 @@ def _gap_position(runs: list[CIStatusRun], incoming: CIStatusRun) -> int:
     )
 
 
+def extended_attempt_history(
+    saved: CIStatusManifest, additions: tuple[CIStatusRun, ...], *,
+    fill_gap: bool, parallel_to: tuple[str, int] | None,
+) -> tuple[list[CIStatusRun], list[str]]:
+    """Check source identity and ordering for both suggested and confirmed reports."""
+    # Check each position against the original history. Two parallel jobs can fill
+    # the same missing attempt. A new report cannot introduce a gap for another.
+    inserts: dict[int, list[CIStatusRun]] = {}
+    if parallel_to is not None:
+        jobs = saved_parallel_jobs(saved)
+        if (
+            fill_gap or not isinstance(parallel_to, tuple) or len(parallel_to) != 2
+            or not isinstance(parallel_to[0], str) or type(parallel_to[1]) is not int
+            or parallel_to not in jobs
+        ):
+            raise ValueError("Choose a saved attempt with an explicit GitHub Actions job link.")
+        # Insert after its last saved sibling. Other runs may be interleaved.
+        after = max(jobs[parallel_to].values())
+    for incoming in additions:
+        if parallel_to is not None:
+            job = github_numbered_job_link(incoming.source_url, saved.repository)
+            if not job or job[:2] != parallel_to:
+                raise ValueError("Supply a numbered GitHub job link for the selected attempt.")
+            pos = after
+        else:
+            pos = _gap_position(saved.runs, incoming) if fill_gap else len(saved.runs)
+        inserts.setdefault(pos, []).append(incoming)
+    runs = list(saved.runs)
+    for pos in sorted(inserts, reverse=True):
+        runs[pos:pos] = inserts[pos]
+    _, job_notes = _check_attempt_history(runs)
+    return runs, job_notes
+
+
 def append_ci_attempt(
     bundle: ReviewBundle, baseline: bytes, rerun: SuppliedAttempt, *,
     expected_tests: dict[str, list[str]], fill_gap: bool = False,
@@ -698,32 +732,9 @@ def append_ci_attempt(
     ]
     if len({parsed.format for parsed, _ in bound}) > 1:
         raise ValueError("Use the same result format for all new reports.")
-    # Check each position against the original history. Two parallel jobs can fill
-    # the same missing attempt. A new report cannot introduce a gap for another.
-    inserts: dict[int, list[CIStatusRun]] = {}
-    if parallel_to is not None:
-        jobs = saved_parallel_jobs(saved)
-        if (
-            fill_gap or not isinstance(parallel_to, tuple) or len(parallel_to) != 2
-            or not isinstance(parallel_to[0], str) or type(parallel_to[1]) is not int
-            or parallel_to not in jobs
-        ):
-            raise ValueError("Choose a saved attempt with an explicit GitHub Actions job link.")
-        # Insert after its last saved sibling. Other runs may be interleaved.
-        after = max(jobs[parallel_to].values())
-    for _, incoming in bound:
-        if parallel_to is not None:
-            job = github_numbered_job_link(incoming.source_url, saved.repository)
-            if not job or job[:2] != parallel_to:
-                raise ValueError("Supply a numbered GitHub job link for the selected attempt.")
-            pos = after
-        else:
-            pos = _gap_position(saved.runs, incoming) if fill_gap else len(saved.runs)
-        inserts.setdefault(pos, []).append(incoming)
-    runs = list(saved.runs)
-    for pos in sorted(inserts, reverse=True):
-        runs[pos:pos] = inserts[pos]
-    _, job_notes = _check_attempt_history(runs)
+    runs, job_notes = extended_attempt_history(
+        saved, tuple(run for _, run in bound), fill_gap=fill_gap, parallel_to=parallel_to,
+    )
 
     prior = _mapping_pairs(saved.expected_tests)
     old_tests = {test for _, test in prior}

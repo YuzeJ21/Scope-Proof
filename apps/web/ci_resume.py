@@ -291,7 +291,8 @@ def _append_rerun(
         bundle, key, discover=prepare_download is not None, recover=saved,
         later=not fill_gap and not parallel_to, parallel_to=parallel_to,
     )
-    archives.fill_gaps = fill_gap and inspected is None
+    if inspected is None:
+        archives.recovery_target = parallel_to or ("missing" if fill_gap else "later")
     # Retain only matched uploads. A gap fill can shift every subsequent report row,
     # so compare ZIPs by run ID and let the combined manifest assign positions.
     baseline_sources: CheckedArchives | PendingSources = PendingSources()

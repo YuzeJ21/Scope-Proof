@@ -8,11 +8,18 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from scopeproof_core.importers.ci_artifact import iter_ci_reports
 from scopeproof_core.importers.ci_attempt import ParsedCIAttempt
-from scopeproof_core.reviews.ci_history import missing_actions_attempts
-from scopeproof_core.reviews.ci_preparation import github_attempt_link, github_numbered_job_link
+from scopeproof_core.reviews.ci_history import missing_actions_attempts, saved_actions_runs
+from scopeproof_core.reviews.ci_preparation import (
+    conflicting_assignments,
+    extended_attempt_history,
+    github_attempt_link,
+    github_numbered_job_link,
+)
 from scopeproof_core.reviews.ci_status import (
+    MAX_GUIDED_ATTEMPTS,
     MAX_TESTS_PER_CRITERION,
     CIStatusManifest,
+    CIStatusRun,
     github_actions_identity,
     project_ci_statuses,
 )
@@ -148,7 +155,10 @@ def _detail(
     )
 
 
-class MissingReportChoice(_Entry):
+RecoveryTarget = Literal["missing", "later"] | tuple[str, int]
+
+
+class RecoveryChoice(_Entry):
     """Positions refer only to the saved requirement. Member identity is local to this ZIP."""
 
     member: _MemberNumber
@@ -166,11 +176,23 @@ class MissingReportChoice(_Entry):
 
 def missing_report_choices(
     archive: ReportArchive, saved: CIStatusManifest, head: str, cid: str,
-) -> tuple[MissingReportChoice, ...]:
-    """Only explicit Actions citations in a saved gap may offer a direct member choice."""
-    gaps = missing_actions_attempts(saved, head)
-    if not gaps or not saved.expected_tests.get(cid):
+) -> tuple[RecoveryChoice, ...]:
+    return recovery_choices(archive, saved, head, cid, "missing")
+
+
+def recovery_choices(
+    archive: ReportArchive, saved: CIStatusManifest, head: str, cid: str,
+    target: RecoveryTarget, selected: tuple[CIStatusRun, ...] = (),
+) -> tuple[RecoveryChoice, ...]:
+    """Suggest only direct citations compatible with this mode and earlier selections."""
+    if (
+        not saved.expected_tests.get(cid) or len(saved.runs) + len(selected) >= MAX_GUIDED_ATTEMPTS
+        or any(r.head_sha != head for r in (*saved.runs, *selected))
+    ):
         return ()
+    latest = {r.run_id: r.latest_saved for r in saved_actions_runs(saved, head)}
+    gaps = missing_actions_attempts(saved, head) if target == "missing" else ()
+    parallel = target if isinstance(target, tuple) else None
     status, = project_ci_statuses([cid], head, saved)
     choices = []
     detail = archive.detail(cid, head, saved, None)
@@ -189,7 +211,26 @@ def missing_report_choices(
         ):
             continue
         run, number = source
-        if not any(g.run_id == run and g.first <= number <= g.last for g in gaps):
+        if run not in latest:
+            continue
+        if target == "later" and number <= latest[run]:
+            continue
+        if target == "missing" and not any(
+            g.run_id == run and g.first <= number <= g.last for g in gaps
+        ):
+            continue
+        if parallel and (not job or source != parallel):
+            continue
+        if conflicting_assignments(saved.expected_tests, report.suggested_mappings):
+            continue
+        try:
+            incoming = CIStatusRun(
+                run_id=report.run_id, head_sha=head, source_url=link, outcomes=report.outcomes,
+            )
+            extended_attempt_history(
+                saved, (*selected, incoming), fill_gap=target == "missing", parallel_to=parallel,
+            )
+        except ValueError:
             continue
         executed = set(matches.failed + matches.passed)
         if not executed and not matches.skipped:
@@ -204,7 +245,7 @@ def missing_report_choices(
             elif test.status == "passed" and pos not in matches.failed:
                 continue
             by_reason.setdefault(reason, []).append(pos)
-        choices.append(MissingReportChoice(
+        choices.append(RecoveryChoice(
             member=row.member, run=run, attempt=number, job=job[2] if job else None,
             unreported=tuple(by_reason.get("unreported", ())),
             disputed=tuple(by_reason.get("disputed", ())),

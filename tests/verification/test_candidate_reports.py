@@ -298,3 +298,44 @@ def test_junit_leads_follow_an_exact_test_only_in_the_previous_mapping():
     assert match.context == "Unverified JUnit" and match.previous.skipped == (1,)
     assert not match.current.skipped and not other.previous.skipped
     assert "testcase" not in lookup.model_dump_json(exclude_none=True)
+
+
+def test_choose_only_compatible_later_runs_or_unsaved_sibling_jobs():
+    from scopeproof_core.reviews.ci_status import load_ci_status_manifest
+    from scopeproof_core.verification.report_candidates import ReportArchive, recovery_choices
+    from tests.reviews.test_ci_preparation import _actions_job
+
+    def report(attempt, job, **fields):
+        data = json.loads(_actions_job(attempt, job, "failed").payload)
+        data["runs"][0].update(fields)
+        return json.dumps(data).encode()
+
+    base = json.loads(_actions_job(1, 41, "passed").payload)
+    base["runs"].extend(json.loads(_actions_job(2, 44, "passed").payload)["runs"])
+    saved = load_ci_status_manifest(json.dumps(base).encode())
+    head = saved.runs[0].head_sha
+    prefix = f"https://github.com/{saved.repository}/actions/runs/"
+    later = report(3, 45)
+    index = ReportArchive.read(archive(
+        ("private.json", later), ("old.json", report(1, 42)),
+        ("other.json", report(3, 47, source_url=prefix + "92/attempts/3/job/47")),
+        ("already.json", report(1, 44, run_id="renamed")),
+        ("wrong.json", report(3, 46, head_sha="f" * 40)),
+        ("whole.json", report(1, 49, source_url=prefix + "91/attempts/1")),
+        ("copy.json", later), ("also.json", report(3, 50)),
+        ("latest.json", report(4, 51, source_url=prefix + "91/attempts/4")),
+        ("alias.json", report(4, 45, run_id="relabeled")),
+    ))
+
+    def options(target, *selected):
+        return recovery_choices(index, saved, head, "AC-03", target, selected)
+
+    assert not options("missing")
+    assert [r.member for r in options("later")] == [1, 8, 9, 10]
+    sibling, = options(("91", 1))
+    assert sibling.member == 2 and sibling.job == "42" and sibling.opposes_pass == (1,)
+    assert "private" not in sibling.model_dump_json() and not options(("91", 2))
+    picked = load_ci_status_manifest(later).runs[0]
+    assert [r.member for r in options("later", picked)] == [8, 9]
+    last = load_ci_status_manifest(report(4, 51, source_url=prefix + "91/attempts/4")).runs[0]
+    assert not options("later", last)

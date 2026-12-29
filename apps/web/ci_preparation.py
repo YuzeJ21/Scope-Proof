@@ -93,8 +93,9 @@ from scopeproof_core.reviews.ci_status import (
 from scopeproof_core.reviews.junit_suggestions import review_suggestions
 from scopeproof_core.schemas.models import Review, ReviewBundle
 from scopeproof_core.verification.report_candidates import (
+    RecoveryTarget,
     ReportArchive,
-    missing_report_choices,
+    recovery_choices,
     scan_parsed,
 )
 
@@ -120,7 +121,8 @@ class ArchiveReview:
     saved_job_ids: frozenset[str] = frozenset()
     recovery_manifest: CIStatusManifest | None = field(default=None, repr=False)
     recovery_job: int | None = None
-    fill_gaps: bool = False
+    recovery_target: RecoveryTarget | None = None
+    selected_runs: tuple[CIStatusRun, ...] = field(default=(), repr=False)
     multi_report_zips: set[str] = field(default_factory=set)
     search: ReportArchive | None = field(default=None, repr=False)
 
@@ -485,6 +487,10 @@ def read_attempt(
                     "and source together. The mappings remain a draft."
                 )
                 return (None, preview, identity) if preview.format == "junit" else None
+            if preview.format != "manifest":
+                archives.recovery_target = None
+            elif archives.recovery_target is not None:
+                archives.selected_runs += (run,)
             if digest := archives.zip_by_label.get(label):
                 reported = next((
                     artifact for name, artifact, _, _ in archives.summary_artifacts if name == label
@@ -554,19 +560,26 @@ def _copy_inspected_source(
         })
 
 
-def _offer_missing_reports(
+def _offer_recovery_reports(
     search: ReportArchive, saved: CIStatusManifest, head: str, focus: str,
     archives: ArchiveReview, label: str, selector: str, expected: str,
 ) -> None:
-    choices = missing_report_choices(search, saved, head, focus)
+    target = archives.recovery_target
+    if target is None:
+        return
+    choices = recovery_choices(search, saved, head, focus, target, archives.selected_runs)
+    if isinstance(target, tuple):
+        purpose = f"other jobs in run {target[0]} attempt {target[1]}"
+    else:
+        purpose = "missing attempts" if target == "missing" else "later attempts of saved runs"
     if not choices:
         st.caption(
-            "No distinct mapped JSON report cites a missing Actions attempt for this check. "
+            f"No distinct compatible JSON report for {purpose} on this check. "
             "For JUnit, choose the file manually and verify the original job."
         )
         return
     st.caption(
-        f"{focus} · Possible matches for missing attempts. Positions use the saved mapping. "
+        f"{focus} · Possible matches for {purpose}. Positions use the saved mapping. "
         "A file choice changes the preview only. Check the source and tested commit."
     )
     for choice in choices:
@@ -590,7 +603,6 @@ def _offer_missing_reports(
             f"{title} for {label.lower()}", key=f"{selector}_choose_{focus}_{choice.member}",
             disabled=(
                 st.session_state.get(selector) == name
-                or any(item.run_id == report.run_id for item in archives.selected)
                 or bool(expected and expected.removeprefix("sha256:") != search.digest)
             ),
             on_click=invalidate_note_evidence,
@@ -685,11 +697,10 @@ def _read_report(
                 scan, focus=first_hit.criterion_id, key=f"{selector}_requirement",
                 label=f"Requirement to locate in {label.lower()} ZIP",
             )
-            if archives.fill_gaps:
-                _offer_missing_reports(
-                    archives.search, saved, review.head_sha, focus,
-                    archives, label, selector, expected,
-                )
+            _offer_recovery_reports(
+                archives.search, saved, review.head_sha, focus,
+                archives, label, selector, expected,
+            )
         member = st.selectbox(
             f"{label} report in ZIP", archive.members, index=None,
             placeholder="Choose one report for this attempt",

@@ -157,8 +157,9 @@ The preview holds up to 300 jobs per attempt. Load up to 300 artifacts
 from the whole run separately, 20 at a time. Search loaded file names,
 IDs and live ZIP digests locally. For a ZIP with multiple reports, locate
 mapped tests across the saved requirements before choosing a member.
-Inspect direct links to missing Actions attempts in one-run JSON reports.
-Select several reports from the same ZIP without uploading it again.
+Use the selected requirement to locate missing attempts, later reruns or
+other jobs from a saved attempt in one-run JSON reports. Choose several
+reports from the same ZIP without uploading it again.
 Offline, search a report ZIP across worksheets once, flag shared test IDs
 and inspect each build separately. Compare skips, missing positions and
 contradictions with the original mappings while keeping drafts intact.
