@@ -111,6 +111,8 @@ checks still open on the same build. Restore original CI inputs in order.
 For private continuation, select missing, blank and incomplete checks across
 the assignment. Keep each partial draft only with its original open check
 and confirm the private fields before downloading a working ZIP.
+Reconcile the updated copy against the earlier returns. Keep complete
+observations intact and flag any changed answer before download.
 
 Check the selected public PRs once on request. For numbered Actions runs,
 look for later attempts even when the supplied reports passed. Inspect the

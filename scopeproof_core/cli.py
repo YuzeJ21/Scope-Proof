@@ -177,9 +177,10 @@ from scopeproof_core.storage.requirement_trace import compare_selected_checks, t
 from scopeproof_core.storage.review_handoff import MAX_HANDOFF_BYTES, locked_handoff_sources
 from scopeproof_core.storage.shared_issues import issue_rewrites, shared_issues
 from scopeproof_core.verification.assignment_progress import (
-    AssignmentResume,
+    PrivateReturn,
     assignment_progress,
     follow_up_plan,
+    reconcile_assignment,
     resume_assignment,
 )
 from scopeproof_core.verification.check_ideas import (
@@ -1322,7 +1323,7 @@ def _worksheet_replies(args: argparse.Namespace) -> dict[str, tuple[str, list[st
     }
 
 
-def _output_plan(plan: SheetPlan | AssignmentResume, args: argparse.Namespace) -> None:
+def _output_plan(plan: SheetPlan | PrivateReturn, args: argparse.Namespace) -> None:
     if args.sheet_zip is None:
         _print_check(plan.model_dump_json(indent=2))
         return
@@ -1345,6 +1346,10 @@ def _handoff(args: argparse.Namespace) -> int:
     if (suggest_rules or args.plan_side) and not (args.reviewer and args.reviewer.strip()):
         raise ValueError("Choose the reviewer for this local sentence comparison.")
     rule_reply = _read_idea_reply(args.rule_reply, None) if args.rule_reply is not None else None
+    if args.updated_return is not None and (
+        args.from_assignment is None or not args.received or args.resume_unfinished or args.choose
+    ):
+        raise ValueError("Use --updated-return with --from-assignment and --received separately.")
     if args.resume_unfinished and args.from_assignment is None:
         raise ValueError("Use --resume-unfinished with --plan-checks and --from-assignment.")
     if args.from_assignment is not None and (
@@ -1447,6 +1452,9 @@ def _handoff(args: argparse.Namespace) -> int:
         Path(args.track_worksheets if args.track_worksheets is not None else args.from_assignment),
         max_bytes=MAX_WORKBOOK_BYTES, label="Issued worksheets",
     ) if tracking else None
+    updated = returned_files([_read_bounded_regular_file(
+        Path(args.updated_return), max_bytes=MAX_WORKBOOK_BYTES, label="Updated return",
+    )]) if args.updated_return is not None else ()
     responses = args.return_sheet or args.received or ()
     sheet_limit = MAX_WORKBOOK_BYTES if len(responses) == 1 else MAX_SESSION_BYTES
     sheets = returned_files([
@@ -1509,6 +1517,12 @@ def _handoff(args: argparse.Namespace) -> int:
                         raise ValueError(f"Use --choose to select up to {MAX_CHECKS} per review.")
                     choices = [(key, cid) for key, checks in options.items() for cid in checks]
                 planning_inputs = {key: planning_inputs[key] for key, _ in choices}
+            if args.updated_return is not None:
+                combined = reconcile_assignment(
+                    sources, args.reviewer, issued, sheets, updated, manifests=planning_inputs,
+                )
+                _output_plan(combined, args)
+                return 0
             if args.resume_unfinished:
                 resume = resume_assignment(
                     sources, args.reviewer, issued, sheets, choices=choices,
@@ -2770,6 +2784,10 @@ def _parser() -> argparse.ArgumentParser:
     handoff.add_argument(
         "--from-assignment", metavar="ISSUED_ZIP",
         help="With --plan-checks, prepare only missing checks still open after saved decisions",
+    )
+    handoff.add_argument(
+        "--updated-return", metavar="FILE",
+        help="Compare a resumed return ZIP or JSON with earlier responses on the same assignment.",
     )
     handoff.add_argument(
         "--resume-unfinished", action="store_true",

@@ -250,24 +250,27 @@ class ResumeCheck(_Row):
     files: tuple[int, ...] = Field(max_length=1)
 
 
-class AssignmentResume(_Row):
+class PrivateReturn(_Row):
     """Private data stays in the in-memory return ZIP, outside the preview."""
 
-    format: Literal["scopeproof-resume-assignment-v1"] = "scopeproof-resume-assignment-v1"
-    checks: tuple[ResumeCheck, ...] = Field(min_length=1)
     preview_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     workbook: WorksheetArchive | None = Field(default=None, exclude=True, repr=False)
+
+    def archive(self, expected: str) -> bytes:
+        if self.workbook is None or self.preview_sha256 != expected:
+            raise ValueError("Preview the selected checks, original assignment and returns again.")
+        return self.workbook.return_zip()
+
+
+class AssignmentResume(PrivateReturn):
+    format: Literal["scopeproof-resume-assignment-v1"] = "scopeproof-resume-assignment-v1"
+    checks: tuple[ResumeCheck, ...] = Field(min_length=1)
     guidance: str = (
         "Private working copy. Incomplete checks include the exact returned draft. Missing "
         "and blank checks start empty. Use Fill a verification file to continue. Keep the "
         "originals. Compare each finished check once, replacing its earlier partial response. "
         "No observation was verified and no decision was recorded."
     )
-
-    def archive(self, expected: str) -> bytes:
-        if self.workbook is None or self.preview_sha256 != expected:
-            raise ValueError("Preview the selected checks, original assignment and returns again.")
-        return self.workbook.return_zip()
 
 
 def resume_assignment(
@@ -305,3 +308,110 @@ def resume_assignment(
     pin = sha256(b"assignment-resume-v1\0" + bytes.fromhex(plan.preview_sha256))
     pin.update(workbook.return_zip())
     return AssignmentResume(checks=tuple(checks), preview_sha256=pin.hexdigest(), workbook=workbook)
+
+
+class UpdatedCheck(_Row):
+    review_id: LocalReviewId
+    criterion_id: str = Field(pattern=r"^AC-\d{2,}$")
+    earlier_file: int | None = Field(ge=1, le=DISCOVERY_PAGE_SIZE)
+    updated_file: int | None = Field(ge=1, le=DISCOVERY_PAGE_SIZE)
+    source: Literal["Earlier", "Updated"]
+    added_fields: tuple[str, ...]
+    missing_fields: tuple[str, ...]
+
+
+class AssignmentUpdate(PrivateReturn):
+    format: Literal["scopeproof-reconciled-return-v1"] = "scopeproof-reconciled-return-v1"
+    checks: tuple[UpdatedCheck, ...] = Field(min_length=1)
+    excluded_closed: int = Field(ge=0)
+    guidance: str = (
+        "Only open checks are included. Each observation comes from one whole file. "
+        "Earlier and updated file numbers follow their respective selections. "
+        "Review the combined return on its own. Keep both originals. "
+        "No timing, verification or acceptance is inferred."
+    )
+
+
+def reconcile_assignment(
+    sources: Mapping[str, ReviewState], reviewer: str, issued: bytes,
+    files: Sequence[bytes], updates: Sequence[bytes], *,
+    manifests: Mapping[str, Sequence[bytes]] | None = None,
+) -> AssignmentUpdate:
+    """Retain prior responses and allow only additive updates to unfinished checks."""
+    if not files or not updates:
+        raise ValueError("Supply both the earlier returns and the updated working copy.")
+    prior = assignment_progress(sources, reviewer, issued, files)
+    revised = assignment_progress(sources, reviewer, issued, updates)
+    invalid = {"Changed plan", "Repeated", "Unrequested"}
+    for row in (*prior.checks, *revised.checks):
+        if row.response in invalid:
+            raise ValueError(
+                f"{row.review_id} · {row.criterion_id} · {row.response}. Inspect separately."
+            )
+    earlier = [read_sheet(raw) for raw in files]
+    later = [read_sheet(raw) for raw in updates]
+
+    def observation(sheets: list[VerificationSheet], row: TrackedCheck) -> ObservationDraft | None:
+        if not row.files:
+            return None
+        number, = row.files
+        return next(c.observation for c in sheets[number - 1].checks
+                    if c.criterion_id == row.criterion_id)
+
+    selected = {}
+    checks = []
+    excluded = 0
+    for old, new in zip(prior.checks, revised.checks, strict=True):
+        key = old.review_id, old.criterion_id
+        if key != (new.review_id, new.criterion_id):
+            raise ValueError("Check the original assignment and the selected responses.")
+        if not old.files and not new.files:
+            continue
+        if old.current not in {"Open", "Restore CI inputs"}:
+            if new.files or old.current not in {"Review closed", "No longer open"}:
+                raise ValueError(f"{key[0]} · {key[1]} is closed or changed. Inspect separately.")
+            excluded += 1
+            continue
+        before = observation(earlier, old)
+        after = observation(later, new)
+        added = []
+        if after is not None:
+            if old.response == "Observation supplied":
+                raise ValueError(f"{key[0]} · {key[1]} already has a complete response.")
+            for name, value in after.model_dump().items():
+                original = getattr(before, name) if before else ""
+                if original.strip() and value != original:
+                    raise ValueError(
+                        f"{key[0]} · {key[1]} · {name} differs. Inspect both originals separately."
+                    )
+                if value.strip() and not original.strip():
+                    added.append(name)
+        chosen = after if added or before is None else before
+        if chosen is None:
+            raise ValueError("Choose a response for this assignment.")
+        selected[key] = chosen
+        checks.append(UpdatedCheck(
+            review_id=key[0], criterion_id=key[1],
+            earlier_file=old.files[0] if old.files else None,
+            updated_file=new.files[0] if new.files else None,
+            source="Updated" if chosen is after else "Earlier",
+            added_fields=tuple(added), missing_fields=chosen.missing(),
+        ))
+    if not any(c.added_fields for c in checks):
+        raise ValueError("No newly filled fields on these open checks.")
+    plan = _original_plan(sources, reviewer, issued, files, prior, list(selected), manifests)
+    sheets = []
+    for entry in plan.sheets:
+        sheet = entry.sheet
+        for index, check in enumerate(sheet.checks):
+            sheet = sheet.with_observation(index, selected[entry.review_id, check.criterion_id])
+        sheets.append(sheet)
+    workbook = WorksheetArchive(sheets=tuple(sheets))
+    pin = sha256(b"assignment-update-v1\0" + bytes.fromhex(plan.preview_sha256))
+    for raw in updates:
+        pin.update(sha256(raw).digest())
+    pin.update(workbook.return_zip())
+    return AssignmentUpdate(
+        checks=tuple(checks), preview_sha256=pin.hexdigest(), workbook=workbook,
+        excluded_closed=excluded,
+    )

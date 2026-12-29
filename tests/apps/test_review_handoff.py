@@ -1398,6 +1398,51 @@ def test_open_disjoint_sheets_together_without_staging_or_blending_observations(
     assert path.read_bytes() == before and not state.review.final_acceptance
 
 
+def test_compare_resumed_zip_privately_and_reject_an_overwritten_answer(monkeypatch):
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.verification.test_assignment_progress import resumed_pack
+
+    store = JsonReviewStore(default_local_review_directory())
+    states, issued, earlier, updates = resumed_pack(store)
+    downloads = _capture_downloads(monkeypatch, "Download reconciled return ZIP")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(states)).run()
+    app.toggle(key="track_worksheets").set_value(True).run()
+    app.file_uploader(key="issued_worksheets").set_value(
+        ("issued.zip", issued, "application/zip"),
+    ).run()
+    app.text_input(key="handoff_reviewer").set_value("QA").run()
+    app.file_uploader(key="handoff_sheets").set_value(
+        [("old.json", earlier, "application/json")],
+    ).run()
+    app.toggle(key="reconcile_assignments").set_value(True).run()
+
+    def attach(book):
+        app.file_uploader(key="updated_return").set_value(
+            ("working.zip", book.return_zip(), "application/zip"),
+        ).run()
+        assert not app.exception
+
+    attach(updates)
+    assert not downloads
+    frame, = [d.value for d in app.dataframe if "Added fields" in d.value]
+    assert frame["Source"].tolist() == ["Earlier", "Updated", "Updated"]
+    assert "Private updated" not in str(frame)
+    consent = next(c for c in app.checkbox if c.label.startswith("Include private observations"))
+    consent.check().run()
+    download = downloads[-1]
+    result = WorksheetArchive.read(download(), returns_only=True)
+    assert len(result.sheets) == 2 and len(result.sheets[0].checks) == 2
+    first = updates.sheets[0]
+    draft = first.checks[0].observation.model_copy(update={"environment": "Changed lab"})
+    attach(WorksheetArchive(sheets=(first.with_observation(0, draft), updates.sheets[1])))
+    assert any("environment" in w.value and "AC-03" in w.value for w in app.warning)
+    assert not any("Changed lab" in w.value for w in app.warning)
+    with pytest.raises(DeferredExportUnavailable):
+        download()
+    assert len(downloads) == 1 and all(store.load(k) == s for k, s in states.items())
+
+
 def test_resume_unfinished_assignment_matches_cli_and_expires_on_draft_changes(
     monkeypatch, capsys, tmp_path,
 ):

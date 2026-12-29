@@ -468,6 +468,19 @@ numbers without draft values. Use its digest with `--sheet-zip` and a new
 output file. Keep earlier responses separately. Submitting the old and
 updated versions of a check together flags that check as repeated.
 
+To bring back the working copy, keep the earlier files selected and turn
+on **Reconcile a resumed return**. Choose the updated ZIP or JSON separately.
+ScopeProof lists the source file, added fields and missing fields for each
+open check. It keeps each observation intact. An update must leave populated
+fields unchanged and cannot replace a complete observation. Resolve conflicts
+against the originals. Only download after reviewing the private contents.
+Inspect the reconciled ZIP by itself against the original assignment.
+
+For the CLI use `--updated-return working.zip` in place of
+`--resume-unfinished`. Keep all earlier `--received` files and restore CI
+for both retained and updated checks. Use the new preview digest with
+`--sheet-zip` and a separate output file.
+
 If a build changed while the worksheets were out, select the replacement
 reviews. Under **Returned verification sheets**, choose **Plan fresh checks
 from earlier returns**. Pair each earlier file with a target. Check changed

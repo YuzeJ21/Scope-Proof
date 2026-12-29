@@ -51,8 +51,10 @@ from scopeproof_core.storage.shared_issues import SharedIssue, issue_rewrites, s
 from scopeproof_core.verification.assignment_progress import (
     AssignmentProgress,
     AssignmentResume,
+    AssignmentUpdate,
     assignment_progress,
     follow_up_plan,
+    reconcile_assignment,
     resume_assignment,
 )
 from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES
@@ -1931,15 +1933,27 @@ def _inspect_decided_returns(
     return None
 
 
-def _offer_resume(
-    store: JsonReviewStore, expected: dict[str, str], resume: AssignmentResume,
+def _offer_private_return(
+    store: JsonReviewStore, expected: dict[str, str], resume: AssignmentResume | AssignmentUpdate,
 ) -> None:
     st.caption(resume.guidance)
     pin = resume.preview_sha256
-    if not st.checkbox(
-        "Include private draft fields, wording and review identifiers in this working ZIP",
-        key=f"resume_consent_{pin}",
-    ):
+    if isinstance(resume, AssignmentUpdate):
+        consent = "Include private observations, wording and review identifiers in this return"
+        label, name = "Download reconciled return ZIP", "scopeproof-reconciled.zip"
+        st.dataframe([{
+            "Review": row.review_id, "Check": row.criterion_id, "Source": row.source,
+            "Earlier file": str(row.earlier_file or "—"),
+            "Updated file": str(row.updated_file or "—"),
+            "Added fields": ", ".join(row.added_fields),
+            "Missing fields": ", ".join(row.missing_fields),
+        } for row in resume.checks], hide_index=True)
+        if resume.excluded_closed:
+            st.caption(f"Closed checks left in the original files · {resume.excluded_closed}")
+    else:
+        consent = "Include private draft fields, wording and review identifiers in this working ZIP"
+        label, name = "Download private resume ZIP", "scopeproof-resume.zip"
+    if not st.checkbox(consent, key=f"resume_consent_{pin}"):
         return
     # Retain only the selected worksheets. No CI uploads or excluded responses in the callback.
     def render() -> bytes:
@@ -1951,8 +1965,8 @@ def _offer_resume(
 
     lease = st.session_state["resume_pack_lease"] = Event()
     st.download_button(
-        "Download private resume ZIP", data=_leased_download(render, lease, _EXPIRED),
-        file_name="scopeproof-resume.zip", mime="application/zip",
+        label, data=_leased_download(render, lease, _EXPIRED),
+        file_name=name, mime="application/zip",
         key=f"resume_package_{pin}", on_click="ignore",
     )
 
@@ -1992,6 +2006,31 @@ def _track_assignments(
             row.observation_review.label() if row.observation_review else "—"
         ),
     } for row in rows], hide_index=True)
+    if payloads and st.toggle(
+        "Reconcile a resumed return", key="reconcile_assignments",
+        help="Keep the earlier returns above. Check one working copy without overwriting answers.",
+    ):
+        update = st.file_uploader(
+            "Updated working copy", type=["json", "zip"], max_upload_size=6, key="updated_return",
+        )
+        if update is None:
+            return None
+        if update.size > MAX_WORKBOOK_BYTES:
+            raise ValueError("Use a single worksheet or a return ZIP of up to ten worksheets.")
+        updated = returned_files([update.getvalue()])
+        # Restore reports for retained answers as well as newly filled checks.
+        needed = [
+            (r.review_id, r.criterion_id) for r in open_checks if r.current == "Restore CI inputs"
+        ]
+        manifests = _matched_ci(
+            sources, needed, reviewer, input_key="reconcile_assignment_ci", restore=True,
+        ) if needed else {}
+        if manifests is not None:
+            reconciled = reconcile_assignment(
+                sources, reviewer, issued, payloads, updated, manifests=manifests,
+            )
+            _offer_private_return(store, expected, reconciled)
+        return None
     resume = incomplete > 0 and st.toggle(
         "Resume unfinished assignments privately", key="resume_assignments",
         help="Continue partial drafts alongside missing and blank checks on these builds.",
@@ -2042,7 +2081,7 @@ def _track_assignments(
                     private = resume_assignment(
                         sources, reviewer, issued, payloads, choices=choices, manifests=manifests,
                     )
-                    _offer_resume(store, expected, private)
+                    _offer_private_return(store, expected, private)
                 else:
                     plan = follow_up_plan(
                         sources, reviewer, issued, payloads, choices=choices, manifests=manifests,

@@ -102,6 +102,74 @@ def follow_up_args(store, tmp_path, states, issued, returned):
     ]
 
 
+def resumed_pack(store):
+    states = {s.review.review_id: s for s in saved_pair(store)}
+    a, b = states
+    plan = sheet_plan(states, "QA", [(a, "AC-01"), (a, "AC-03"), (b, "AC-01")])
+    issued = plan.archive(plan.preview_sha256)
+    old = json.loads(filled_sheet(plan.sheets[0].sheet.export()))
+    old["checks"][1]["observation"].update(environment="Original private environment")
+    earlier = json.dumps(old).encode()
+    newer = json.loads(earlier)
+    newer["checks"].pop(0)
+    newer["checks"][0]["observation"].update(
+        scenario="Private updated scenario", artifact_reference="local-run-99", result="Observed",
+    )
+    sheet = read_sheet(json.dumps(newer).encode())
+    other = read_sheet(filled_sheet(plan.sheets[1].sheet.export()))
+    return states, issued, earlier, WorksheetArchive(sheets=(sheet, other))
+
+
+def test_reconcile_a_resumed_pack_requires_whole_unchanged_prior_answers(tmp_path, capsys):
+    from scopeproof_core.verification.assignment_progress import assignment_progress
+
+    store = JsonReviewStore(tmp_path / "reviews")
+    states, issued, earlier, updates = resumed_pack(store)
+    old = read_sheet(earlier)
+    update = tmp_path / "updated.zip"
+    update.write_bytes(updates.return_zip())
+    args = [*follow_up_args(store, tmp_path, states, issued, earlier),
+            "--updated-return", str(update)]
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    assert all(s not in raw for s in ("private environment", "local-run-", "Private updated"))
+    preview = json.loads(raw)
+    saved, completed, added = preview["checks"]
+    assert saved["source"] == "Earlier" and saved["earlier_file"] == 1
+    assert completed["source"] == "Updated" and completed["updated_file"] == 1
+    assert set(completed["added_fields"]) == {"scenario", "artifact_reference", "result"}
+    assert added["earlier_file"] is None and added["updated_file"] == 2
+    output = tmp_path / "work.zip"
+    save = [*args, "--sheet-zip", preview["preview_sha256"], "--output", str(output)]
+    for option in (["--resume-unfinished"], ["--choose", next(iter(states)), "AC-01"]):
+        with pytest.raises(SystemExit):
+            main([*save, *option])
+    for change in (
+        {"environment": "Different environment"}, {"environment": ""},
+        {"scenario": "Another new value"},
+    ):
+        sheet = updates.sheets[0]
+        draft = sheet.checks[0].observation.model_copy(update=change)
+        changed = sheet.with_observation(0, draft)
+        update.write_bytes(WorksheetArchive(sheets=(changed, updates.sheets[1])).return_zip())
+        with pytest.raises(SystemExit):
+            main(save)
+        assert not output.exists()
+    update.write_bytes(WorksheetArchive(sheets=(old,)).return_zip())
+    with pytest.raises(SystemExit):
+        main(args)
+    update.write_bytes(updates.return_zip())
+    assert main(save) == 0
+    result = WorksheetArchive.read(output.read_bytes(), returns_only=True)
+    assert result.sheets[0].checks == (old.checks[0], updates.sheets[0].checks[0])
+    assert result.sheets[1] == updates.sheets[1]
+    tracked = assignment_progress(
+        states, "QA", issued, [s.export().encode() for s in result.sheets],
+    )
+    assert [r.response for r in tracked.checks] == ["Observation supplied"] * 3
+    assert all(store.load(k) == s for k, s in states.items())
+
+
 def unfinished_assignment(store):
     states, plan, issued, raw = progress_inputs(store)
     response = json.loads(raw)
