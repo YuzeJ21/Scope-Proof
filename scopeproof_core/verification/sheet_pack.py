@@ -455,6 +455,7 @@ def sheet_plan(
     reassessments: Sequence[tuple[str, str]] = (),
     recheck_links: Sequence[tuple[str, str, str]] = (),
     origins: Mapping[str, ReturnOrigin] | None = None,
+    assignment_sha256: str | None = None,
 ) -> SheetPlan:
     """Validate each chosen report against its worksheet. Discard the bytes before returning."""
     reports = manifests or {}
@@ -470,7 +471,7 @@ def sheet_plan(
         pins[key] = tuple(sha256(data).hexdigest() for data in files)
     return _assemble(
         sources, reviewer, choices, pins, reports=reports, reassessments=reassessments,
-        recheck_links=recheck_links, origins=origins,
+        recheck_links=recheck_links, origins=origins, assignment_sha256=assignment_sha256,
     )
 
 

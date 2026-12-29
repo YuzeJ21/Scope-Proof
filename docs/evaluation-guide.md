@@ -550,6 +550,25 @@ staging the return or reissuing a stale plan.
 scopeproof handoff REVIEW_A REVIEW_B --reviewer QA --track-worksheets issued.zip --received returns.zip
 ```
 
+A completed assignment can leave work on another PR. Select the related
+reviews and turn on **Check assignments across shared issues**. Compare the
+separate decisions and responses for each wording group. Missing wording
+can mean a rewrite. Check for other assignments before selecting open checks
+outside this ZIP. A changed review context pauses new assignments for the
+affected issue. Inspect unrequested returns separately.
+
+```sh
+scopeproof handoff REVIEW_A REVIEW_B --reviewer QA --issue-assignments \
+  --track-worksheets issued.zip --received answer.json
+scopeproof handoff REVIEW_A REVIEW_B --reviewer QA --issue-assignments \
+  --plan-checks --from-assignment issued.zip --received answer.json \
+  --choose REVIEW_B AC-01
+```
+
+Repeat the second command with `--sheet-zip PREVIEW_SHA256 --output next.zip`
+to issue the selected checks. The new ZIP starts blank. Keep the original
+assignment and responses for their own records.
+
 For a reassessment, also select the original baseline reviews and supply
 the plan under **Trace earlier decisions with the reassessment plan**. In
 the command above, add `--trace-reassessment plan.json`. The comparison

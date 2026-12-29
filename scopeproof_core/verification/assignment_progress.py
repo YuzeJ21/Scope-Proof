@@ -136,9 +136,13 @@ def _current(
         return {}
     decisions = {r.criterion_id: r.decision for r in bundle.resolutions}
     if review.final_acceptance:
-        criteria = {r.criterion_id for r in bundle.criteria}
+        criteria = {r.criterion_id: r for r in bundle.criteria}
         return {
-            c.criterion_id: ("Review closed", decisions.get(c.criterion_id))
+            c.criterion_id: (
+                "Review closed" if c.matches_definition(criteria[c.criterion_id])
+                else "Context changed",
+                decisions.get(c.criterion_id),
+            )
             for c in sheet.checks if c.criterion_id in criteria
         }
     try:
@@ -156,10 +160,8 @@ def _compare_response(
     criterion = next((c for c in bundle.criteria if c.criterion_id == cid), None)
     resolution = next((r for r in bundle.resolutions if r.criterion_id == cid), None)
     if (
-        criterion is None or resolution is None
+        resolution is None or not check.matches_definition(criterion)
         or bundle.criteria_revision_number != sheet.context.revision
-        or criterion.text != check.requirement
-        or criterion.required_evidence_level != check.required_level
     ):
         return None
     submitted = check.observation

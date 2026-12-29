@@ -8,6 +8,7 @@ from threading import Event
 import streamlit as st
 
 from apps.web.deferred_exports import DeferredExportUnavailable, _leased_download
+from apps.web.issue_assignments import render_issue_assignments
 from apps.web.replan_wording import offer_wording_leads
 from apps.web.report_candidates import render_rule_reports, render_scan
 from apps.web.requirement_links import render_test_links
@@ -75,6 +76,7 @@ from scopeproof_core.verification.ci_files import (
 from scopeproof_core.verification.decision_brief import decision_brief
 from scopeproof_core.verification.handoff_returns import compare_returns, reconcile_returns
 from scopeproof_core.verification.interaction_guide import QUESTIONS
+from scopeproof_core.verification.issue_assignments import issue_assignments, plan_unassigned
 from scopeproof_core.verification.plan import verification_plans
 from scopeproof_core.verification.reassessment import compare_for_rechecks, distinct_recheck_target
 from scopeproof_core.verification.replan_returns import ReturnOptions, return_options
@@ -263,7 +265,7 @@ def retire_handoff_download() -> None:
         "requirement_trace_lease", "ci_pack_lease", "reuse_lease", "reassessment_pack_lease",
         "replan_pack_lease", "follow_up_pack_lease", "selected_evidence_lease", "resume_pack_lease",
         "review_handoff_lease", "overlap_repeat_lease", "sheet_pack_lease", "missing_pack_lease",
-        "assignment_progress_lease",
+        "assignment_progress_lease", "issue_assignment_lease", "unassigned_pack_lease",
     ):
         lease = st.session_state.pop(name, None)
         if lease is not None:
@@ -1096,6 +1098,8 @@ def _offer_sheets(
     lease = Event()
     if plan.rule:
         lease_key, title, receipt_label = "rule_pack_lease", "rule", "rule"
+    elif batch.startswith("unassigned_"):
+        lease_key, title, receipt_label = "unassigned_pack_lease", "unassigned", "unassigned"
     elif plan.assignment_sha256:
         lease_key, title, receipt_label = "follow_up_pack_lease", "follow-up", "follow-up"
     elif any(row.from_return for row in plan.sheets):
@@ -2818,6 +2822,28 @@ def _track_assignments(
         or r.response in ("Repeated", "Changed plan", "Unrequested") for r in progress.checks
     ):
         st.warning("Check changed or disputed entries separately against the original records.")
+    if len(sources) > 1 and st.toggle(
+        "Check assignments across shared issues", key="issue_assignments",
+        help="Find open checks outside this ZIP on PRs citing the same dated GitHub issue.",
+    ):
+        selection = sha256(progress.model_dump_json().encode())
+        for raw in payloads:
+            selection.update(sha256(raw).digest())
+        token = selection.hexdigest()
+        target, choices = render_issue_assignments(
+            issue_assignments(sources, progress), store, expected, sources, token,
+        )
+        if target:
+            return InboxTarget(*target)
+        if choices:
+            try:
+                fresh = plan_unassigned(sources, reviewer, issued, payloads, choices)
+            except ValueError as error:
+                st.warning(str(error))
+            else:
+                _offer_sheets(
+                    store, sources, expected, reviewer, fresh, batch=f"unassigned_{token}",
+                )
     if request := _progress_history(store, expected, progress):
         return request
     if request := _inspect_decided_returns(progress, payloads):

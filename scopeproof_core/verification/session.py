@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from scopeproof_core.schemas.models import (
     EXACT_HEAD_PATTERN,
     GITHUB_REPOSITORY_PATTERN,
+    Criterion,
     EvidenceLevel,
     LocalReviewId,
     ReviewBundle,
@@ -128,6 +129,13 @@ class _Check(_Record):
     extra: CheckIdea | None = None
     scenarios: tuple[ScenarioGuide, ...] = Field(default=(), max_length=20)
     interaction: InteractionGuide | None = None
+
+    def matches_definition(self, criterion: Criterion | None) -> bool:
+        return (
+            criterion is not None and criterion.criterion_id == self.criterion_id
+            and criterion.text == self.requirement
+            and criterion.required_evidence_level == self.required_level
+        )
 
     def case_notes(self) -> tuple[CaseLabels, ...]:
         """Recompute markers after every edit. Free-form text can never prove case coverage."""
@@ -728,12 +736,15 @@ def review_session(
         )
     plans = verification_plans(bundle)
     alignment = _alignment(sheet.planned_ci, supplied_ci)
+    definitions = {c.criterion_id: c for c in bundle.criteria}
     items = []
     for check in sheet.checks:
         cid = check.criterion_id
         plan = plans.get(cid)
         draft = check.observation
-        if not plan:
+        if not check.matches_definition(definitions.get(cid)):
+            item = ReviewedCheck(criterion_id=cid, status="Context changed")
+        elif not plan:
             item = ReviewedCheck(criterion_id=cid, status="No longer open")
         elif check.model_copy(update={"observation": _BLANK}) != _check(
             bundle, plan, context, sheet.planned_ci, check.extra, check.scenarios,

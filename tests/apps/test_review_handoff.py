@@ -2747,3 +2747,65 @@ def test_inspect_unassigned_titles_before_issuing_a_rule(monkeypatch):
     with pytest.raises(DeferredExportUnavailable):
         read()
     assert all(not store.load(k).bundle.resolutions for k in ids)
+
+
+def test_plan_unassigned_issue_work_and_expire_on_a_new_return(monkeypatch, capsys, tmp_path):
+    from scopeproof_core.cli import main
+    from scopeproof_core.verification.sheet_pack import sheet_plan
+    from tests.verification.test_issue_assignments import partial_issue
+    from tests.verification.test_session import filled_sheet
+
+    store = JsonReviewStore(default_local_review_directory())
+    states, issued, answer = partial_issue(store)
+    original, reply = tmp_path / "issued.zip", tmp_path / "one.json"
+    original.write_bytes(issued)
+    reply.write_bytes(answer)
+    args = ["handoff", *states, "--storage-dir", str(store.directory), "--reviewer", "QA",
+            "--issue-assignments", "--received", str(reply)]
+    assert main([*args, "--track-worksheets", str(original)]) == 0
+    snapshot = json.loads(capsys.readouterr().out)
+    plan = [*args, "--plan-checks", "--from-assignment", str(original), "--choose", "b", "AC-01"]
+    assert main(plan) == 0
+    pin = json.loads(capsys.readouterr().out)["preview_sha256"]
+    target = tmp_path / "new.zip"
+    assert main([*plan, "--sheet-zip", pin, "--output", str(target)]) == 0
+    downloads = _capture_downloads(monkeypatch, "Download unassigned worksheets")
+    summaries = _capture_downloads(monkeypatch, "Download issue assignments")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(states)).run()
+    app.toggle(key="track_worksheets").set_value(True).run()
+    app.file_uploader(key="issued_worksheets").set_value(("i.zip", issued, "application/zip")).run()
+    first = ("one.json", answer, "application/json")
+    app.file_uploader(key="handoff_sheets").set_value([first]).run()
+    app.text_input(key="handoff_reviewer").set_value("QA").run()
+    app.toggle(key="issue_assignments").set_value(True).run()
+    assert not app.exception and not downloads
+    read = summaries[-1]
+    assert json.loads(read()) == snapshot
+    grid, = [d.value for d in app.dataframe if "In this assignment" in d.value]
+    assert len(grid) == 6 and "Private new reason" not in str(grid)
+    assert any("0 still open" in t.value for t in app.text)
+    assert any("3 open checks outside" in t.value for t in app.text)
+    menu = next(m for m in app.multiselect if m.label == "Unassigned checks to prepare")
+    assert not menu.value
+    menu.set_value([("b", "AC-01")]).run()
+    consent = next(c for c in app.checkbox if c.label.startswith("Include the selected wording"))
+    consent.check().run()
+    prior = downloads[-1]
+    assert prior() == target.read_bytes()
+    different = sheet_plan(states, "QA", [("b", "AC-01")])
+    extra = filled_sheet(different.sheets[0].sheet.export())
+    app.file_uploader(key="handoff_sheets").set_value([
+        first, ("two.json", extra, "application/json"),
+    ]).run()
+    assert not app.exception
+    for download in (read, prior):
+        with pytest.raises(DeferredExportUnavailable):
+            download()
+    assert not next(m for m in app.multiselect if m.label == "Unassigned checks to prepare").value
+    pick = next(s for s in app.selectbox if s.label == "Shared issue check to open")
+    pick.set_value(("b", "AC-03")).run()
+    next(b for b in app.button if b.label == "Inspect saved issue check").click().run()
+    assert not app.exception and app.session_state["reopened_review_id"] == "b"
+    assert app.session_state["selected_criterion"] == "AC-03"
+    assert all(store.load(k) == v for k, v in states.items())

@@ -215,6 +215,7 @@ from scopeproof_core.verification.interactions import (
     interaction_menu,
     interaction_request,
 )
+from scopeproof_core.verification.issue_assignments import issue_assignments, plan_unassigned
 from scopeproof_core.verification.junit_pack import check_report_count, pack_junit_reports
 from scopeproof_core.verification.plan import (
     VerificationPlan,
@@ -1582,6 +1583,13 @@ def _handoff(args: argparse.Namespace) -> int:
     if args.from_ci and not args.plan_checks:
         raise ValueError("Use --from-ci only with --plan-checks.")
     tracking = args.track_worksheets is not None or args.from_assignment is not None
+    if args.issue_assignments and (
+        not tracking or args.updated_return is not None or args.resume_unfinished
+        or args.compare_progress is not None or args.trace_reassessment is not None
+    ):
+        raise ValueError(
+            "Use --issue-assignments with --track-worksheets or --from-assignment separately."
+        )
     if args.trace_reassessment is not None and args.track_worksheets is None:
         raise ValueError("Compare --trace-reassessment with the original --track-worksheets ZIP.")
     trace_plan = _read_bounded_regular_file(
@@ -1722,6 +1730,9 @@ def _handoff(args: argparse.Namespace) -> int:
                 sources, args.reviewer, issued, sheets, manifests=return_uploads, reruns=proposals,
                 reassessment_plan=trace_plan,
             )
+            if args.issue_assignments:
+                _print_check(issue_assignments(sources, progress).export())
+                return 0
             report = (
                 compare_progress(progress, prior_progress) if prior_progress is not None
                 else progress
@@ -1770,6 +1781,12 @@ def _handoff(args: argparse.Namespace) -> int:
                     manifests=planning_inputs,
                 )
                 _output_plan(resume, args)
+                return 0
+            if args.issue_assignments:
+                plan = plan_unassigned(
+                    sources, args.reviewer, issued, sheets, choices, manifests=planning_inputs,
+                )
+                _output_plan(plan, args)
                 return 0
             if issued is not None:
                 plan = follow_up_plan(
@@ -3181,6 +3198,11 @@ def _parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--track-worksheets", metavar="ISSUED_ZIP",
         help="Compare an original blank ZIP with saved decisions and optional responses",
+    )
+    handoff.add_argument(
+        "--issue-assignments", action="store_true",
+        help="Compare shared issue checks with --track-worksheets or explicitly choose "
+        "open checks outside --from-assignment",
     )
     handoff.add_argument(
         "--from-assignment", metavar="ISSUED_ZIP",
