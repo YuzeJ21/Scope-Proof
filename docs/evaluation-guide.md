@@ -815,6 +815,12 @@ checks individually. **Download fresh verification session** starts with
 blank observations using the current requirements and any current CI inputs.
 Keep the original file to inspect its notes against the original build.
 
+If wording appears under another open ID, compare the earlier and current
+questions and required evidence levels. Use **Add AC-02 as a blank check**
+for a selected target such as AC-02. This works for individual worksheets
+and earlier packs. Identical wording cannot establish that the scope stayed
+the same. New IDs stay out of the automatic unfinished selection.
+
 The CLI previews the differences without showing private observations.
 Use the returned `preview_sha256` to repeat the matching open checks. To
 select different checks, start a new session with explicit `--criterion` IDs.
@@ -826,6 +832,10 @@ scopeproof verification-session NEW_ID --reviewer QA --replan old.json --repeat-
 
 To narrow the second command, add `--repeat-unfinished` for missing or
 incomplete observations, or repeat `--repeat-check AC-01` for specific matches.
+To choose a new ID listed in an earlier check’s `same_wording`, add
+`--repeat-as AC-01 AC-02` with the earlier ID first. This selects only the
+named current checks and any explicit `--repeat-check` selections. It
+cannot be combined with `--repeat-unfinished`.
 The preview lists earlier cases that can be regenerated from the same confirmed
 criteria. Add `--repeat-case AC-01.3` for a listed case on a selected check.
 In the workbench use **Select unfinished matches** and **Cases to repeat on

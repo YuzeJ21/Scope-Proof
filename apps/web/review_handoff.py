@@ -8,6 +8,7 @@ from threading import Event
 import streamlit as st
 
 from apps.web.deferred_exports import DeferredExportUnavailable, _leased_download
+from apps.web.replan_wording import offer_wording_leads
 from apps.web.source_attachment import block_source_context, source_authority_guard
 from scopeproof_core.github.attempt_check import inspect_selected_attempts
 from scopeproof_core.github.client import GitHubIngestionError, PrivateOrInaccessibleRepository
@@ -1833,11 +1834,17 @@ def _replan_returns(
         if not ids:
             st.caption("No eligible checks for this selection.")
             continue
+        key = f"repeat_checks_{token}_{i}_{unfinished}"
+        if not unfinished and any(c.same_wording for c in row.checks):
+            offer_wording_leads(
+                prior, row.checks, verification_plans(bundle),
+                selection_key=key, defaults=row.matches,
+            )
         chosen = st.multiselect(
             f"Fresh checks for file {n} in {row.target}", ids,
             default=row.unfinished_matches if unfinished else row.matches,
             format_func=lambda c, texts=wording: f"{c} · {texts[c][:112]}",
-            key=f"repeat_checks_{token}_{i}_{unfinished}", max_selections=MAX_CHECKS,
+            key=key, max_selections=MAX_CHECKS,
             help="Choose additional current checks explicitly. Clear all to omit this file.",
         )
         if chosen:

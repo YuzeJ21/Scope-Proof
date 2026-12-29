@@ -85,6 +85,36 @@ def test_repeat_cases_on_a_new_build_by_explicit_choice(monkeypatch):
     assert saved.read_bytes() == before
 
 
+def test_select_renumbered_check_for_a_blank_current_session(monkeypatch):
+    from tests.verification.test_session_replan import guided_return, moved_build
+
+    files = _capture_downloads(monkeypatch, "Download fresh verification session")
+    store = JsonReviewStore(default_local_review_directory())
+    current = moved_build()
+    saved = store.save(current)
+    before = saved.read_bytes()
+    app = _reopen(new_app(), current.review.review_id)
+    app.checkbox(key="show_verification_session").check().run()
+    field, = [f for f in app.file_uploader if f.label == "Return a verification session"]
+    field.set_value(("old.json", guided_return(), "application/json")).run()
+    assert not app.exception and not files
+    assert any("Same wording" in t.value and "AC-01 → AC-02" in t.value for t in app.text)
+    assert not any("private lab" in t.value for t in app.text)
+    button, = [b for b in app.button if b.label == "Add AC-02 as a blank check"]
+    button.click().run()
+    assert not app.exception
+    download = files[-1]
+    row, = json.loads(download())["checks"]
+    assert row["criterion_id"] == "AC-02" and not row.get("scenarios")
+    assert not any(row["observation"].values())
+    field, = [f for f in app.file_uploader if f.label == "Return a verification session"]
+    field.set_value(("old.json", guided_return() + b" ", "application/json")).run()
+    with pytest.raises(DeferredExportUnavailable):
+        download()
+    assert not next(m.value for m in app.multiselect if m.label == "Checks for a fresh session")
+    assert saved.read_bytes() == before
+
+
 def test_rewritten_requirement_needs_an_explicit_new_selection(monkeypatch):
     files = _capture_downloads(monkeypatch, "Download fresh verification session")
     store = JsonReviewStore(default_local_review_directory())

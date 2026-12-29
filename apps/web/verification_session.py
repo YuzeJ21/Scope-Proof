@@ -10,6 +10,7 @@ from apps.web.ci_comparison import CIStatusView
 from apps.web.ci_discovery import render_recovery_lookup
 from apps.web.criteria_comparison import DefinitionBaseline
 from apps.web.deferred_exports import DeferredExportUnavailable, ExportRenderer, _leased_download
+from apps.web.replan_wording import offer_wording_leads
 from apps.web.review_queue import render_plan_attempts
 from apps.web.session_capture import prepared_observations, start_capture
 from apps.web.view_models import EXTERNAL_VERIFICATION_LABEL
@@ -395,6 +396,9 @@ def _replan(
         "individually after reviewing the current wording. Keep the original file."
     )
     key = f"repeat_{context}_{preview.preview_sha256}"
+    offer_wording_leads(
+        previous, preview.checks, plans, selection_key=key, defaults=preview.matches,
+    )
     if (
         preview.unfinished_matches and preview.unfinished_matches != preview.matches
         and st.button("Select unfinished matches", key=f"unfinished_{key}")

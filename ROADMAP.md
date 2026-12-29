@@ -87,7 +87,9 @@ Every fresh observation starts blank.
 
 Compare two saved builds of a PR and plan a session from changes. Inspect
 affected decisions alongside other open checks. When requirements differ,
-review the changed wording separately. No earlier decision carries forward.
+review the changed wording separately. When an offline check has the same
+wording under another open ID, compare the question and required evidence
+level before adding a blank check. No earlier decision carries forward.
 
 Hand off work across selected PRs from the inbox or CLI. Open a specific
 check, keep different heads and unassigned results separate, then compare

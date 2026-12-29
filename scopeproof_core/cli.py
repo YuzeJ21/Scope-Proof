@@ -776,9 +776,9 @@ def _verification_session(args: argparse.Namespace) -> int:
         raise ValueError("--remaining and --unfinished require an --inspect preview.")
     if args.repeat_matches is not None and not args.replan:
         raise ValueError("--repeat-matches requires a --replan preview.")
-    if (args.repeat_check or args.repeat_case or args.repeat_unfinished) and (
-        args.repeat_matches is None
-    ):
+    if (
+        args.repeat_check or args.repeat_case or args.repeat_unfinished or args.repeat_as
+    ) and args.repeat_matches is None:
         raise ValueError("Select repeats with --repeat-matches from a --replan preview.")
     sheet_path = args.replan or args.inspect
     payload = (
@@ -826,13 +826,10 @@ def _verification_session(args: argparse.Namespace) -> int:
             if args.repeat_matches is None:
                 output = preview.model_dump_json(indent=2)
             else:
-                selected = (
-                    preview.unfinished_matches if args.repeat_unfinished
-                    else args.repeat_check or preview.matches
+                selected = preview.select_checks(
+                    args.repeat_check or (), args.repeat_as, unfinished=args.repeat_unfinished,
                 )
                 guides = preview.select_cases(args.repeat_matches, selected, args.repeat_case)
-                if not selected or set(selected) - set(preview.matches):
-                    raise ValueError("Select matching open checks or start with --criterion.")
                 output = export_session(
                     state.bundle, args.reviewer, selected, planned_ci=digests, guides=guides,
                 )
@@ -2438,6 +2435,10 @@ def _parser() -> argparse.ArgumentParser:
     repeat_subset.add_argument(
         "--repeat-unfinished", action="store_true",
         help="Limit --repeat-matches to checks with missing observation fields.",
+    )
+    session.add_argument(
+        "--repeat-as", action="append", nargs=2, default=[], metavar=("EARLIER_ID", "CURRENT_ID"),
+        help="Select a blank current check listed under the earlier ID in same_wording.",
     )
     session.add_argument(
         "--repeat-case", action="append", default=[], metavar="ID.N",

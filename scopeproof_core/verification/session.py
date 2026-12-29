@@ -228,6 +228,14 @@ class SessionContextChanged(ValueError):
     """The sheet cannot provide observations to the active review."""
 
 
+class WordingLead(_Record):
+    """Same text in a different open check. Never evidence that two rules are equivalent."""
+
+    criterion_id: _Id
+    level_changed: bool
+    question_changed: bool
+
+
 class RepeatCheck(_Record):
     criterion_id: _Id
     status: Literal[
@@ -237,6 +245,7 @@ class RepeatCheck(_Record):
     has_notes: bool
     observation_status: Literal["No observation", "Incomplete observation", "Observation supplied"]
     prior_case_count: int = Field(ge=0, le=20)
+    same_wording: tuple[WordingLead, ...] = Field(default=(), exclude_if=lambda rows: not rows)
 
 
 class SessionReplan(_Record):
@@ -252,6 +261,26 @@ class SessionReplan(_Record):
     current_ci: _Inputs
     preview_sha256: _Digest
     guidance: str
+
+    def select_checks(
+        self, matching: Sequence[str], moved: Sequence[tuple[str, str]], *, unfinished: bool,
+    ) -> tuple[str, ...]:
+        if unfinished and (matching or moved):
+            raise ValueError("Choose unfinished matches or select fresh checks individually.")
+        if set(matching) - set(self.matches):
+            raise ValueError("Select matching open checks or start with --criterion.")
+        leads = {
+            (row.criterion_id, target.criterion_id)
+            for row in self.checks for target in row.same_wording
+        }
+        if any((old, new) not in leads for old, new in moved):
+            raise ValueError("Choose an earlier ID and current ID listed together in same_wording.")
+        selected = (*matching, *(new for _, new in moved))
+        if not selected:
+            selected = self.unfinished_matches if unfinished else self.matches
+        if not selected or len(set(selected)) != len(selected):
+            raise ValueError("Choose at least one open check and select each current ID once.")
+        return selected
 
     def select_cases(
         self, digest: str, checks: Sequence[str], cases: Sequence[str],
@@ -431,6 +460,9 @@ def replan_session(
         raise ValueError("This is the same review context. Inspect the returned sheet instead.")
     plans = verification_plans(bundle)
     criteria = {c.criterion_id: c for c in bundle.criteria}
+    by_wording: dict[str, list[VerificationPlan]] = {}
+    for plan in plans.values():
+        by_wording.setdefault(plan.requirement, []).append(plan)
     checks = []
     matches = []
     unfinished = []
@@ -464,6 +496,14 @@ def replan_session(
         notes = any(v.strip() for v in row.observation.model_dump().values())
         checks.append(RepeatCheck(
             criterion_id=cid, status=status, has_notes=notes, prior_case_count=len(row.scenarios),
+            same_wording=tuple(
+                WordingLead(
+                    criterion_id=target.criterion_id,
+                    level_changed=target.level != row.required_level,
+                    question_changed=target.question != row.question,
+                )
+                for target in by_wording.get(row.requirement, ()) if target.criterion_id != cid
+            ),
             observation_status=(
                 "No observation" if not notes else
                 "Incomplete observation" if row.observation.missing() else "Observation supplied"
@@ -485,7 +525,8 @@ def replan_session(
         guidance=(
             "The supplied sheet describes a different review context. Check IDs, wording, "
             "required levels and questions against the current review. A match only suggests "
-            "a check to repeat. Notes, extra questions, pairs and CI stay behind. "
+            "a check to repeat. Same wording under another ID is a lead only. "
+            "Notes, extra questions, pairs and CI stay behind. "
             "Choose any unrun cases again. Observation completeness does not verify a result."
         ),
     )

@@ -24,7 +24,7 @@ def old_worksheet(state, cid="AC-02", reviewer="Local reviewer"):
     return filled_sheet(export_session(state.bundle, reviewer, [cid], planned_ci=("f" * 64,)))
 
 
-def scenario_build(head, second="Never include inactive rows."):
+def scenario_build(head, second="Never include inactive rows.", *, first=None):
     from scopeproof_core.criteria.confirmation import build_criteria_source_provenance
     from scopeproof_core.reviews.lifecycle import new_review_state
     from tests.reviews.test_comparison import bundle_with, evidence
@@ -35,8 +35,9 @@ def scenario_build(head, second="Never include inactive rows."):
         evidence("EV-one", sha=head),
         evidence("EV-two", sha=head, criterion_id="AC-02"), head_sha=head,
     )
-    bundle.criteria[0].text, bundle.criteria[1].text = RULES, second
-    bundle.source_text = f"{RULES}\n{second}"
+    first = first or RULES
+    bundle.criteria[0].text, bundle.criteria[1].text = first, second
+    bundle.source_text = f"{first}\n{second}"
     bundle.review.criteria_source_provenance = build_criteria_source_provenance(
         source_uri="https://example.test/ticket", source_text=bundle.source_text,
         criteria=bundle.criteria, confirmed_by="Fixture", confirmed_at=bundle.review.created_at,
@@ -57,6 +58,60 @@ def guided_return():
     prior = json.loads(filled_sheet(raw))
     prior["checks"][1]["observation"]["environment"] = "private lab"
     return json.dumps(prior).encode()
+
+
+def moved_build():
+    from tests.verification.test_session_scenarios import RULES
+
+    return scenario_build("b" * 40, RULES, first="Save export history.")
+
+
+def test_replan_renumbered_wording_requires_explicit_fresh_target_and_preview(tmp_path, capsys):
+    from scopeproof_core.verification.session import replan_session
+
+    current = moved_build()
+    store = JsonReviewStore(tmp_path / "reviews")
+    path = store.save(current)
+    before = path.read_bytes()
+    previous = tmp_path / "earlier.json"
+    previous.write_bytes(guided_return())
+    args = ["verification-session", current.review.review_id, "--reviewer", "Local reviewer",
+            "--storage-dir", str(store.directory), "--replan", str(previous)]
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    assert all(s not in raw for s in ("private lab", "local-run-15", "Never resend", "Save export"))
+    data = json.loads(raw)
+    assert not data["matches"] and not data["unfinished_matches"] and not data["repeatable_cases"]
+    assert data["checks"][1]["status"] == "Wording changed"
+    lead, = data["checks"][1]["same_wording"]
+    assert lead == {"criterion_id": "AC-02", "level_changed": False, "question_changed": False}
+    repeat = [*args, "--repeat-matches", data["preview_sha256"]]
+    choose = ["--repeat-as", "AC-01", "AC-02"]
+    for extra in ([], ["--repeat-check", "AC-02"], ["--repeat-as", "AC-02", "AC-01"],
+                  [*choose, *choose], [*choose, "--repeat-unfinished"],
+                  [*choose, "--repeat-case", "AC-01.1"]):
+        with pytest.raises(SystemExit):
+            main([*repeat, *extra])
+        assert not capsys.readouterr().out
+    assert main([*repeat, *choose]) == 0
+    fresh = json.loads(capsys.readouterr().out)
+    check, = fresh["checks"]
+    assert check["criterion_id"] == "AC-02" and not any(check["observation"].values())
+    assert check["requirement"] == current.bundle.criteria[1].text
+    assert not check.get("scenarios") and not fresh.get("planned_ci")
+    assert check["question"] == json.loads(export_session(
+        current.bundle, "Local reviewer", ["AC-02"],
+    ))["checks"][0]["question"]
+    modified = json.loads(previous.read_bytes())
+    modified["checks"][1].update(criterion_id="AC-99", question="Old question", required_level="E4")
+    previous.write_text(json.dumps(modified))
+    with pytest.raises(SystemExit):
+        main([*repeat, *choose])
+    changed = replan_session(current.bundle, "Local reviewer", previous.read_bytes())
+    assert changed.checks[1].status == "Absent from current requirements"
+    lead, = changed.checks[1].same_wording
+    assert lead.level_changed and lead.question_changed
+    assert path.read_bytes() == before
 
 
 def test_repeat_unfinished_with_exact_selected_cases_and_no_prior_observations(tmp_path, capsys):

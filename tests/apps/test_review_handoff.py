@@ -1508,6 +1508,40 @@ def test_track_after_recording_a_decision_and_open_only_the_saved_check():
     assert {p: p.read_bytes() for p in original} == original
 
 
+def test_replan_a_renumbered_check_in_a_return_pack(monkeypatch):
+    from scopeproof_core.verification.session import read_sheet
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.verification.test_session_replan import guided_return, moved_build
+
+    store = JsonReviewStore(default_local_review_directory())
+    current = moved_build()
+    store.save(current)
+    book = WorksheetArchive(sheets=(read_sheet(guided_return()),))
+    downloads = _capture_downloads(monkeypatch, "Download replanned worksheets")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value([current.review.review_id]).run()
+    field = app.file_uploader(key="handoff_sheets")
+    field.set_value([("earlier.zip", book.return_zip(), "application/zip")]).run()
+    app.text_input(key="handoff_reviewer").set_value("Local reviewer").run()
+    app.toggle(key="replan_returns").set_value(True).run()
+    next(m for m in app.multiselect if m.label == "Earlier file and target build").set_value(
+        [0],
+    ).run()
+    assert not downloads and not app.exception
+    next(b for b in app.button if b.label == "Add AC-02 as a blank check").click().run()
+    consent = next(c for c in app.checkbox if c.label.startswith("Include the selected wording"))
+    consent.check().run()
+    old = downloads[-1]
+    target, = WorksheetArchive.read(old()).sheets
+    assert not target.planned_ci and target.context.head_sha == current.review.head_sha
+    check, = target.checks
+    assert check.criterion_id == "AC-02" and not any(check.observation.model_dump().values())
+    app.toggle(key="replan_unfinished").set_value(True).run()
+    assert not any(b.label.startswith("Add AC-02") for b in app.button)
+    with pytest.raises(DeferredExportUnavailable):
+        old()
+
+
 def test_replan_earlier_zip_on_selected_builds_only_and_expire(monkeypatch):
     from scopeproof_core.verification.worksheet_archive import WorksheetArchive
     from tests.verification.test_replan_returns import earlier_batch
