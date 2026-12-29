@@ -21,8 +21,15 @@ from apps.web.ci_source import (
 from scopeproof_core.importers.ci_attempt import ParsedCIAttempt, parse_ci_attempt
 from scopeproof_core.importers.junit import ParsedJUnitArtifact
 from scopeproof_core.importers.junit_draft import JUnitMappingDraft
-from scopeproof_core.reviews.junit_lookup import find_titles, junit_name_request
+from scopeproof_core.reviews.junit_lookup import TitleLookup, find_titles, junit_name_request
 from scopeproof_core.reviews.junit_suggestions import review_suggestions
+from scopeproof_core.reviews.reference_terms import compare_spellings
+from scopeproof_core.reviews.related_source import source_location_context
+from scopeproof_core.reviews.selected_references import (
+    MAX_REFERENCE_PAGE_LINES,
+    search_loaded_references,
+    search_reference_page,
+)
 from scopeproof_core.schemas.models import JUnitCaseResult, ReviewBundle, ReviewState
 from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES
 
@@ -68,6 +75,86 @@ def _show_conflicts(
             "and test names cannot establish coverage or execution. Your choices are unchanged."
         )
         st.dataframe(rows, hide_index=True)
+
+
+def _inspect_name_in_source(state: ReviewState, result: TitleLookup, token: str) -> None:
+    """Keep local code inspection independent of JUnit case selection and assistant prompts."""
+    if not result.searches or not state.bundle or not can_inspect_loaded_source(state.bundle):
+        return
+    term = st.selectbox(
+        "Search loaded source for a test name", [s.term for s in result.searches],
+        key=f"title_source_{token}", index=None, placeholder="Choose an alternate name",
+        help="Inspect spelling variants even when none of the unstaged case titles match.",
+    )
+    if term is None:
+        return
+    snapshot = st.session_state["snapshot"]
+    files = st.session_state.get("candidate_files")
+    try:
+        counts = compare_spellings(state, snapshot, term, files)
+        st.caption(
+            "Static matches only. A matching line cannot establish that a test ran or "
+            "that a JUnit case covers this requirement. Choose any mapping separately."
+        )
+        st.dataframe([{
+            "Spelling": r.spelling, "Implementation lines": r.implementation,
+            "Static test lines": r.tests, "Other lines": r.other,
+        } for r in counts], hide_index=True)
+        options = [r.spelling for r in counts if r.implementation or r.tests or r.other]
+        if not options:
+            st.info("No eligible lines matched in the loaded files. Other source may be missing.")
+            return
+        spelling = st.selectbox(
+            "Source spelling", options, index=None, key=f"title_spelling_{token}_{term}",
+        )
+        if spelling is None:
+            return
+        matches = [
+            m for m in search_loaded_references(
+                state, snapshot, result.criterion_id, spelling, unchanged_files=files,
+            ) if m.match_count
+        ]
+        key = sha256(repr((token, term, spelling, matches)).encode()).hexdigest()
+        labels = [
+            f"{m.kind.value} · {m.source.file_path} · {m.match_count} matches · "
+            f"{m.uncited_count} outside automatic citations" for m in matches
+        ]
+        index = st.selectbox(
+            "Matching source file", range(len(matches)), index=None,
+            format_func=labels.__getitem__, key=f"title_path_{key}",
+        )
+        if index is None:
+            return
+        match = matches[index]
+        pages = (match.match_count - 1) // MAX_REFERENCE_PAGE_LINES + 1
+        page = st.selectbox(
+            "Matching lines page", range(1, pages + 1), key=f"title_page_{key}_{index}",
+        ) if pages > 1 else 1
+        results = search_reference_page(
+            state, snapshot, source_scope=match.source.source_scope,
+            file_path=match.source.file_path, query=spelling, page_index=page - 1,
+            unchanged_files=files,
+        )
+        pin = sha256(results.model_dump_json().encode()).hexdigest()
+        locations = {row.line_number: row for row in results.lines}
+        number = st.selectbox(
+            "Source line to inspect", list(locations), index=None,
+            format_func=lambda n: f"Line {n} · {locations[n].excerpt[:100]}",
+            key=f"title_line_{key}_{pin}",
+        )
+        if number is None:
+            return
+        nearby = source_location_context(
+            state, snapshot, locations[number], unchanged_files=files,
+        )
+    except ValueError:
+        st.warning("Reload the matching reviewed source to inspect these spellings.")
+        return
+    st.text(f"Reviewed commit · {state.review.head_sha}\n{match.source.file_path} · Line {number}")
+    st.caption("Nearby eligible lines can include gaps and other cases. No citation was saved.")
+    st.code(
+        "\n".join(f"{r.line_number}: {r.excerpt}" for r in nearby), language=None, wrap_lines=True,
+    )
 
 
 def _alternate_titles(
@@ -131,11 +218,14 @@ def _alternate_titles(
                 "Check before linking": match.caution or "—",
                 **(source.for_requirement(criterion).columns() if source else {}),
             })
-    if not rows:
+    if rows:
+        st.dataframe(rows, hide_index=True)
+    else:
         st.info("No matching unstaged titles. Check the original report or try another name.")
-        return None
-    st.dataframe(rows, hide_index=True)
     token = sha256((context + result.model_dump_json()).encode()).hexdigest()
+    _inspect_name_in_source(state, result, token)
+    if not rows:
+        return None
     case_id = st.selectbox(
         "Case to inspect", list(choices), index=None,
         format_func=lambda k: f"{k} · {choices[k]}", key=f"inspect_title_{token}",

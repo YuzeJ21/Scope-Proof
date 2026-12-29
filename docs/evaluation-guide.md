@@ -1201,6 +1201,13 @@ The request contains the confirmed wording and an opaque context code.
 Skip sensitive wording. Changes to the report, review, target or people
 require a new request. Workbench requests also depend on staged mappings.
 
+With matching PR source loaded, choose **Search loaded source for a test
+name**. Use the same manual term or inspected suggestion even when there
+are no matching unstaged titles. Compare alternate spellings in implementation
+and test files. Select the spelling, file and line to inspect nearby code.
+A definition cannot establish execution. This inspection leaves the case
+picker and citations unchanged. Loaded source stays out of the prompt.
+
 Use **Inspect cited source by case ID** to check the saved test declarations
 for an uploaded name. Compare all listed locations, any skip or expected-failure
 markers, and the requirements that cite them. A Python function match can cover

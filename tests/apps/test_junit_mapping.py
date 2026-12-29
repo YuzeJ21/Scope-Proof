@@ -1243,3 +1243,75 @@ def test_same_label_mixed_results_keep_explicit_case_links_before_save():
     app.run()
     assert not any("Repeated label group" in f.value for f in app.dataframe)
     assert app.session_state.review.model_dump_json() == before
+
+
+@pytest.mark.parametrize("assisted", [True, False])
+def test_trace_alternate_name_across_loaded_source_without_selecting_a_case(assisted):
+    import json
+
+    from scopeproof_core.demo import build_review
+    from scopeproof_core.reviews.lifecycle import new_review_state
+    from tests.reviews.test_junit_lookup import report
+    from tests.reviews.test_reference_search import alternate_name_sources
+
+    initial, snapshot = alternate_name_sources()
+    snapshot.head_sha = "b" * 40
+    text = initial.bundle.criteria[0].text
+    state = new_review_state(build_review(snapshot, {
+        "source_text": text, "criteria": [{"criterion_id": "AC-01", "text": text}],
+    }))
+    app = AppTest.from_function(_render).run()
+    app.session_state.review = app.session_state.review_state = state
+    app.session_state.snapshot = snapshot
+    app.session_state.decision_reviewer = "Private reviewer"
+    app.session_state.artifact = report() if not assisted else (
+        b'<testsuite name="suite"><testcase name="unrelated"/></testsuite>'
+    )
+    before = state.model_dump_json()
+    app.run()
+    app.selectbox(key="junit_mapping_target").select("AC-01").run()
+    _inspect_names(app)
+    next(t for t in app.toggle if t.label == "Explore alternate test names").set_value(True).run()
+    if assisted:
+        next(t for t in app.toggle if t.label == "Ask a local assistant for test names").set_value(
+            True,
+        ).run()
+        prompt = next(c.value for c in app.code if "Suggest up to three" in c.value)
+        assert not any(s in prompt for s in ("PRIVATE_SOURCE", "unrelated", "Private reviewer"))
+        reply = json.dumps({
+            "context": json.loads(prompt.splitlines()[-1])["context"],
+            "names": [{"quote": "Prevent duplicate charges on retry.", "term": "idempotency_key"}],
+        })
+        next(t for t in app.text_area if t.label == "Test name suggestions").set_value(reply).run()
+        assert not any(s.label == "Case to inspect" for s in app.selectbox)
+    else:
+        term = next(t for t in app.text_input if t.label == "Alternate test name")
+        term.set_value("idempotency_key").run()
+        assert any(s.label == "Case to inspect" for s in app.selectbox)
+
+    def picker(label):
+        assert not app.exception
+        return next(s for s in app.selectbox if s.label == label)
+
+    assert not any("PRIVATE_SOURCE" in c.value for c in app.code)
+    picker("Search loaded source for a test name").set_value("idempotency_key").run()
+    counts = next(f.value for f in app.dataframe if "Static test lines" in f.value)
+    assert counts["Static test lines"].sum() == counts["Implementation lines"].sum() == 1
+    for spelling, path, source in (
+        ("idempotencyKey", "src/check.py", "lookup(idempotencyKey)"),
+        ("idempotency_key", "tests/test_check.py", "assert stub()"),
+    ):
+        picker("Source spelling").select(spelling).run()
+        entry = picker("Matching source file")
+        entry.select(next(o for o in entry.options if path in o)).run()
+        line = picker("Source line to inspect")
+        assert line.value is None
+        line.select_index(0).run()
+        assert not app.exception and any(source in c.value for c in app.code)
+        assert not app.session_state.junit_mapping_draft.selections
+        assert not app.session_state.junit_mapping_scopes and app.session_state.candidate is None
+    app.session_state.review_save_conflict = True
+    app.run()
+    assert not any("assert stub()" in c.value for c in app.code)
+    assert not any(s.label == "Source spelling" for s in app.selectbox)
+    assert before == app.session_state.review.model_dump_json()

@@ -204,7 +204,9 @@ implementation and test matches, then inspect the first matching line outside
 the requirement's automatic citations without changing retrieval or gates.
 Explore an alternate name manually or choose a local assistant suggestion
 anchored to a full confirmed sentence. Compare spellings across loaded
-implementation and test files before inspecting a specific line.
+implementation and test files before inspecting a specific line. Use the
+same name from a JUnit search to inspect loaded source even when no
+unstaged case title matches. Choose a case and confirm its link separately.
 
 Inspect a requirement beside the human decision or with `scopeproof explain`.
 Compare cited sources, linked observations and reported results without
