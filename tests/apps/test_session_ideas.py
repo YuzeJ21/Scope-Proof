@@ -12,6 +12,52 @@ from tests.ci_comparison_fixture import ci_comparison_inputs
 from tests.verification.test_session_ideas import fixture_reply
 
 
+def test_decision_question_opens_only_selected_blank_cases_and_expires(monkeypatch):
+    import pytest
+
+    from tests.verification.test_session_scenarios import scenario_state
+
+    downloads = _capture_downloads(monkeypatch, "Download question worksheet")
+    state = scenario_state()
+    path = JsonReviewStore(default_local_review_directory()).save(state)
+    before = path.read_bytes()
+    app = _reopen(new_app(), state.review.review_id)
+    for title in (
+        "Explain this requirement", "Ask a local assistant which assumptions to question",
+    ):
+        next(t for t in app.toggle if t.label == title).set_value(True).run()
+    prompt = next(c.value for c in app.code if "assumptions" in c.value)
+    request = json.loads(prompt.splitlines()[-1])
+
+    def reply(also):
+        value = json.dumps({
+            "context": request["context"],
+            "questions": [{"sentence": 1, "also": also, "assumption": "execution"}],
+        })
+        field = next(t for t in app.text_area if t.label == "Decision questions (JSON)")
+        field.set_value(value).run()
+        assert not app.exception
+
+    reply(3)
+    assert any("Also inspect sentence 2" in c.value for c in app.code)
+    menu = next(m for m in app.multiselect if m.label == "Cases from this question")
+    assert not menu.value and len(menu.options) == 2 and not downloads
+    menu.set_value(["AC-01.1"]).run()
+    earlier = downloads[-1]
+    check, = json.loads(earlier())["checks"]
+    assert [g["sentence"] for g in check["scenarios"]] == [1]
+    assert not any(check["observation"].values())
+    reply(2)
+    with pytest.raises(DeferredExportUnavailable):
+        earlier()
+    menu = next(m for m in app.multiselect if m.label == "Cases from this question")
+    assert not menu.value
+    menu.set_value(["AC-01.2"]).run()
+    _click(app, "Fill question worksheet here")
+    assert any("Never resend" in t.value for t in app.text)
+    assert not _field(app, "What did you observe?").value and path.read_bytes() == before
+
+
 def test_selected_rule_cases_travel_through_capture_and_return_without_filling_results(monkeypatch):
     import pytest
 

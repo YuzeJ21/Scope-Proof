@@ -5100,6 +5100,7 @@ else:
             st.rerun()
         queue_rows = ()
         requested_trace = None
+        prepare_worksheet = None
         if not review_truth_conflict:
             if ci_view and not has_pending_acceptance_note:
                 requested_trace = render_attempt_search(
@@ -5112,6 +5113,14 @@ else:
                     and expected_export_fingerprint is not None and export_has_provenance
                     and decision_reviewer_ready
                 ):
+                    prepare_worksheet = partial(
+                        prepare_review_download,
+                        expired_by_review_change=review_export_expired.is_set,
+                        baseline=saved_comparison_selection or (
+                            st.session_state.get("saved_requirements_selection")
+                            if saved_definitions is not None else None
+                        ),
+                    )
                     returned = render_verification_session(
                         bundle, selected_id=selected_id, reviewer=decision_reviewer,
                         context=queue_key, pending=inspection_paused, view=ci_view,
@@ -5128,14 +5137,7 @@ else:
                         inspect=partial(
                             _request_inspection, inspection_fingerprint, context=queue_key,
                         ),
-                        prepare=partial(
-                            prepare_review_download,
-                            expired_by_review_change=review_export_expired.is_set,
-                            baseline=saved_comparison_selection or (
-                                st.session_state.get("saved_requirements_selection")
-                                if saved_definitions is not None else None
-                            ),
-                        ),
+                        prepare=prepare_worksheet,
                     )
                     if returned and not _criterion_detail_draft_pending():
                         _clear_runtime_evidence_draft()
@@ -5159,7 +5161,10 @@ else:
             and expected_export_fingerprint is not None and export_has_provenance
         ):
             with decision_brief_slot:
-                render_decision_brief(bundle, selected_id, queue_key, ci_view)
+                render_decision_brief(
+                    bundle, selected_id, queue_key, ci_view, reviewer=decision_reviewer,
+                    prepare=None if inspection_paused else prepare_worksheet,
+                )
         if (
             can_suggest_verification and not review_truth_conflict
             and st.session_state["deleted_review_save_fingerprint"] is None

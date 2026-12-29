@@ -49,6 +49,7 @@ def retire_session_download() -> None:
     for name in (
         "verification_session_lease", "fresh_session_lease", "observation_download",
         "ci_recovery_lease", "unfinished_session_lease", "interaction_lease",
+        "question_sheet_lease",
     ):
         lease = st.session_state.pop(name, None)
         if lease is not None:
@@ -315,13 +316,16 @@ def _offer_recovery(
 def _offer_sheet(
     sheet: str, context: str, prepare: Callable[[ExportRenderer], Callable[[], str]], *,
     returned: Callable[[], bytes] | None = None, expected: str | None = None,
-    remaining: bool = False, unfinished: bool = False,
+    remaining: bool = False, unfinished: bool = False, question: bool = False,
 ) -> None:
     lease = Event()
     fresh = returned is not None
     prefix = "remaining_" if remaining else "fresh_" if fresh else ""
     receipt = sha256(sheet.encode()).hexdigest()
-    if unfinished:
+    if question:
+        prefix = "question_"
+        st.session_state["question_sheet_lease"] = lease
+    elif unfinished:
         prefix = "unfinished_"
         st.session_state["unfinished_session_lease"] = lease
     else:
@@ -338,6 +342,7 @@ def _offer_sheet(
         return sheet
 
     st.download_button(
+        "Download question worksheet" if question else
         "Download unfinished checks" if unfinished else
         "Download remaining checks" if remaining else
         "Download fresh verification session" if fresh else "Download verification session",
@@ -346,11 +351,33 @@ def _offer_sheet(
         key=f"{prefix}session_download_{receipt}", on_click="ignore",
     )
     if not unfinished and "observation_editor" not in st.session_state and st.button(
+        "Fill question worksheet here" if question else
         "Continue remaining checks here" if remaining else
         "Fill fresh checks here" if fresh else "Fill these checks here",
         key=f"{prefix}capture_here_{context}_{receipt}",
     ):
         start_capture(read_sheet(sheet.encode()))
+
+
+def offer_question_worksheet(
+    bundle: ReviewBundle, reviewer: str, cid: str, digests: tuple[str, ...], menu: ScenarioMenu,
+    prepare: Callable[[ExportRenderer], Callable[[], str]],
+) -> None:
+    guides = {item.key: item.guide for item in menu.options}
+    choices = st.multiselect(
+        "Cases from this question", list(guides), key=f"decision_cases_{menu.preview_sha256}",
+        format_func=lambda key: guides[key].label(), max_selections=20,
+        help="Select unrun cases. A private worksheet includes the full confirmed requirement.",
+    )
+    if not choices:
+        return
+    for key in choices:
+        st.text(guides[key].text())
+    sheet = export_session(
+        bundle, reviewer, [cid], planned_ci=digests,
+        guides=menu.select(menu.preview_sha256, choices),
+    )
+    _offer_sheet(sheet, menu.preview_sha256, prepare, question=True)
 
 
 def _replan(

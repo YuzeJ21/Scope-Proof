@@ -318,6 +318,9 @@ An E4 check still requires explicit human acceptance for the reviewed commit.
 For retained revisions the CLI offers the
 same check through `export-criteria-changes --worksheet AC-01`.
 The assistant still sees only the current wording in its request.
+After questioning a decision, choose unrun cases for the selected sentences
+or the whole requirement. Start a blank worksheet with the original CI
+fingerprints without copying the reply or reopening a completed decision.
 If a check fails, the workbench and CLI can save the observation and request
 changes together. The failure remains in history after a later verification.
 An optional local assistant can select phrases in that requirement and suggest

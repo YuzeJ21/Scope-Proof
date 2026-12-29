@@ -11,6 +11,74 @@ from tests.ci_comparison_fixture import ci_comparison_inputs
 from tests.verification.test_plan import _fixture
 
 
+def test_choose_challenge_cases_from_both_sentences_without_transferring_the_reply(
+    tmp_path, capsys,
+):
+    from hashlib import sha256
+
+    from scopeproof_core.schemas.models import normalized_criteria_sha256
+    from scopeproof_core.verification.session import read_sheet, review_session
+    from tests.verification.test_session_scenarios import scenario_state
+
+    state = scenario_state()
+    record = JsonReviewStore(tmp_path).save(state)
+    before = record.read_bytes()
+    manifest = tmp_path / "input.json"
+    manifest.write_text(json.dumps({
+        "schema_version": "criterion-ci-status-v1",
+        "repository": state.review.repository, "pr_number": state.review.pr_number,
+        "criteria_sha256": normalized_criteria_sha256(state.bundle.criteria),
+        "expected_tests": {"AC-01": ["private_name"]},
+        "runs": [{"run_id": "private_report", "outcomes": {"private_name": "failed"},
+                  "head_sha": state.review.head_sha, "source_url": "https://ci.example.org/12"}],
+    }))
+    args = ["explain", state.review.review_id, "--criterion", "AC-01", "--storage-dir",
+            str(tmp_path), "--reviewer", "QA", "--manifest", str(manifest)]
+    assert main([*args, "--challenge-request"]) == 0
+    prompt = capsys.readouterr().out
+    assert "private_" not in prompt and "failed" not in prompt
+    request = json.loads(prompt.splitlines()[-1])
+    reply = tmp_path / "reply.json"
+    raw = json.dumps({
+        "context": request["context"],
+        "questions": [{"sentence": 1, "also": 3, "assumption": "scope"}],
+    })
+    reply.write_text(raw)
+    ask = [*args, "--challenge-reply", str(reply)]
+    assert main([*ask, "--preview-cases"]) == 0
+    menu = json.loads(capsys.readouterr().out)
+    assert [o["key"] for o in menu["options"]] == ["AC-01.1", "AC-01.3"]
+    assert menu["outside_question"] == [2]
+    pick = ["--cases-sha256", menu["preview_sha256"], "--case", "AC-01.3"]
+    for invalid in ([*args, "--challenge-request", "--preview-cases"],
+                    [*ask, *pick, "--case", "AC-01.2"], [*ask, *pick, "--case", "AC-01.3"],
+                    [*ask, "--case", "AC-01.1"], [*ask, *pick, "--reviewer", "Different"]):
+        with pytest.raises(SystemExit):
+            main(invalid)
+        assert not capsys.readouterr().out
+    assert main([*ask, *pick]) == 0
+    output = capsys.readouterr().out
+    assert all(t not in output for t in ("private_", request["context"], "assumption"))
+    sheet = read_sheet(output.encode())
+    assert sheet.planned_ci == (sha256(manifest.read_bytes()).hexdigest(),)
+    check, = sheet.checks
+    assert not any(check.observation.model_dump().values())
+    assert [g.sentence for g in check.scenarios] == [3]
+    assert review_session(
+        state.bundle, "QA", output.encode(), supplied_ci=sheet.planned_ci,
+    ).checks[0].status == "Open"
+    reply.write_text(raw + " ")
+    with pytest.raises(SystemExit):
+        main([*ask, *pick])
+    reply.write_text(raw)
+    manifest.write_bytes(manifest.read_bytes() + b" ")
+    with pytest.raises(SystemExit):
+        main([*ask, *pick])
+    assert main([*args, "--challenge", "scope", "--preview-cases"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["options"]) == 3
+    assert record.read_bytes() == before
+
+
 def test_challenge_related_sentences_and_keep_unselected_wording_visible(tmp_path, capsys):
     clauses = [
         "Users can export matching rows.", "Guests cannot export rows.", "Keep headers in order.",

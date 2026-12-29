@@ -1319,6 +1319,20 @@ Supply the same CI options for the request and reply. Changing the review,
 reviewer, requirement or input files requires a new request. Keep CLI
 requests in the CLI and workbench requests in that workbench.
 
+For an open check, select **Cases from this question**. A manual question
+covers the full requirement. A reviewed reply narrows the cases to the
+sentences it selected, including any paired sentence. Inspect the remaining
+wording separately. The cases come from local rules and have not been run.
+**Fill question worksheet here** opens blank observations. You can also
+download the worksheet for offline use.
+
+In the CLI add `--preview-cases` to the reply command above or to a manual
+challenge with `--reviewer QA`. Replace the preview flag with
+`--cases-sha256 PREVIEW_SHA256 --case AC-01.1` using a listed case ID.
+Repeat `--case` to select several. Save the JSON as a verification session.
+The sheet contains confirmed wording, chosen instructions and any planned
+CI fingerprints. It omits the assistant reply and decision notes.
+
 ### Inspect CI while writing an acceptance note in development
 
 Under **Final review acceptance**, **Saved JUnit results** shows active imports

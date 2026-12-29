@@ -8,7 +8,8 @@ import streamlit as st
 
 from apps.web.check_ideas import ci_rechecks
 from apps.web.ci_comparison import CIStatusView
-from apps.web.deferred_exports import _leased_download
+from apps.web.deferred_exports import ExportRenderer, _leased_download
+from apps.web.verification_session import offer_question_worksheet
 from scopeproof_core.reporting.final_decision import export_final_decision, final_decision_brief
 from scopeproof_core.reporting.requirement_timeline import export_requirement_timeline
 from scopeproof_core.schemas.models import ReviewBundle, ReviewState, source_text_sha256
@@ -17,12 +18,14 @@ from scopeproof_core.verification.decision_brief import DecisionBrief, decision_
 from scopeproof_core.verification.decision_questions import (
     ASSUMPTIONS,
     QuestionReports,
+    challenge_cases,
     challenge_text,
 )
 
 
 def render_decision_brief(
-    bundle: ReviewBundle, cid: str, context: str, view: CIStatusView | None,
+    bundle: ReviewBundle, cid: str, context: str, view: CIStatusView | None, *,
+    reviewer: str, prepare: Callable[[ExportRenderer], Callable[[], str]] | None,
 ) -> None:
     if not st.toggle(
         "Explain this requirement", key=f"decision_brief_{context}_{cid}",
@@ -53,10 +56,32 @@ def render_decision_brief(
         return
     st.caption("Local inspection only. The brief excludes your draft and saved reviewer notes.")
     st.code(brief.text(), language=None, wrap_lines=True)
-    _offer_questions(brief, context, view)
+    def cases(*, manual: str | None = None, reply: str | None = None) -> None:
+        if prepare is None:
+            return
+        digests = tuple(i.digest for i in view.inputs) if view else ()
+        try:
+            menu = challenge_cases(
+                bundle, reviewer, brief, context, planned_ci=digests, manual=manual, reply=reply,
+            )
+        except ValueError:
+            st.caption("Case planning requires a supported, open check in this review.")
+            return
+        if menu.without_cases:
+            st.caption(
+                "Plan separate checks for sentences without cases · "
+                + ", ".join(map(str, menu.without_cases))
+            )
+        if menu.options:
+            st.caption(menu.guidance)
+            offer_question_worksheet(bundle, reviewer, cid, digests, menu, prepare)
+
+    _offer_questions(brief, context, view, cases)
 
 
-def _offer_questions(brief: DecisionBrief, context: str, view: CIStatusView | None) -> None:
+def _offer_questions(
+    brief: DecisionBrief, context: str, view: CIStatusView | None, cases: Callable[..., None],
+) -> None:
     key = f"{context}_{brief.criterion_id}"
     reports = QuestionReports(
         view.inputs[-1].criteria, view.inputs[0].criteria if len(view.inputs) == 2 else (),
@@ -72,6 +97,7 @@ def _offer_questions(brief: DecisionBrief, context: str, view: CIStatusView | No
         )
         if manual:
             st.code(challenge_text(brief, reports, manual=manual), language=None, wrap_lines=True)
+            cases(manual=manual)
         return
     st.caption(
         "Check the wording for sensitive details before copying. Use a local assistant with "
@@ -87,6 +113,7 @@ def _offer_questions(brief: DecisionBrief, context: str, view: CIStatusView | No
         if raw.strip():
             text = challenge_text(brief, reports, context=context, reply=raw)
             st.code(text, language=None, wrap_lines=True)
+            cases(reply=raw)
     except ValueError as error:
         st.warning(str(error))
 

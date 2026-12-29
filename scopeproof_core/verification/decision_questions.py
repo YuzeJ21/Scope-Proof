@@ -11,11 +11,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from scopeproof_core.reporting.ci_comparison import dispute_positions
 from scopeproof_core.reviews.ci_comparison import ConflictingObservation
 from scopeproof_core.reviews.ci_status import CriterionCIStatus
-from scopeproof_core.schemas.models import EvidenceType
+from scopeproof_core.schemas.models import EvidenceType, ReviewBundle
 from scopeproof_core.schemas.strict_json import require_unique_json_fields
 from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES
 from scopeproof_core.verification.decision_brief import DecisionBrief
 from scopeproof_core.verification.plan import sentence_spans
+from scopeproof_core.verification.session import ScenarioMenu, export_session, read_sheet
 
 _Assumption = Literal["coverage", "scope", "execution", "consistency"]
 ASSUMPTIONS = get_args(_Assumption)
@@ -191,6 +192,51 @@ def _questions(
             *brief.junit, *_reports(brief, reports),
         ]
     raise ValueError("Choose a supported assumption.")
+
+
+class ChallengeCases(ScenarioMenu):
+    outside_question: tuple[int, ...]
+    without_cases: tuple[int, ...]
+    guidance: str = (
+        "Choose only cases you want to check. Sentence numbers refer to the full requirement. "
+        "Review omitted sentences and plan unsupported cases separately. These suggestions "
+        "have not been run. A blank worksheet never records a decision."
+    )
+
+
+def challenge_cases(
+    bundle: ReviewBundle, reviewer: str, brief: DecisionBrief, context: str, *,
+    planned_ci: tuple[str, ...], manual: str | None = None, reply: str | None = None,
+) -> ChallengeCases:
+    """Use selected sentence numbers to filter local guides, never model-authored instructions."""
+    if (manual is None) == (reply is None) or (manual is not None and manual not in ASSUMPTIONS):
+        raise ValueError("Choose one manual question or inspect a local reply first.")
+    request = ChallengeRequest.for_brief(brief, context)
+    sentences = set(range(1, len(request.sentences) + 1))
+    focus = sentences if reply is None else {
+        n for row in request.read(reply) for n in _positions(row)
+    }
+    sheet = read_sheet(export_session(
+        bundle, reviewer, [brief.criterion_id], planned_ci=planned_ci,
+    ).encode())
+    check, = sheet.checks
+    if (
+        brief.review_id != sheet.context.review_id or brief.head != sheet.context.head_sha
+        or brief.revision != sheet.context.revision or brief.requirement != check.requirement
+        or brief.required != check.required_level
+    ):
+        raise ValueError("Reopen the current decision brief before selecting cases.")
+    menu = ScenarioMenu.for_sheet(sheet)
+    options = tuple(item for item in menu.options if item.guide.sentence in focus)
+    source = f"manual:{manual}" if reply is None else f"reply:{sha256(reply.encode()).hexdigest()}"
+    pin = sha256(
+        f"challenge-cases-v1\0{request.context}\0{menu.preview_sha256}\0{source}".encode()
+    )
+    return ChallengeCases(
+        preview_sha256=pin.hexdigest(), options=options,
+        outside_question=tuple(sorted(sentences - focus)),
+        without_cases=tuple(sorted(focus - {item.guide.sentence for item in options})),
+    )
 
 
 def challenge_text(
