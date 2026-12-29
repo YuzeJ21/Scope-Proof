@@ -42,6 +42,7 @@ from apps.web.report_candidates import render_scan, search_member_titles
 from scopeproof_core.github.discovery import AttemptPreview
 from scopeproof_core.importers.ci_artifact import (
     MAX_CI_ARTIFACT_BYTES,
+    JUnitPreparationFingerprints,
     inspect_ci_artifact,
     normalize_archive_sha256,
     prepare_junit_with_fingerprints,
@@ -465,10 +466,10 @@ def read_attempt(
     inbox_report: SelectedRecovery | None = None,
 ) -> ReportSelection | None:
     """Keep parsed JUnit tests editable while the reviewer corrects their provenance."""
-    if inbox_report is not None:
-        selected = _selected_report(label, key, uploads, archives, inbox_report)
-    else:
-        selected = _read_report(label, key, uploads, archives, bundle.review, reuse_zip=reuse_zip)
+    selected = _read_report(
+        label, key, uploads, archives, bundle.review, reuse_zip=reuse_zip,
+        inbox_report=inbox_report,
+    )
     if selected is None:
         return None
     raw, preview, identity = selected
@@ -618,45 +619,11 @@ def _offer_recovery_reports(
             st.session_state[selector] = name
 
 
-def _selected_report(
-    label: str, key: str, uploads: list[tuple[BytesIO, bytes]], archives: ArchiveReview,
-    selected: SelectedRecovery,
-) -> ReportSelection:
-    """Recheck the chosen member before the normal binding and confirmation path."""
-    digest = selected.archive_sha256
-    preview = parse_ci_attempt(selected.payload)
-    if (
-        selected.baseline_sha256 != archives.baseline_sha256 or preview.format != "manifest"
-        or preview.artifact_sha256 != selected.report_sha256
-    ):
-        raise ValueError("Reopen this report from the original ZIP and CI files.")
-    panel = st.expander(f"{label} ZIP and report fingerprints")
-    panel.text(f"ZIP SHA-256 · {digest}")
-    panel.text(f"Report SHA-256 · {preview.artifact_sha256}")
-    expected = panel.text_input(
-        f"{label} expected ZIP SHA-256 (optional)", key=f"{key}_expected_zip",
-        on_change=invalidate_note_evidence, max_chars=80,
-        help="Paste the digest from the original artifact record.",
-    ).strip().lower()
-    if expected:
-        if digest != normalize_archive_sha256(expected):
-            raise ValueError("The original ZIP does not match the expected SHA-256.")
-        archives.expected_digests.append((label, expected))
-        st.success(f"{label} ZIP matches the supplied SHA-256.")
-    archives.zip_sizes[digest] = selected.archive_size
-    archives.zip_by_label[label] = digest
-    _show_archive_matches(archives, label, digest, preview.source_url, run_id=preview.run_id)
-    st.text(f"{preview.run_id} · {preview.head_sha}\n{preview.source_url}")
-    uploads.append((BytesIO(selected.payload), selected.payload))
-    identity = sha256(selected.model_dump_json().encode()).hexdigest()
-    return SuppliedAttempt(payload=selected.payload), preview, identity
-
-
 def _read_report(
     label: str, key: str, uploads: list[tuple[BytesIO, bytes]], archives: ArchiveReview,
-    review: Review, *, reuse_zip: bytes | None = None,
+    review: Review, *, reuse_zip: bytes | None = None, inbox_report: SelectedRecovery | None = None,
 ) -> ReportSelection | None:
-    uploaded = None if reuse_zip is not None else st.file_uploader(
+    uploaded = None if reuse_zip is not None or inbox_report else st.file_uploader(
         f"{label} results", type=["xml", "json", "zip"], key=key,
         on_change=invalidate_note_evidence,
         max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20,
@@ -664,7 +631,7 @@ def _read_report(
     )
     # Keep the expected digest mounted before inspecting the replacement file.
     # A new ZIP must get a fresh member choice, not silently drop the prior check.
-    zipped = reuse_zip is not None or (
+    zipped = inbox_report is not None or reuse_zip is not None or (
         uploaded is not None and uploaded.name.lower().endswith(".zip")
     )
     expected = ""
@@ -675,7 +642,15 @@ def _read_report(
             on_change=invalidate_note_evidence,
             max_chars=80, help="Paste the digest from the original artifact record.",
         ).strip().lower()
-    if reuse_zip is not None:
+    if inbox_report is not None:
+        original = inbox_report.payload
+        if (
+            reuse_zip is not None or inbox_report.baseline_sha256 != archives.baseline_sha256
+            or sha256(original).hexdigest() != inbox_report.report_sha256
+        ):
+            raise ValueError("Reopen this report from the original ZIP and CI files.")
+        uploads.append((BytesIO(original), original))
+    elif reuse_zip is not None:
         original = reuse_zip
     elif uploaded is not None:
         original = uploaded.getvalue()
@@ -690,7 +665,22 @@ def _read_report(
     digest = member = None
     lookup = ""
     opaque = False
-    if zipped:
+    if inbox_report is not None:
+        # The complete ZIP was validated at selection. Retain only this report and its pins.
+        digest = inbox_report.archive_sha256
+        identity = sha256(inbox_report.model_dump_json().encode()).hexdigest()
+        fingerprints_panel.text(f"ZIP SHA-256 · {digest}")
+        fingerprints_panel.text(f"Report SHA-256 · {inbox_report.report_sha256}")
+        if expected:
+            if digest != normalize_archive_sha256(expected):
+                raise ValueError("The original ZIP does not match the expected SHA-256.")
+            archives.expected_digests.append((label, expected))
+            st.success(f"{label} ZIP matches the supplied SHA-256.")
+        archives.zip_sizes[digest] = inbox_report.archive_size
+        archives.zip_by_label[label] = digest
+        if inbox_report.lead is None:
+            opaque = _prepare_opaque(label, key, identity)
+    elif zipped:
         archive = inspect_ci_artifact(payload)
         digest = archive.archive_sha256
         fingerprints_panel.text(f"ZIP SHA-256 · {digest}")
@@ -800,9 +790,16 @@ def _read_report(
         report, fingerprints = prepare_junit_with_fingerprints(
             payload, member=member, opaque_ids=True,
         )
+        if inbox_report is not None:
+            fingerprints = JUnitPreparationFingerprints(
+                archive_sha256=digest, original_xml_sha256=fingerprints.original_xml_sha256,
+                report_sha256=fingerprints.report_sha256, opaque_ids=True,
+            )
         payload = report.encode()
         st.text(f"Original XML SHA-256 · {fingerprints.original_xml_sha256}")
     preview = parse_ci_attempt(payload)
+    if inbox_report and preview.format != ("manifest" if inbox_report.lead else "junit"):
+        raise ValueError("Reopen this report from the original ZIP and CI files.")
     identity = identity or preview.artifact_sha256
     if opaque:
         # A diagnostic-only edit can yield identical prepared bytes. Retain the
@@ -855,7 +852,9 @@ def _read_report(
         except ValueError as error:
             if summary.strip():
                 st.error(f"{label} results · {archives.source_error(error)}")
-            if isinstance(error, JobSummaryXMLMismatch):
+            if isinstance(error, JobSummaryXMLMismatch) and inbox_report:
+                st.caption("Return to the inbox to select a different XML from the original ZIP.")
+            elif isinstance(error, JobSummaryXMLMismatch):
                 try:
                     matching = inspect_ci_artifact(
                         original, expected_original_xml_sha256=error.expected,

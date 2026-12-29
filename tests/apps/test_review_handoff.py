@@ -3284,3 +3284,67 @@ def test_prepare_one_inbox_zip_report_without_reupload_and_retire_confirmation(m
     with pytest.raises(DeferredExportUnavailable):
         read()
     assert all(store.load(k) == s for k, s in states.items())
+
+
+def test_prepare_unbound_xml_from_inbox_requires_an_independent_source(monkeypatch):
+    from scopeproof_core.reviews.ci_continuation import load_ci_continuation
+    from tests.apps.test_ci_preparation import _CONFIRM, _by_label, _source_preview
+    from tests.storage.test_ci_queue import inbox_candidate
+
+    states, files, payload = inbox_candidate()
+    store = JsonReviewStore(default_local_review_directory())
+    for state in states.values():
+        store.save(state)
+    downloads = _capture_downloads(monkeypatch, "Download CI comparison file")
+    app = load_details(new_app())
+    _check_attempts(app, files)
+    upload = _by_label(app.file_uploader, "Search one ZIP across reviews")
+    upload.set_value(("mixed.zip", payload, "application/zip")).run()
+    choice = _by_label(app.selectbox, "JUnit report to check")
+    assert choice.value is None and len(choice.options) == 1
+    choice.set_value(2).run()
+    _by_label(app.button, "Provide source for selected JUnit").click().run()
+    assert not app.exception and app.session_state["reopened_review_id"] == "first"
+    selected = app.session_state["handoff_inspection"].recovery
+    assert selected.lead is None and selected.member == 2
+    assert not _by_label(app.text_input, "New rerun tested commit").value
+    assert not _by_label(app.text_input, "New rerun run ID").value
+    assert not any(u.label == "New rerun results" for u in app.file_uploader)
+    assert not downloads and not any(c.label.startswith(_CONFIRM) for c in app.checkbox)
+    _by_label(app.checkbox, "Use GitHub job summary for new rerun").check().run()
+    review = states["first"].review
+    summary = (
+        f"PR head tested · {review.head_sha}\n"
+        f"Attempt · https://github.com/{review.repository}/actions/runs/77/attempts/2\n"
+        f"ZIP SHA-256 · {selected.archive_sha256}\nArtifact ID · 81\n"
+        f"JUnit XML SHA-256 · {selected.report_sha256}"
+    )
+
+    def paste(text):
+        _by_label(app.text_area, "New rerun job summary").set_value(text).run()
+        assert not app.exception
+
+    for wrong in (selected.report_sha256, review.head_sha, selected.archive_sha256):
+        paste(summary.replace(wrong, "0" * len(wrong)))
+        assert app.error and not any(c.label.startswith(_CONFIRM) for c in app.checkbox)
+    paste(summary)
+    row = _source_preview(app).loc["77/attempts/2"]
+    assert row["Job summary XML"] == "Original XML matches"
+    assert row["Report SHA-256"] == selected.report_sha256
+    assert not downloads and not _by_label(app.checkbox, _CONFIRM).value
+    _by_label(app.checkbox, _CONFIRM).check().run()
+    read = downloads[-1]
+    comparison = load_ci_continuation(states["first"].bundle, read().encode())
+    assert comparison.previous_payload == files["first"]
+    assert [r.run_id for r in comparison.current_manifest.runs] == ["initial", "77/attempts/2"]
+    paste(summary.replace(selected.report_sha256, "f" * 64))
+    with pytest.raises(DeferredExportUnavailable):
+        read()
+    _by_label(app.checkbox, "Prepare opaque IDs for new rerun").check().run()
+    assert not app.exception
+    receipt, = [json.loads(c.value) for c in app.code if '"original_xml_sha256"' in c.value]
+    assert receipt["original_xml_sha256"] == selected.report_sha256
+    assert receipt["archive_sha256"] == selected.archive_sha256
+    assert receipt["opaque_ids"] and receipt["report_sha256"] != selected.report_sha256
+    assert not any(c.label.startswith(_CONFIRM) and c.value for c in app.checkbox)
+    assert all(store.load(k) == s for k, s in states.items())

@@ -402,7 +402,15 @@ A missing attempt goes into the gap, a parallel job beside its siblings
 and a later rerun after the saved reports. Confirm the comparison explicitly
 or turn off recovery to return to the original inputs. When extending the
 current input would drop earlier results or links, only inspection is
-available. Supply unbound JUnit through the normal source confirmation form.
+available.
+
+For a matching JUnit report, choose **JUnit report to check** and **Provide
+source for selected JUnit**. The workbench retains only the selected XML
+from the ZIP for this session. No test name establishes the job, attempt
+or commit. Check the original checkout and enter the source or paste its
+job summary. If you prepare opaque IDs, the local receipt keeps the original
+ZIP and XML fingerprints separate from the prepared report fingerprint.
+Check the resulting mappings before confirming.
 
 When two PRs or commits cite the same Actions job or source link, compare
 their report rows in **Check new CI across reviews** or the shared issue

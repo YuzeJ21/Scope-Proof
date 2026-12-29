@@ -442,15 +442,17 @@ def render_manifest_rerun(
         return view
     gaps = attempt_history_gaps(saved, bundle.review.head_sha)
     baseline_notices = st.container()
-    if inbox_report:
-        if inbox_baseline is None or inbox_report.baseline_sha256 != digest:
-            st.error("Reopen this report with the original inbox files.")
-            return None
+    if inbox_report and (inbox_baseline is None or inbox_report.baseline_sha256 != digest):
+        st.error("Reopen this report with the original inbox files.")
+        return None
+    if inbox_report and inbox_report.lead:
         lead = inbox_report.lead
         fill_gap = lead.kind == "Missing attempt"
         parallel = (lead.run, lead.attempt) if lead.kind == "Parallel job" else None
         st.text(f"Selected ZIP member {lead.member} · {lead.label()}")
     else:
+        if inbox_report:
+            st.text(f"Selected ZIP member {inbox_report.member} · Unverified JUnit")
         fill_gap = bool(gaps) and st.checkbox(
             "Fill a missing attempt in this manifest", key=key + "_fill",
         )

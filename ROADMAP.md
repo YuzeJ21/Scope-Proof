@@ -122,8 +122,10 @@ Inspect the supplied CI across reviews and plan eligible follow-ups with
 the original file fingerprints. Search one ZIP against both current and
 earlier links before issuing worksheets. Inspect conflicting leads even
 for accepted checks with no pending CI follow-up. Carry one selected
-Actions report into the existing comparison preview without uploading
-the ZIP again. Recheck provenance and require explicit confirmation. Flag opposite results for the same test
+Actions report or a selected JUnit file into the existing comparison
+preview without uploading the ZIP again. Keep JUnit source fields blank
+until the reviewer supplies the job context. Recheck provenance and
+require explicit confirmation. Flag opposite results for the same test
 and job in separate reviews of one build, even across confirmed revisions.
 Keep those disagreements separate from conflicts across PRs or commits.
 Open the assignment ZIP offline, inspect

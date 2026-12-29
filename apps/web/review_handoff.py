@@ -978,18 +978,31 @@ def _inspect_queue_zip(
         lead.member: f"Member {lead.member} · {lead.label()}" for lead in review.recovery
         if lead.member in check.current.members
     }
-    if eligible:
+    unbound = {
+        n: f"Member {n} · Unverified JUnit" for n in review.unbound_junit
+        if n in check.current.members
+    }
+    for junit, members in ((False, eligible), (True, unbound)):
+        if not members:
+            continue
+        if junit:
+            st.caption(
+                "A JUnit match does not identify its build. Supply the tested commit and job "
+                "before confirming. Only the selected XML enters this session."
+            )
+        selector = f"{token}_{index}_{junit}"
         chosen = st.selectbox(
-            "Report to prepare from this ZIP", list(eligible), index=None,
-            format_func=eligible.__getitem__, key=f"queue_member_{token}_{index}",
+            "JUnit report to check" if junit else "Report to prepare from this ZIP",
+            list(members), index=None, format_func=members.__getitem__,
+            key=f"queue_member_{selector}",
         )
         if st.button(
-            "Prepare selected ZIP report", key=f"prepare_member_{token}_{index}_{chosen}",
-            disabled=chosen is None,
+            "Provide source for selected JUnit" if junit else "Prepare selected ZIP report",
+            key=f"prepare_member_{selector}_{chosen}", disabled=chosen is None,
             help="Keep just this report in the session. Review its source and mappings next.",
         ) and chosen is not None:
             try:
-                recovery = queue.choose_member(rid, cid, chosen, archive, payload)
+                recovery = queue.choose_member(rid, cid, chosen, archive, payload, junit=junit)
                 inspection = CIInspection.from_queue(
                     queue, rid, reviewer, cid, files[rid],
                     lookup_id=f"{archive.digest}_{chosen}",

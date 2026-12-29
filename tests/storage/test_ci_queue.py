@@ -434,3 +434,23 @@ def test_inbox_recovery_selects_only_one_eligible_manifest_from_the_searched_zip
     guarded = ci_queue(states, {"first": [old, files["first"]]}, archive=archive)
     assert not guarded.candidate.reviews[0].recovery
     assert guarded.candidate.reviews[0].scan.checks[0].current.opposes_original == (1,)
+
+
+def test_explicit_junit_choice_is_never_an_actions_recovery_lead():
+    from scopeproof_core.storage.ci_queue import ci_queue
+    from scopeproof_core.verification.report_candidates import ReportArchive
+
+    states, files, payload = inbox_candidate()
+    archive = ReportArchive.read(payload)
+    queue = ci_queue(states, {k: [f] for k, f in files.items()}, archive=archive)
+    for rid in files:
+        selected = queue.choose_member(rid, "AC-01", 2, archive, payload, junit=True)
+        assert not selected.lead and selected.member == 2
+        assert selected.payload.startswith(b"<testsuite")
+        assert b"private-rerun" not in selected.payload
+        assert "private" not in selected.model_dump_json() + repr(selected)
+        with pytest.raises(ValueError):
+            queue.choose_member(rid, "AC-01", 2, archive, payload)
+    for n in (1, 3, 4, 5):
+        with pytest.raises(ValueError):
+            queue.choose_member("first", "AC-01", n, archive, payload, junit=True)

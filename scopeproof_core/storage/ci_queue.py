@@ -82,7 +82,8 @@ class MemberRecovery(RecoveryLead):
 class SelectedRecovery(_Entry):
     """Only the requested report can enter preparation. Never serialize uploaded bytes."""
 
-    lead: MemberRecovery
+    member: int = Field(ge=1, le=32)
+    lead: MemberRecovery | None
     baseline_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     archive_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     archive_size: int = Field(gt=0, le=MAX_CI_ARTIFACT_BYTES)
@@ -94,6 +95,7 @@ class ReviewSearch(_Entry):
     review_id: LocalReviewId
     scan: ReportScan
     recovery: tuple[MemberRecovery, ...] = Field(max_length=32)
+    unbound_junit: tuple[int, ...] = Field(default=(), max_length=32, exclude_if=lambda v: not v)
 
     def notice(self, check: CheckHits) -> str:
         """A positional reminder only. Never carry the ZIP or candidate identities forward."""
@@ -149,6 +151,7 @@ class CIQueue(_Entry):
 
     def choose_member(
         self, rid: str, cid: str, member: int, archive: ReportArchive, payload: bytes,
+        *, junit: bool = False,
     ) -> SelectedRecovery:
         error = "Choose a current recovery lead from this review and its original ZIP."
         if (
@@ -165,13 +168,17 @@ class CIQueue(_Entry):
             raise ValueError(error)
         lead = next((item for item in match.recovery if item.member == member), None)
         name, parsed = archive.parsed[member - 1]
-        if not lead or not parsed or parsed.format != "manifest":
+        if junit:
+            if lead or member not in match.unbound_junit or not parsed or parsed.format != "junit":
+                raise ValueError(error)
+        elif not lead or not parsed or parsed.format != "manifest":
             raise ValueError(error)
         raw = read_ci_artifact_member(payload, name)
         if sha256(raw).hexdigest() != parsed.artifact_sha256:
             raise ValueError(error)
         return SelectedRecovery(
-            lead=lead, baseline_sha256=review.inputs[-1], archive_sha256=archive.digest,
+            member=member, lead=lead, baseline_sha256=review.inputs[-1],
+            archive_sha256=archive.digest,
             archive_size=len(payload), report_sha256=parsed.artifact_sha256, payload=raw,
         )
 
@@ -341,6 +348,11 @@ def _search_archive(inspections: Sequence[_Inspection], archive: ReportArchive) 
             review_id=inspection.review.review_id, scan=scan.model_copy(update={"details": {}}),
             recovery=tuple(
                 MemberRecovery(member=n, **lead.model_dump()) for n, lead in leads.items()
+            ),
+            unbound_junit=tuple(
+                row.member for row in scan.members
+                if inspection.can_extend and row.context == "Unverified JUnit"
+                and row.member in members
             ),
         ))
     return QueueArchive(
