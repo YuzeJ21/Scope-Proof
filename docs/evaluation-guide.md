@@ -345,6 +345,21 @@ Replace that option with `--scenario TARGET AC-01.1 MENU_SHA256` for each
 chosen guide. Keep those arguments when exporting the new plan with
 `--sheet-zip`. Changes to another worksheet also require a fresh preview.
 
+When two PRs cite one dated GitHub issue, select their confirmed reviews
+and choose **Compare saved issue requirements across PRs**. Compare saved
+issue dates, source groups and confirmed criteria groups. Different dates
+can have identical text, and a reviewer may have edited criteria locally.
+Pick a wording to see its exact matches, missing matches, required evidence,
+exceptions and outstanding checks. Check rewritten or intentionally split
+scope in the original issue. Each decision stays with its own saved build.
+
+Use **Open issue check** to inspect a specific decision. To take work offline,
+choose a reviewer and the eligible checks for that wording, then preview and
+confirm the private ZIP. It contains one blank worksheet per chosen build.
+A known source conflict pauses worksheet preparation. **Download shared
+issues** covers all issue groups in the selection and omits the wording,
+notes and reviewer names. The CLI produces the same summary offline.
+
 **Check evidence shared across builds** finds matching active JUnit files
 and identical artifact references on current observations. Inspect the
 tested commit for each citation. Multiple uses can refer to one execution.
@@ -372,6 +387,7 @@ decisions or open records on its own. The CLI uses the same explicit IDs.
 scopeproof handoff REVIEW_A REVIEW_B REVIEW_C --trace REVIEW_C AC-01
 scopeproof handoff REVIEW_A REVIEW_B --reassess
 scopeproof handoff REVIEW_A REVIEW_B --shared-evidence
+scopeproof handoff REVIEW_A REVIEW_B --shared-issues
 scopeproof handoff REVIEW_A REVIEW_B > handoff.json
 scopeproof handoff REVIEW_A REVIEW_B --check handoff.json
 ```

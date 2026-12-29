@@ -175,6 +175,7 @@ from scopeproof_core.storage.json_store import JsonReviewStore
 from scopeproof_core.storage.reassessment_queue import decision_queue
 from scopeproof_core.storage.requirement_trace import compare_selected_checks, trace_requirement
 from scopeproof_core.storage.review_handoff import MAX_HANDOFF_BYTES, locked_handoff_sources
+from scopeproof_core.storage.shared_issues import shared_issues
 from scopeproof_core.verification.assignment_progress import assignment_progress, follow_up_plan
 from scopeproof_core.verification.check_ideas import (
     MAX_REPLY_BYTES,
@@ -1520,6 +1521,8 @@ def _handoff(args: argparse.Namespace) -> int:
                 return 0
             plan = plan.with_scenarios(sources, args.reviewer, args.scenario)
             _output_plan(plan, args)
+        elif args.shared_issues:
+            _print_check(shared_issues(packet, sources).export())
         elif args.shared_evidence:
             _print_check(shared_evidence(packet, sources).export())
         elif args.compare_checks:
@@ -2663,6 +2666,10 @@ def _parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--check-public", action="store_true",
         help="Read public PR metadata once for eligible live GitHub reviews in this selection",
+    )
+    mode.add_argument(
+        "--shared-issues", action="store_true",
+        help="Compare confirmed wording and decisions across PRs citing a common saved issue",
     )
     mode.add_argument(
         "--shared-evidence", action="store_true",

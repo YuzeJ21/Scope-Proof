@@ -111,8 +111,11 @@ listed attempts on the affected review and confirm the actual reports.
 Revisit recorded decisions
 after head, base or tracked PR description changes. Keep unavailable
 metadata, untracked issue text and CI separate from this comparison.
-Compare a dated issue with saved requirements across selected PRs citing
-it. Check its closing reference before and after the explicit read. Distinguish
+Compare confirmed wording across distinct PRs citing the same dated issue
+offline. Inspect different decisions and missing matches. Open one check or
+prepare separate blank worksheets without transferring evidence between PRs.
+For a live comparison, check the closing reference before and after the
+explicit issue read. Distinguish
 a newer revision from local edits. Keep the discrepancy visible after a PR
 reload until a fresh issue comparison and explicit reconfirmation.
 

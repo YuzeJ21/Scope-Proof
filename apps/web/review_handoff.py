@@ -46,6 +46,7 @@ from scopeproof_core.storage.review_handoff import (
     locked_handoff_sources,
     locked_review_handoff,
 )
+from scopeproof_core.storage.shared_issues import SharedIssue, shared_issues
 from scopeproof_core.verification.assignment_progress import (
     AssignmentProgress,
     assignment_progress,
@@ -158,7 +159,7 @@ def continue_return_after_decision(
 
 def retire_handoff_download() -> None:
     for name in (
-        "rule_pack_lease", "handoff_differences_lease",
+        "shared_issue_lease", "issue_pack_lease", "rule_pack_lease", "handoff_differences_lease",
         "requirement_trace_lease", "ci_pack_lease", "reuse_lease", "reassessment_pack_lease",
         "replan_pack_lease", "follow_up_pack_lease", "selected_evidence_lease",
         "review_handoff_lease", "overlap_repeat_lease", "sheet_pack_lease", "missing_pack_lease",
@@ -683,6 +684,8 @@ def _offer_sheets(
         lease_key, title, receipt_label = "replan_pack_lease", "replanned", "replanned"
     elif reassessment:
         lease_key, title, receipt_label = "reassessment_pack_lease", "reassessment", "reassessment"
+    elif batch == "shared_issue":
+        lease_key, title, receipt_label = "issue_pack_lease", "shared issue", "shared issue"
     elif batch:
         lease_key, title, receipt_label = "ci_pack_lease", "CI follow-up", "CI follow-up"
     else:
@@ -708,6 +711,141 @@ def _offer_sheets(
         "Open the ZIP with Fill a verification file. Under Returned verification sheets, "
         "choose one return ZIP or the separate JSON files."
     )
+
+
+def _issue_checks(
+    issue: SharedIssue, sources: dict[str, ReviewState], key: str,
+) -> dict[str, tuple[str, str]]:
+    builds = {b.review_id: b for b in issue.builds}
+    if len({b.issue_revision for b in issue.builds}) > 1:
+        st.warning("Saved issue timestamps differ. Check the live issue before relying on them.")
+    if len({b.criteria_group for b in issue.builds}) > 1:
+        st.warning("Confirmed criteria differ. Check for local edits or a split in scope.")
+    st.dataframe([{
+        "PR": f"#{b.pr_number}", "Review": b.review_id, "Saved issue date": b.issue_revision,
+        "Source group": b.source_group, "Criteria group": b.criteria_group,
+        "Revision": b.revision, "Recorded final acceptance": b.recorded_final_acceptance,
+        "Unassigned JUnit warnings": b.unassigned_report_issues, "Cautions": b.has_cautions,
+        "Commit": b.head_sha,
+    } for b in issue.builds], hide_index=True)
+    # Keep the full wording local. It never enters the summary or the widget identity.
+    wording = {
+        (rid, c.criterion_id): c.text for rid in builds for c in sources[rid].bundle.criteria
+    }
+    labels = []
+    for i, rule in enumerate(issue.rules, 1):
+        first = rule.matches[0]
+        text = wording[first.review_id, first.check.criterion_id]
+        label = f"{i} · {text[:90]}"
+        if rule.missing_verbatim:
+            label += f" · Missing exact match in {len(rule.missing_verbatim)}"
+        waiting = sum(m.check.decision is None for m in rule.matches)
+        if waiting:
+            label += f" · {waiting} undecided"
+        if rule.decisions_differ:
+            label += " · Decisions differ"
+        if rule.definitions_differ:
+            label += " · Definitions differ"
+        labels.append(label)
+    index = st.selectbox(
+        "Confirmed wording", range(len(labels)), key=f"issue_rule_{key}",
+        format_func=labels.__getitem__,
+    )
+    rule = issue.rules[index]
+    first = rule.matches[0]
+    st.code(wording[first.review_id, first.check.criterion_id], language=None, wrap_lines=True)
+    if rule.decisions_differ:
+        st.warning("Recorded decisions differ. Review each rationale independently.")
+    if rule.definitions_differ:
+        st.warning("Compare the priority, requirement type and required evidence on each PR.")
+    if len({m.review_id for m in rule.matches}) < len(rule.matches):
+        st.warning("A review uses this wording more than once. Inspect each ID separately.")
+    for rid in rule.missing_verbatim:
+        st.text(f"PR #{builds[rid].pr_number} · {rid} · No verbatim match")
+    choices = {}
+    for match in rule.matches:
+        rid, check = match.review_id, match.check
+        title = f"PR #{builds[rid].pr_number} · {rid} · {check.criterion_id}"
+        choices[title] = rid, check.criterion_id
+        decision = check.decision.value.replace("_", " ") if check.decision else "No decision"
+        st.text(
+            f"{title} · {decision}\n{match.priority.value} · {match.criterion_type.value} · "
+            f"Requires {check.required_level.value}"
+            + "".join(f"\n{reason}" for reason in check.follow_up)
+            + "".join(f"\n{_report(report)}" for report in check.report_issues)
+        )
+    return choices
+
+
+def _shared_issues(
+    store: JsonReviewStore, packet: ReviewHandoff, sources: dict[str, ReviewState],
+    expected: dict[str, str], *, blocked: bool,
+) -> InboxTarget | None:
+    if sum(bool(saved_issue_number(s.review)) for s in sources.values()) < 2 or not st.toggle(
+        "Compare saved issue requirements across PRs", key="inspect_shared_issues",
+    ):
+        return None
+    try:
+        comparison = shared_issues(packet, sources)
+        pin = sha256(comparison.export().encode()).hexdigest()
+    except ValueError as error:
+        st.warning(str(error))
+        return None
+    st.caption(comparison.scope)
+    if not comparison.issues:
+        st.info("Choose confirmed analyses from distinct PRs for the same dated issue.")
+        return None
+    if comparison.excluded:
+        st.caption("Outside the shared issue groups · " + ", ".join(comparison.excluded))
+
+    def render() -> str:
+        try:
+            with locked_handoff_sources(store, tuple(expected), expected=expected) as (p, saved):
+                return shared_issues(p, saved).export() + "\n"
+        except (OSError, ValueError):
+            raise DeferredExportUnavailable(_EXPIRED) from None
+
+    lease = Event()
+    st.session_state["shared_issue_lease"] = lease
+    st.download_button(
+        "Download shared issues", data=_leased_download(render, lease, _EXPIRED),
+        file_name="scopeproof-shared-issues.json", mime="application/json",
+        key=f"issue_summary_{pin}", on_click="ignore",
+        help="All groups and saved IDs. Omits wording, reviewer names and notes.",
+    )
+    issues = {f"{i.repository} #{i.issue_number}": i for i in comparison.issues}
+    title = st.selectbox("Shared issue", list(issues), key=f"issue_choice_{pin}")
+    key = f"{pin}_{title}"
+    choices = _issue_checks(issues[title], sources, key)
+    selection = sha256(repr((key, choices)).encode()).hexdigest()
+    target = st.selectbox(
+        "Issue check to inspect", list(choices), key=f"issue_target_{selection}",
+    )
+    if st.button("Open issue check", key=f"open_issue_{selection}_{target}"):
+        return InboxTarget(*choices[target])
+    if blocked:
+        return None
+    available = {
+        rid: verification_plans(sources[rid].bundle) for rid in {r for r, _ in choices.values()}
+    }
+    eligible = [title for title, (rid, cid) in choices.items() if cid in available[rid]]
+    if not eligible:
+        st.caption("No open checks for this wording in the selected reviews.")
+        return None
+    reviewer = st.text_input("Shared issue worksheet reviewer", key=f"issue_actor_{pin}").strip()
+    if reviewer:
+        picked = st.multiselect(
+            "Open checks for this wording", eligible, key=f"issue_checks_{selection}",
+            help="Choose the checks to verify independently. Each build gets its own blank sheet.",
+        )
+        if picked:
+            try:
+                plan = sheet_plan(sources, reviewer, [choices[t] for t in picked])
+            except ValueError as error:
+                st.warning(str(error))
+                return None
+            _offer_sheets(store, sources, expected, reviewer, plan, batch="shared_issue")
+    return None
 
 
 def _reuse(
@@ -2150,6 +2288,7 @@ def render_handoff(
     request = _trace(store, packet, sources, labels, expected) or request
     guard = source_authority_guard()
     conflicts = {k for k, state in sources.items() if not guard.allows(state)}
+    request = _shared_issues(store, packet, sources, expected, blocked=bool(conflicts)) or request
     routes = None
     if conflicts:
         # Only use the latest check for this exact saved selection. A second check may

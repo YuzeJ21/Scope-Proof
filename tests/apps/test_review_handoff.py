@@ -416,6 +416,67 @@ def test_reassess_same_head_from_queue_without_transferring_acceptance(monkeypat
         download()
 
 
+def test_shared_issue_to_fresh_checks_and_independent_records(monkeypatch, capsys):
+    from scopeproof_core.cli import main
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.storage.test_shared_issues import split_reviews
+
+    summaries = _capture_downloads(monkeypatch, "Download shared issues")
+    archives = _capture_downloads(monkeypatch, "Download shared issue worksheets")
+    store = JsonReviewStore(default_local_review_directory())
+    records = split_reviews()
+    files = [store.save(s) for s in records.values()]
+    original = [p.read_bytes() for p in files]
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(records)).run()
+    assert not summaries and not archives
+    app.toggle(key="inspect_shared_issues").set_value(True).run()
+    assert not app.exception
+    assert any("Recorded decisions differ" in t.value for t in app.warning)
+    assert any("AC-03" in t.value and "No decision" in t.value for t in app.text)
+    args = ["handoff", *records, "--shared-issues", "--storage-dir", str(store.directory)]
+    assert main(args) == 0
+    first = summaries[-1]
+    assert first() == capsys.readouterr().out
+
+    def rule(index):
+        next(s for s in app.selectbox if s.label == "Confirmed wording").set_value(index).run()
+
+    rule(2)
+    assert any("No verbatim match" in t.value and "#2" in t.value for t in app.text)
+    with pytest.raises(DeferredExportUnavailable):
+        first()
+    rule(1)
+    next(t for t in app.text_input if t.label == "Shared issue worksheet reviewer").set_value(
+        "QA",
+    ).run()
+    checks = next(m for m in app.multiselect if m.label == "Open checks for this wording")
+    assert len(checks.options) == 2 and not checks.value
+    checks.set_value(checks.options).run()
+    assert not archives
+    next(c for c in app.checkbox if c.label.startswith("Include the selected")).check().run()
+    assert not app.exception
+    issued = archives[-1]
+    sheets = WorksheetArchive.read(issued(), issued_only=True).sheets
+    assert [(s.context.review_id, [c.criterion_id for c in s.checks]) for s in sheets] == [
+        ("a", ["AC-02"]), ("b", ["AC-01"]),
+    ]
+    target = next(s for s in app.selectbox if s.label == "Issue check to inspect")
+    target.select(next(o for o in target.options if "#2" in o)).run()
+    next(b for b in app.button if b.label == "Open issue check").click().run()
+    assert not app.exception and app.session_state["reopened_review_id"] == "b"
+    assert app.session_state["selected_criterion"] == "AC-01"
+    assert [p.read_bytes() for p in files] == original
+    with pytest.raises(DeferredExportUnavailable):
+        issued()
+    latest = summaries[-1]
+    changed = records["a"]
+    changed.review.tool_version = changed.bundle.review.tool_version = "later"
+    store.save(changed)
+    with pytest.raises(DeferredExportUnavailable):
+        latest()
+
+
 def test_check_shared_issue_and_revisit_only_associated_reviews():
     from unittest.mock import patch
 
@@ -435,6 +496,10 @@ def test_check_shared_issue_and_revisit_only_associated_reviews():
     with patch("apps.web.review_handoff.check_issue_source", side_effect=lambda sources, selected:
                check_issue_source(sources, selected, transport=transport)) as read:
         app.multiselect(key="handoff_ids").set_value(["a", "b", "c"]).run()
+        app.toggle(key="inspect_shared_issues").set_value(True).run()
+        assert not any(t.label == "Shared issue worksheet reviewer" for t in app.text_input)
+        next(s for s in app.selectbox if s.label == "Confirmed wording").set_value(1).run()
+        assert any(t.label == "Shared issue worksheet reviewer" for t in app.text_input)
         app.selectbox(key="issue_origin").select("a").run()
         read.assert_not_called()
         app.button(key="check_issue_source").click().run()
@@ -445,6 +510,7 @@ def test_check_shared_issue_and_revisit_only_associated_reviews():
         assert any("AC-01" in line.value and "verbatim" in line.value for line in app.text)
         guard = app.session_state["source_authority_guard"]
         assert not guard.allows(states[1]) and guard.allows(states[2])
+        assert not any(t.label == "Shared issue worksheet reviewer" for t in app.text_input)
         guard.restore(states[1])
         assert not guard.allows(states[1])
         assert [p.read_bytes() for p in paths] == before
