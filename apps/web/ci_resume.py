@@ -291,6 +291,7 @@ def _append_rerun(
         bundle, key, discover=prepare_download is not None, recover=saved,
         later=not fill_gap and not parallel_to, parallel_to=parallel_to,
     )
+    archives.baseline_sha256 = sha256(baseline).hexdigest()
     if inspected is None:
         archives.recovery_target = parallel_to or ("missing" if fill_gap else "later")
     # Retain only matched uploads. A gap fill can shift every subsequent report row,

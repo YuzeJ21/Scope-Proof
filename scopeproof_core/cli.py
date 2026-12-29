@@ -179,6 +179,7 @@ from scopeproof_core.storage.reassessment_queue import decision_queue
 from scopeproof_core.storage.requirement_trace import compare_selected_checks, trace_requirement
 from scopeproof_core.storage.review_handoff import MAX_HANDOFF_BYTES, locked_handoff_sources
 from scopeproof_core.storage.shared_issues import issue_rewrites, shared_issues
+from scopeproof_core.verification.archive_titles import archive_name_request, search_archive_titles
 from scopeproof_core.verification.assignment_progress import (
     PrivateReturn,
     assignment_progress,
@@ -221,6 +222,7 @@ from scopeproof_core.verification.recovery import RecoverySource, recovery_check
 from scopeproof_core.verification.related_checks import related_checks
 from scopeproof_core.verification.repeat_build import baseline_failure
 from scopeproof_core.verification.replan_returns import return_options
+from scopeproof_core.verification.report_candidates import ReportArchive
 from scopeproof_core.verification.rule_pairs import RuleComparison, RuleSearch, SentencePair
 from scopeproof_core.verification.service import build_findings
 from scopeproof_core.verification.session import (
@@ -2192,12 +2194,25 @@ def _prepare_junit_report(args: argparse.Namespace) -> int:
 def _find_junit(args: argparse.Namespace) -> int:
     if not args.reviewer.strip() or not args.importer.strip():
         raise ValueError("Supply the reviewer and importer for this report.")
-    payload = _read_bounded_junit_artifact(Path(args.artifact))
-    parsed = parse_junit_artifact(payload)
-    attempt = parse_ci_attempt(payload)
     actor = json.dumps(("cli", args.reviewer.strip(), args.importer.strip()))
     reply = _read_idea_reply(args.name_reply, None) if args.name_reply is not None else None
     store = JsonReviewStore(Path(args.storage_dir))
+    if args.archive:
+        archive = ReportArchive.read(_read_ci_archive(args))
+        with store.locked_load(args.review_id) as state:
+            if args.name_request:
+                print(archive_name_request(archive, state, args.criterion_id, actor).prompt())
+            else:
+                result = search_archive_titles(
+                    archive, state, args.criterion_id, actor, term=args.term, reply=reply,
+                )
+                print(result.model_dump_json())
+        return 0
+    if args.archive_sha256 is not None:
+        raise ValueError("Use --archive-sha256 only with --archive.")
+    payload = _read_bounded_junit_artifact(Path(args.artifact))
+    parsed = parse_junit_artifact(payload)
+    attempt = parse_ci_attempt(payload)
     with store.locked_load(args.review_id) as state:
         draft = new_junit_mapping_draft(state, payload)
         if args.name_request:
@@ -3253,7 +3268,9 @@ def _parser() -> argparse.ArgumentParser:
         "find-junit", help="Search JUnit titles for a requirement without assigning cases",
     )
     find_junit.add_argument("review_id")
-    find_junit.add_argument("artifact", help="Explicit local JUnit XML file")
+    find_junit.add_argument("artifact", help="Local JUnit XML or report ZIP with --archive")
+    find_junit.add_argument("--archive", action="store_true", help="Search all eligible ZIP titles")
+    find_junit.add_argument("--archive-sha256", help="Require this exact ZIP digest")
     find_junit.add_argument("--criterion-id", required=True)
     find_junit.add_argument("--reviewer", required=True)
     find_junit.add_argument("--importer", required=True)

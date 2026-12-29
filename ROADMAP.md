@@ -211,7 +211,9 @@ Explore an alternate name manually or choose a local assistant suggestion
 anchored to a full confirmed sentence. Compare spellings across loaded
 implementation and test files before inspecting a specific line. Use the
 same name from a JUnit search to inspect loaded source even when no
-unstaged case title matches. Choose a case and confirm its link separately.
+unstaged case title matches. Search all supported JUnit titles in a mixed
+report ZIP before picking a member. Compare matching case positions and
+duplicate reports. Choose a case and confirm its link separately.
 
 Inspect a requirement beside the human decision or with `scopeproof explain`.
 Compare cited sources, linked observations and reported results without

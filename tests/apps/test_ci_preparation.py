@@ -4630,3 +4630,50 @@ def test_choose_rerun_or_parallel_job_from_mixed_zip(guided, monkeypatch, parall
     with pytest.raises(DeferredExportUnavailable):
         download()
     assert record.read_bytes() == before
+
+
+def test_find_renamed_cases_before_choosing_rerun_member(guided):
+    import json
+
+    from scopeproof_core.verification.plan import sentence_spans
+    from tests.importers.test_ci_artifact import archive
+    from tests.reviews.test_junit_lookup import report
+
+    app, record = guided
+    before = record.read_bytes()
+    _by_label(app.checkbox, "Start from a prepared manifest").check().run()
+    source = ci_comparison_inputs()[1]
+    source.runs = source.runs[-1:]
+    saved = source.model_dump_json().encode()
+    _upload(app, "Prepared CI manifest", "saved.json", saved)
+    entries = (("team.xml", report()), ("later.xml", report(1)))
+
+    def attach(files):
+        _upload(app, "New rerun results", "bundle.zip", archive(*files))
+        _by_label(app.toggle, "Search JUnit titles in new rerun ZIP").set_value(True).run()
+        _by_label(app.selectbox, "Search titles for requirement").set_value("AC-01").run()
+        _by_label(app.toggle, "Suggest alternate names locally").set_value(True).run()
+        prompt = next(c.value for c in app.code if "alternative identifiers" in c.value)
+        assert all(t not in prompt for t in ("team.xml", "testIdempotencyKey", "Private"))
+        return json.loads(prompt.splitlines()[-1])
+
+    request = attach(entries)
+    text = request["requirement"]
+    a, b = next(iter(sentence_spans(text)))
+    raw = json.dumps({
+        "context": request["context"],
+        "names": [{"quote": text[a:b].strip(), "term": "idempotency_key"}],
+    })
+    _by_label(app.text_area, "Suggested ZIP search names (JSON)").set_value(raw).run()
+    assert not app.exception
+    assert any("Member 1" in t.value and "Cases 1, 2, 6" in t.value for t in app.text)
+    assert _by_label(app.selectbox, "New rerun report in ZIP").value is None
+    assert not any(c.label.startswith(_CONFIRM) for c in app.checkbox)
+    _by_label(app.button, "Inspect JUnit member 2").click().run()
+    assert _by_label(app.selectbox, "New rerun report in ZIP").value == "later.xml"
+    assert not any(c.value for c in app.checkbox if c.label.startswith(_CONFIRM))
+    assert attach(entries[::-1])["context"] != request["context"]
+    _by_label(app.text_area, "Suggested ZIP search names (JSON)").set_value(raw).run()
+    assert any("current request" in w.value for w in app.warning)
+    assert _by_label(app.selectbox, "New rerun report in ZIP").value is None
+    assert record.read_bytes() == before

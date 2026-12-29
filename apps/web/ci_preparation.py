@@ -38,7 +38,7 @@ from apps.web.ci_source import (
     wording_groups,
 )
 from apps.web.deferred_exports import ExportRenderer, deferred_ci_export
-from apps.web.report_candidates import render_scan
+from apps.web.report_candidates import render_scan, search_member_titles
 from scopeproof_core.github.discovery import AttemptPreview
 from scopeproof_core.importers.ci_artifact import (
     MAX_CI_ARTIFACT_BYTES,
@@ -125,6 +125,7 @@ class ArchiveReview:
     selected_runs: tuple[CIStatusRun, ...] = field(default=(), repr=False)
     multi_report_zips: set[str] = field(default_factory=set)
     search: ReportArchive | None = field(default=None, repr=False)
+    baseline_sha256: str | None = None
 
     def conflicts_with_skip(self, run: CIStatusRun) -> bool:
         """Only a fresh inspection of this exact source can dispute a new execution claim."""
@@ -701,6 +702,26 @@ def _read_report(
                 archives.search, saved, review.head_sha, focus,
                 archives, label, selector, expected,
             )
+        state = st.session_state.get("review_state")
+        if (
+            not lookup and len(archive.members) > 1
+            and any(name.lower().endswith(".xml") for name in archive.members)
+            and state and state.bundle and state.bundle.review == review
+            and (not expected or expected.removeprefix("sha256:") == digest)
+            and st.toggle(
+                f"Search JUnit titles in {label.lower()} ZIP", key=f"{selector}_titles",
+                help="Look for renamed tests without selecting a report or changing its mappings.",
+            )
+        ):
+            if archives.search is None or archives.search.digest != digest:
+                archives.search = ReportArchive.read(payload)
+            choice = search_member_titles(
+                archives.search, state, st.session_state.get("decision_reviewer", "Local reviewer"),
+                selector, archives.baseline_sha256,
+            )
+            if choice is not None:
+                invalidate_note_evidence()
+                st.session_state[selector] = choice
         member = st.selectbox(
             f"{label} report in ZIP", archive.members, index=None,
             placeholder="Choose one report for this attempt",

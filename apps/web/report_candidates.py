@@ -2,7 +2,14 @@
 
 import streamlit as st
 
-from scopeproof_core.verification.report_candidates import ReportCandidates, ReportScan
+from scopeproof_core.schemas.models import ReviewState
+from scopeproof_core.verification.archive_titles import archive_name_request, search_archive_titles
+from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES
+from scopeproof_core.verification.report_candidates import (
+    ReportArchive,
+    ReportCandidates,
+    ReportScan,
+)
 
 
 def render_scan(
@@ -94,3 +101,76 @@ def render_candidates(view: ReportCandidates) -> None:
         "Blank cells mean no exact ID for that outcome. Renamed or pseudonymized tests can "
         "be absent. A JUnit file alone cannot identify a commit or a run."
     )
+
+
+def search_member_titles(
+    archive: ReportArchive, state: ReviewState, reviewer: str, selector: str,
+    baseline_sha256: str | None,
+) -> str | None:
+    """A title match can only fill the ordinary member picker after a separate click."""
+    if not reviewer.strip():
+        st.caption("Enter a reviewer to search case names.")
+        return None
+    wording = {c.criterion_id: c.text for c in state.bundle.criteria}
+    cid = st.selectbox(
+        "Search titles for requirement", list(wording), index=None,
+        format_func=lambda c: f"{c} · {wording[c][:88]}", key=f"{selector}_name_target",
+    )
+    if cid is None:
+        return None
+    key = f"{selector}_names_{cid}"
+    st.text(wording[cid])
+    term = reply = None
+    try:
+        if st.toggle("Suggest alternate names locally", key=f"{key}_suggest"):
+            request = archive_name_request(archive, state, cid, reviewer, baseline_sha256)
+            st.caption(
+                "Inspect the wording before copying it to a trusted offline assistant with tools "
+                "disabled. Skip sensitive content. ScopeProof sends nothing."
+            )
+            st.code(request.prompt(), language=None, wrap_lines=True)
+            reply = st.text_area(
+                "Suggested ZIP search names (JSON)", key=f"{key}_{request.context}",
+                max_chars=MAX_REPLY_BYTES,
+            )
+        else:
+            term = st.text_input(
+                "Search ZIP titles for", max_chars=80, placeholder="idempotency_key",
+                key=f"{key}_term",
+            ).strip()
+        if not reply and not term:
+            return None
+        result = search_archive_titles(
+            archive, state, cid, reviewer, term=term, reply=reply,
+            baseline_sha256=baseline_sha256,
+        )
+    except ValueError as error:
+        st.warning(str(error))
+        return None
+    st.caption(result.guidance)
+    if result.unreadable_members:
+        st.text("Unsupported members · " + ", ".join(map(str, result.unreadable_members)))
+    if not result.searches:
+        st.caption("No suggestions. Try a manual name.")
+    shown = set()
+    for search in result.searches:
+        st.text(search.term + (f" · {search.quote}" if search.quote else ""))
+        if not search.matches:
+            st.caption("No matching supported titles. A missed name does not rule out a test.")
+        for hit in search.matches:
+            name = archive.parsed[hit.member - 1][0]
+            positions = ", ".join(map(str, hit.positions))
+            st.text(
+                f"Member {hit.member} · {name} · Cases {positions}"
+                + (f" · Same bytes as member {hit.same_bytes_as}" if hit.same_bytes_as else "")
+                + (" · Inspect report warnings" if hit.warnings else "")
+            )
+            if hit.member in shown:
+                continue
+            shown.add(hit.member)
+            if st.button(
+                f"Inspect JUnit member {hit.member}", key=f"{key}_inspect_{hit.member}",
+                disabled=st.session_state.get(selector) == name,
+            ):
+                return name
+    return None

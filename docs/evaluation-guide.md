@@ -1270,6 +1270,12 @@ The request contains the confirmed wording and an opaque context code.
 Skip sensitive wording. Changes to the report, review, target or people
 require a new request. Workbench requests also depend on staged mappings.
 
+For a report-only ZIP use `find-junit REVIEW_ID results.zip --archive` with
+the same criterion, reviewer, importer and search options. Optionally supply
+`--archive-sha256 HASH`. The listing preserves member and case positions
+and flags unreadable reports and identical copies. It omits paths, test
+names and outcomes. A missed name cannot rule out a relevant test.
+
 With matching PR source loaded, choose **Search loaded source for a test
 name**. Use the same manual term or inspected suggestion even when there
 are no matching unstaged titles. Compare alternate spellings in implementation
@@ -1927,7 +1933,11 @@ offers later attempts of saved runs, missing attempts or other jobs on
 the selected attempt, according to your recovery choice. Shortcuts require
 a matching one-run JSON report with an explicit Actions citation. Choose
 a member to preview it. Verify the job and checkout before confirming.
-Use the manual picker for JUnit and supply the original source. Reusing
+For renamed tests, choose **Search JUnit titles** before picking a member.
+Select a requirement and enter an alternate name or inspect an optional
+local suggestion. Check every matching report, including duplicates. Choosing
+**Inspect JUnit member** fills the ordinary picker. Verify the original
+source and confirm each mapping separately. Reusing
 the ZIP for additional reports keeps earlier choices in the history check.
 
 **To restore several reports together**, supply the first file and set
