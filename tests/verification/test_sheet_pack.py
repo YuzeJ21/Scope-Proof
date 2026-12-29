@@ -355,3 +355,67 @@ def test_duplicate_wording_leads_keep_decided_checks_separate(tmp_path):
         sheet_plan(records, "QA", [("changed", "AC-02")], reassessments=pairs)
     result = sheet_plan(records, "QA", [("changed", "AC-03")], reassessments=pairs)
     assert result.sheets[0].criteria == ("AC-03",)
+
+
+def paired_plan(store):
+    states = saved_pair(store)
+    records = {s.review.review_id: s for s in states}
+    first, _ = records
+    args = [*plan_args(store, states), "--choose", first, "AC-01"]
+    return records, [*args, "--check-together", first, "AC-01", "AC-03", "order"]
+
+
+def test_paired_assignment_survives_partial_returns_and_keeps_other_pr_separate(tmp_path, capsys):
+    from scopeproof_core.verification.assignment_progress import follow_up_plan
+    from scopeproof_core.verification.sheet_pack import compare_sheet_plan, restore_sheet_plan
+
+    records, args = paired_plan(JsonReviewStore(tmp_path))
+    assert main(args) == 0
+    raw = capsys.readouterr().out.encode()
+    plan = restore_sheet_plan(records, "Private QA", raw)
+    assert b"Private QA" not in raw
+    first, other = plan.sheets
+    assert first.criteria == ("AC-03", "AC-01")
+    pair = first.interaction
+    assert pair.checks == ("AC-01", "AC-03") and pair.focus == "order"
+    assert all(c.interaction == pair for c in first.sheet.checks)
+    assert other.interaction is None and other.sheet.checks[0].interaction is None
+    assert first.sheet.schema_version.endswith("-v3") and other.sheet.schema_version.endswith("-v1")
+    issued = plan.archive(plan.preview_sha256)
+    data = json.loads(filled_sheet(first.sheet.export()))
+    data["checks"].pop()
+    files = [json.dumps(data).encode(), filled_sheet(other.sheet.export())]
+    comparison = compare_sheet_plan(records, "Private QA", raw, files)
+    assert [c.status for c in comparison.checks] == [
+        "Inspect observation", "Missing", "Inspect observation",
+    ]
+    follow_up = follow_up_plan(records, "Private QA", issued, files)
+    for pending in (comparison.missing, follow_up):
+        restored = restore_sheet_plan(records, "Private QA", pending.model_dump_json().encode())
+        member, = restored.sheets
+        assert member.criteria == ("AC-01",) and member.interaction == pair
+        check, = member.sheet.checks
+        assert check == first.sheet.checks[1]
+        assert "AC-03 is outside" in member.sheet.interaction_text(check)
+    with pytest.raises(ValueError):
+        restore_sheet_plan(records, "Private QA", raw.replace(b"Reset to", b"Approved in"))
+
+
+def test_reject_unselected_or_repeated_assignment_pair_and_stale_preview(tmp_path, capsys):
+    records, args = paired_plan(JsonReviewStore(tmp_path))
+    assert main(args) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    first, second = records
+    target = tmp_path / "wrong.zip"
+    for invalid in (
+        [*args[:-4], second, "AC-01", "AC-03", "order"],
+        [*args[:-3], "AC-01", "AC-01", "order"],
+        [*args[:-3], "AC-01", "AC-02", "order"],
+        [*args[:-1], "approve"],
+        [*args, "--check-together", first, "AC-03", "AC-01", "order"],
+        [*args[:-3], "AC-03", "AC-01", "order", "--sheet-zip", receipt["preview_sha256"],
+         "--output", str(target)],
+    ):
+        with pytest.raises(SystemExit):
+            main(invalid)
+        assert not capsys.readouterr().out and not target.exists()

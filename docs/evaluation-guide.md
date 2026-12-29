@@ -349,6 +349,14 @@ evidence level on both sides. Additional matches are optional. Select a
 target ID explicitly to include it in a worksheet. The plan records why
 it was selected and leaves the new observation blank.
 
+For an interaction within one worksheet, turn on **Check requirements
+together**. Choose two of its checks in order, then choose overlap, order
+or exception. In the CLI add `--check-together REVIEW_A AC-02 AC-01 order`
+to the plan. Repeat for another worksheet if needed. Review the question
+before export. If only one member is missing on return, its fresh copy
+keeps the question and identifies the other check as outside the sheet.
+Record observations separately even when the setup is shared.
+
 To add an optional question before downloading a ZIP, select **Consider
 local AI questions** and choose a worksheet. Review its wording before
 copying the request to a local assistant with tools disabled. Inspect each

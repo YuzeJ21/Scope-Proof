@@ -65,6 +65,7 @@ from scopeproof_core.verification.ci_files import (
 )
 from scopeproof_core.verification.decision_brief import decision_brief
 from scopeproof_core.verification.handoff_returns import compare_returns, reconcile_returns
+from scopeproof_core.verification.interaction_guide import QUESTIONS
 from scopeproof_core.verification.plan import verification_plans
 from scopeproof_core.verification.reassessment import compare_for_rechecks, distinct_recheck_target
 from scopeproof_core.verification.replan_returns import return_options
@@ -609,6 +610,43 @@ def _plan_sheets(
     _offer_sheets(store, sources, expected, reviewer, plan)
 
 
+def _worksheet_interactions(
+    sources: dict[str, ReviewState], reviewer: str, plan: SheetPlan, batch: str,
+) -> SheetPlan:
+    eligible = [s for s in plan.sheets if len(s.criteria) >= 2]
+    pin = plan.preview_sha256 + batch
+    if not eligible or not st.toggle("Check requirements together", key=f"together_{pin}"):
+        return plan
+    st.caption(
+        "Choose two checks in the order to investigate. Leave other worksheets empty here. "
+        "Both checks keep separate observations."
+    )
+    selections = []
+    pending = False
+    for row in eligible:
+        rid = row.review_id
+        labels = {c.criterion_id: f"{c.criterion_id} · {c.requirement}" for c in row.sheet.checks}
+        ids = st.multiselect(
+            f"Checks to combine for {rid}", list(row.criteria), format_func=labels.__getitem__,
+            max_selections=2, key=f"pair_ids_{pin}_{rid}",
+        )
+        if len(ids) != 2:
+            pending = pending or bool(ids)
+            continue
+        first, second = ids
+        focus = st.selectbox(
+            f"Interaction for {rid}", list(QUESTIONS), index=None,
+            key=f"pair_focus_{pin}_{rid}_{first}_{second}",
+        )
+        if focus is None:
+            pending = True
+        else:
+            selections.append((rid, first, second, focus))
+    if pending or not selections:
+        raise ValueError("Choose both checks and their focus or turn off the interaction.")
+    return plan.with_interactions(sources, reviewer, selections)
+
+
 def _worksheet_ideas(
     sources: dict[str, ReviewState], reviewer: str, plan: SheetPlan, batch: str,
 ) -> SheetPlan:
@@ -701,6 +739,7 @@ def _offer_sheets(
 ) -> None:
     try:
         if plan.assignment_sha256 is None and plan.rule is None:
+            plan = _worksheet_interactions(sources, reviewer, plan, batch)
             plan = _worksheet_ideas(sources, reviewer, plan, batch)
             plan = _worksheet_scenarios(sources, reviewer, plan, batch)
     except ValueError as error:
@@ -715,6 +754,8 @@ def _offer_sheets(
         )
     for entry in plan.sheets:
         st.caption(entry.filename)
+        if entry.interaction:
+            st.text(entry.interaction.instruction(set(entry.criteria)))
         if entry.reassessment:
             st.text(f"{entry.reassessment.baseline} → {entry.review_id}")
         if entry.from_return:

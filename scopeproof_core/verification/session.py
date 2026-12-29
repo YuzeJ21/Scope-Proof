@@ -515,6 +515,21 @@ def export_session(
     guides: dict[str, tuple[ScenarioGuide, ...]] | None = None,
     interaction: InteractionGuide | None = None,
 ) -> str:
+    if interaction and interaction.checks != tuple(selected):
+        raise ValueError("Choose the same two checks in the reviewed order.")
+    return export_worksheet(
+        bundle, reviewer, selected, planned_ci=planned_ci, extras=extras, guides=guides,
+        interaction=interaction,
+    )
+
+
+def export_worksheet(
+    bundle: ReviewBundle, reviewer: str, selected: Sequence[str], *,
+    planned_ci: tuple[str, ...] = (), extras: dict[str, CheckIdea] | None = None,
+    guides: dict[str, tuple[ScenarioGuide, ...]] | None = None,
+    interaction: InteractionGuide | None = None,
+) -> str:
+    """An assignment can include other checks or reissue a single remaining member."""
     plans = verification_plans(bundle)
     if not 1 <= len(selected) <= MAX_CHECKS or any(cid not in plans for cid in selected):
         raise ValueError(f"Choose 1 to {MAX_CHECKS} open checks from the current review.")
@@ -522,13 +537,16 @@ def export_session(
     guides = guides or {}
     if (extras.keys() | guides.keys()) - set(selected):
         raise ValueError("Choose questions only for the selected requirements.")
-    if interaction and interaction.checks != tuple(selected):
-        raise ValueError("Choose the same two checks in the reviewed order.")
+    members = set(interaction.checks) if interaction else set()
+    if interaction and (
+        members.isdisjoint(selected) or members - {c.criterion_id for c in bundle.criteria}
+    ):
+        raise ValueError("Check the original interaction against these requirements.")
     context = session_context(bundle, reviewer)
     checks = tuple(
         _check(
             bundle, plans[cid], context, planned_ci, extras.get(cid), guides.get(cid, ()),
-            interaction,
+            interaction if cid in members else None,
         ) for cid in selected
     )
     sheet = VerificationSheet(

@@ -1408,6 +1408,11 @@ def _handoff(args: argparse.Namespace) -> int:
         args.from_assignment is None or not args.received or args.resume_unfinished or args.choose
     ):
         raise ValueError("Use --updated-return with --from-assignment and --received separately.")
+    if args.check_together and (
+        not args.plan_checks or args.from_assignment is not None
+        or (args.from_returns and not args.repeat_on)
+    ):
+        raise ValueError("Use --check-together with a new worksheet plan.")
     if args.resume_unfinished and args.from_assignment is None:
         raise ValueError("Use --resume-unfinished with --plan-checks and --from-assignment.")
     if args.from_assignment is not None and (
@@ -1599,6 +1604,7 @@ def _handoff(args: argparse.Namespace) -> int:
                     sources, args.reviewer, choices, manifests=planning_inputs,
                     reassessments=[(a, b) for a, b in args.from_reassessment], origins=origins,
                 )
+            plan = plan.with_interactions(sources, args.reviewer, args.check_together)
             if args.idea_request is not None:
                 _print_check(plan.idea_request(args.idea_request).prompt())
                 return 0
@@ -2931,6 +2937,12 @@ def _parser() -> argparse.ArgumentParser:
     handoff.add_argument(
         "--unfinished-only", action="store_true",
         help="With --repeat-on, propose only matching checks with unfinished observations",
+    )
+    handoff.add_argument(
+        "--check-together", nargs=4, action="append", default=[],
+        metavar=("REVIEW", "FIRST", "SECOND", "FOCUS"),
+        help="Plan an ordered pair of selected checks. Choose overlap, order or exception. "
+             "Repeat for another worksheet.",
     )
     handoff.add_argument(
         "--from-reassessment", nargs=2, action="append", default=[],

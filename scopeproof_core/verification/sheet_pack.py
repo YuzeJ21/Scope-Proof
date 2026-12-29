@@ -27,6 +27,7 @@ from scopeproof_core.storage.json_store import JsonReviewStore
 from scopeproof_core.storage.requirement_trace import EvidencePair, compare_selected_checks
 from scopeproof_core.storage.review_handoff import handoff_from_sources
 from scopeproof_core.verification.check_ideas import CheckIdea, QuestionFocus, scenario_guides
+from scopeproof_core.verification.interaction_guide import QUESTIONS, InteractionGuide
 from scopeproof_core.verification.plan import sentence_spans, verification_plans
 from scopeproof_core.verification.reassessment import RecheckRow, compare_for_rechecks
 from scopeproof_core.verification.recovery import (
@@ -40,7 +41,7 @@ from scopeproof_core.verification.session import (
     MAX_CHECKS,
     ScenarioMenu,
     VerificationSheet,
-    export_session,
+    export_worksheet,
     read_sheet,
 )
 from scopeproof_core.verification.session_ideas import SessionIdeaRequest
@@ -81,6 +82,7 @@ class _Question(_Entry):
 
 
 class _Issued(_Entry):
+    interaction: InteractionGuide | None = Field(default=None, exclude_if=lambda v: v is None)
     scenarios: tuple[Annotated[str, Field(pattern=r"^AC-\d{2,}\.[1-9][0-9]*$")], ...] = Field(
         default=(), max_length=20 * MAX_CHECKS, exclude_if=lambda rows: not rows,
     )
@@ -136,6 +138,31 @@ class SheetPlan(_PlanFields):
     @property
     def preview_sha256(self) -> str:
         return sha256(self.model_dump_json(exclude_computed_fields=True).encode()).hexdigest()
+
+    def with_interactions(
+        self, sources: Mapping[str, ReviewState], reviewer: str,
+        selections: Sequence[tuple[str, str, str, str]],
+    ) -> SheetPlan:
+        """Both checks must be selected on this worksheet. Only reissues may be partial."""
+        if not selections:
+            return self
+        if self.rule or self.assignment_sha256 or any(
+            s.interaction or s.questions or s.scenarios for s in self.sheets
+        ):
+            raise ValueError("Choose interactions on the original blank worksheet plan.")
+        checks = {s.review_id: set(s.criteria) for s in self.sheets}
+        interactions = {}
+        for key, first, second, focus in selections:
+            if (
+                key in interactions or first == second or focus not in QUESTIONS
+                or {first, second} - checks.get(key, set())
+            ):
+                raise ValueError(
+                    "Choose one ordered pair of selected checks per worksheet and a focus "
+                    "of overlap, order or exception."
+                )
+            interactions[key] = InteractionGuide.for_pair((first, second), focus)
+        return self._rebuild(sources, reviewer, {}, {}, interactions=interactions)
 
     def idea_request(self, key: str) -> SessionIdeaRequest:
         if any(row.questions or row.scenarios for row in self.sheets):
@@ -227,7 +254,7 @@ class SheetPlan(_PlanFields):
         originals: Mapping[str, VerificationSheet], assignment_sha256: str,
     ) -> SheetPlan:
         """Recover only positions in locally regenerated wording, then require exact blank rows."""
-        questions, scenarios, expected = {}, {}, {}
+        questions, scenarios, expected, interactions = {}, {}, {}, {}
         for sheet in self.sheets:
             key = sheet.review_id
             previous = originals[key]
@@ -239,6 +266,9 @@ class SheetPlan(_PlanFields):
             if set(selected) != set(sheet.criteria):
                 raise ValueError("Choose only checks from the original worksheet.")
             expected[key] = selected
+            for check in selected.values():
+                if check.interaction:
+                    interactions[key] = check.interaction
             refs = []
             for check in selected.values():
                 if check.extra:
@@ -259,6 +289,7 @@ class SheetPlan(_PlanFields):
             )
         rebuilt = self._rebuild(
             sources, reviewer, questions, scenarios, assignment_sha256=assignment_sha256,
+            interactions=interactions,
         )
         for row in rebuilt.sheets:
             if (
@@ -272,6 +303,7 @@ class SheetPlan(_PlanFields):
         self, sources: Mapping[str, ReviewState], reviewer: str,
         questions: Mapping[str, tuple[_Question, ...]], scenarios: Mapping[str, tuple[str, ...]],
         *, assignment_sha256: str | None = None,
+        interactions: Mapping[str, InteractionGuide] | None = None,
     ) -> SheetPlan:
         if (
             set(sources) != {r.review_id for r in self.reviews}
@@ -285,6 +317,9 @@ class SheetPlan(_PlanFields):
             [(s.review_id, cid) for s in self.sheets for cid in s.criteria],
             {s.review_id: s.planned_ci for s in self.sheets},
             questions=questions, scenarios=scenarios, assignment_sha256=assignment_sha256,
+            interactions=interactions if interactions is not None else {
+                s.review_id: s.interaction for s in self.sheets if s.interaction
+            },
             reassessments=[(s.reassessment.baseline, s.review_id)
                            for s in self.sheets if s.reassessment],
             recoveries={s.review_id: s.recovery for s in self.sheets if s.recovery},
@@ -455,6 +490,7 @@ def _assemble(
     reassessments: Sequence[tuple[str, str]] = (),
     questions: Mapping[str, tuple[_Question, ...]] | None = None,
     scenarios: Mapping[str, tuple[str, ...]] | None = None,
+    interactions: Mapping[str, InteractionGuide] | None = None,
     assignment_sha256: str | None = None,
     recoveries: Mapping[str, RecoveryChecklist] | None = None,
     origins: Mapping[str, ReturnOrigin] | None = None,
@@ -511,8 +547,10 @@ def _assemble(
         if ids != [cid for cid in selected[key] if cid in ids]:
             raise ValueError("Select each question once in the original worksheet order.")
         extras = {r.criterion_id: r.resolve(plans[r.criterion_id].requirement) for r in refs}
-        raw = export_session(
+        interaction = (interactions or {}).get(key)
+        raw = export_worksheet(
             state.bundle, reviewer, selected[key], planned_ci=planned_ci, extras=extras,
+            interaction=interaction,
         ).encode()
         sheet = read_sheet(raw)
         cases = (scenarios or {}).get(key, ())
@@ -521,9 +559,9 @@ def _assemble(
             guides = menu.select(menu.preview_sha256, cases)
             if cases != tuple(o.key for o in menu.options if o.key in cases):
                 raise ValueError("Keep the original scenario order for this worksheet.")
-            raw = export_session(
+            raw = export_worksheet(
                 state.bundle, reviewer, selected[key], planned_ci=planned_ci,
-                extras=extras, guides=guides,
+                extras=extras, guides=guides, interaction=interaction,
             ).encode()
             sheet = read_sheet(raw)
         checklist = (recoveries or {}).get(key)
@@ -539,7 +577,7 @@ def _assemble(
         sheets.append(_Worksheet(
             review_id=key, criteria=tuple(selected[key]), sha256=digest, sheet=sheet,
             planned_ci=planned_ci, recovery=checklist, reassessment=reassessment, questions=refs,
-            from_return=(origins or {}).get(key), scenarios=cases,
+            from_return=(origins or {}).get(key), scenarios=cases, interaction=interaction,
             filename=f"checks-{index:02d}-pr-{sheet.context.pr_number}-{digest[:12]}.json",
         ))
     return SheetPlan(
@@ -601,6 +639,7 @@ def restore_sheet_plan(
                 assignment_sha256=receipt.assignment_sha256,
                 questions={s.review_id: s.questions for s in receipt.sheets},
                 scenarios={s.review_id: s.scenarios for s in receipt.sheets},
+                interactions={s.review_id: s.interaction for s in receipt.sheets if s.interaction},
                 origins={s.review_id: s.from_return for s in receipt.sheets if s.from_return},
                 reassessments=[(s.reassessment.baseline, s.review_id)
                                for s in receipt.sheets if s.reassessment],
@@ -679,6 +718,10 @@ def compare_sheet_plan(
             {r.review_id: sources[r.review_id] for r in plan.reviews}, reviewer, missing,
             {row.review_id: row.planned_ci for row in plan.sheets},
             assignment_sha256=plan.assignment_sha256,
+            interactions={
+                s.review_id: s.interaction for s in plan.sheets if s.interaction
+                and any((s.review_id, cid) in missing for cid in s.interaction.checks)
+            },
             origins={
                 s.review_id: s.from_return for s in plan.sheets
                 if s.from_return and any(key == s.review_id for key, _ in missing)

@@ -2162,3 +2162,42 @@ def test_find_and_assign_moved_requirement_without_inheriting_decision(monkeypat
     next(b for b in app.button if b.label == "Inspect matching wording").click().run()
     assert not app.exception and app.session_state["reopened_review_id"] == "changed"
     assert all(store.load(k) == state for k, state in records.items())
+
+
+def test_batch_interaction_order_matches_cli_and_expires_when_reversed(
+    monkeypatch, tmp_path, capsys,
+):
+    from scopeproof_core.cli import main
+    from tests.verification.test_sheet_pack import paired_plan
+
+    store = JsonReviewStore(default_local_review_directory())
+    records, args = paired_plan(store)
+    key, _ = records
+    downloads = _capture_downloads(monkeypatch, "Download blank worksheets")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(records)).run()
+    app.toggle(key="plan_sheets").set_value(True).run()
+    app.text_input(key="pack_reviewer").set_value("Private QA").run()
+    for i, ids in enumerate((["AC-03", "AC-01"], ["AC-01"])):
+        picks = [m for m in app.multiselect if m.label.startswith("Checks for worksheet")]
+        picks[i].set_value(ids).run()
+    next(t for t in app.toggle if t.label == "Check requirements together").set_value(True).run()
+    select = next(m for m in app.multiselect if m.label == f"Checks to combine for {key}")
+    select.set_value(["AC-01", "AC-03"]).run()
+    assert not any(c.label.startswith("Include the selected wording") for c in app.checkbox)
+    next(s for s in app.selectbox if s.label == f"Interaction for {key}").set_value("order").run()
+    assert any("Check AC-01 then AC-03" in t.value for t in app.text)
+    consent = next(c for c in app.checkbox if c.label.startswith("Include the selected wording"))
+    consent.check().run()
+    assert not app.exception
+    assert main(args) == 0
+    pin = json.loads(capsys.readouterr().out)["preview_sha256"]
+    path = tmp_path / "paired.zip"
+    assert main([*args, "--sheet-zip", pin, "--output", str(path)]) == 0
+    exported = downloads[-1]
+    assert exported() == path.read_bytes()
+    app.multiselect(key=select.key).set_value(["AC-03", "AC-01"]).run()
+    assert not app.exception
+    with pytest.raises(DeferredExportUnavailable):
+        exported()
+    assert all(store.load(k) == s for k, s in records.items())
