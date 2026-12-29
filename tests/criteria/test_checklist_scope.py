@@ -54,3 +54,55 @@ def test_preview_uses_only_visible_lines_and_explicit_source_bound_choices(tmp_p
         ("AC-03", "L9", "Never include secret rows."),
     ]
     assert not json.loads(capsys.readouterr().out)["confirmed"]
+
+
+PR_LIST = (
+    "Fixes #12\n## Acceptance Criteria\n- Export up to 100 records.\n- [x] Escape fields.\n"
+    "- Show status.\n- Show status.\n## Exclusions\nNever include secret rows.\n"
+    "<!-- Retain audit events. -->\n"
+)
+ISSUE_LIST = (
+    "## Acceptance Criteria\n- [ ] Escape fields.\n- Export up to 10 records.\n"
+    "- Never include secret rows.\n- Retain audit events.\n- Show status.\n"
+    "- ~~Drop all fields.~~\n## Notes\nPrivate unrelated note\n"
+)
+
+
+def test_two_source_preview_never_merges_rewrites_or_hidden_examples(tmp_path, capsys):
+    left, right = tmp_path / "pr.md", tmp_path / "issue.md"
+    left.write_text(PR_LIST)
+    right.write_text(ISSUE_LIST)
+    args = ["preview-checklist", "--requirements", str(left), "--compare-source", str(right)]
+    assert main(args) == 0
+    text = capsys.readouterr().out
+    assert "Private unrelated" not in text
+    comparison = json.loads(text)
+    assert comparison["first_sha256"] == sha256(left.read_bytes()).hexdigest()
+    assert comparison["second_sha256"] == sha256(right.read_bytes()).hexdigest()
+    assert not comparison["confirmed"]
+    rows = {row["wording"]: row for row in comparison["rows"]}
+    shared = rows["Escape fields."]
+    assert shared["first"] == [4] and shared["second"] == [2]
+    assert shared["status"] == "Same wording"
+    assert rows["Show status."]["status"] == "Repeated wording"
+    assert rows["~~Drop all fields.~~"]["status"] == "Check crossed-out wording"
+    assert rows["Export up to 10 records."]["related_first"] == [3]
+    assert rows["Export up to 100 records."]["related_second"] == [3]
+    assert rows["Never include secret rows."]["outside_first"] == [8]
+    assert not rows["Retain audit events."]["outside_first"]
+    assert rows["Never include secret rows."]["status"] == "Second list only"
+    assert main(["prepare-criteria", "--requirements", str(left), "--checklist-sha256",
+                 comparison["first_sha256"], "--include-line", "8",
+                 "--output", str(tmp_path / "draft")]) == 0
+    result = NormalizedCriteriaDocument.model_validate_json((tmp_path / "draft").read_bytes())
+    criteria = result.criteria_for_source(PR_LIST)
+    assert criteria[-1].source_span == "L8" and criteria[-1].text == "Never include secret rows."
+    assert not json.loads(capsys.readouterr().out)["confirmed"]
+    for invalid in (["--consider-line", "8"], ["--against", "AC-01"], ["--compare-lines"]):
+        with pytest.raises(SystemExit):
+            main([*args, *invalid])
+        assert not capsys.readouterr().out
+    right.write_text("## Acceptance Criteria\n- One item\nUnsupported continuation")
+    with pytest.raises(SystemExit):
+        main(args)
+    assert not capsys.readouterr().out

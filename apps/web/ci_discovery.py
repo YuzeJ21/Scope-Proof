@@ -24,6 +24,7 @@ from scopeproof_core.criteria.checklist import (
 )
 from scopeproof_core.criteria.confirmation import pr_description_changed, pr_description_revision
 from scopeproof_core.criteria.reconciliation import ChecklistReconciliation, reconcile_previews
+from scopeproof_core.criteria.scope_questions import compare_sources
 from scopeproof_core.github.client import GitHubIngestionError, PrivateOrInaccessibleRepository
 from scopeproof_core.github.discovery import (
     AttemptPreview,
@@ -321,6 +322,7 @@ def render_linked_requirements(snapshot: PullRequestSnapshot) -> DescriptionDraf
                 staged.pending_issue = None
         if not issue.body or not issue.body.strip():
             return
+        _compare_issue_scope(snapshot, description, identity)
         if _has_draft():
             st.caption("Existing draft preserved. Copy relevant lines into your requirements.")
         elif st.button(
@@ -328,6 +330,74 @@ def render_linked_requirements(snapshot: PullRequestSnapshot) -> DescriptionDraf
             key=f"draft_issue_{identity}_{description.issue_preview_sha256}",
         ):
             stage_description(description)
+            st.rerun()
+
+
+def _compare_issue_scope(
+    snapshot: PullRequestSnapshot, issue: DescriptionDraft, identity: str,
+) -> None:
+    uri = public_pr_reference(snapshot)
+    if not uri or not snapshot.description.strip():
+        return
+    try:
+        first = preview_checklist(snapshot.description)
+        second = preview_checklist(issue.body)
+        comparison = compare_sources(first, second)
+    except ValueError:
+        if has_acceptance_heading(snapshot.description) and has_acceptance_heading(issue.body):
+            st.caption(
+                "Check both descriptions manually. A complete list could not be read from "
+                "each Acceptance Criteria section."
+            )
+        return
+
+    def lines(numbers: tuple[int, ...]) -> str:
+        return ", ".join(f"L{n}" for n in numbers) or "—"
+
+    st.markdown("**Compare the PR and issue checklists**")
+    st.caption(comparison.guidance)
+    if comparison.surrounding_incomplete:
+        st.warning("Some surrounding lines exceed preview limits. Inspect both original sources.")
+    labels = {"First list only": "PR list only", "Second list only": "Issue list only"}
+    st.dataframe([{
+        "Comparison": labels.get(row.status, row.status),
+        "Checklist wording": row.wording,
+        "PR list": lines(row.first),
+        "Issue list": lines(row.second),
+        "Outside PR list": lines(row.outside_first),
+        "Outside issue list": lines(row.outside_second),
+        "Related PR lines": lines(row.related_first),
+        "Related issue lines": lines(row.related_second),
+    } for row in comparison.rows], hide_index=True)
+    if _has_draft():
+        return
+    pr = DescriptionDraft(
+        uri=uri, revision=pr_description_revision(snapshot.description), body=snapshot.description,
+    )
+    for label, source, preview, matches in (
+        ("PR description", pr, first, [r.outside_first for r in comparison.rows]),
+        ("issue description", issue, second, [r.outside_second for r in comparison.rows]),
+    ):
+        # Repeated occurrences may refer to different sections. Leave these to manual review.
+        eligible = {group[0] for group in matches if len(group) == 1}
+        if not eligible or len(preview.listed) == 100:
+            continue
+        options = {line.number: line.label() for line in preview.other_lines
+                   if line.number in eligible}
+        key = f"{identity}_{issue.issue_preview_sha256}_{label}"
+        picked = st.multiselect(
+            f"Matching lines in the {label}", list(options), format_func=options.__getitem__,
+            max_selections=100 - len(preview.listed), key=f"compare_lines_{key}",
+            help="Select only lines that apply. Their wording appears on the other checklist.",
+        )
+        if picked and st.button(
+            f"Stage {label} with selected lines", key=f"stage_matching_{key}_{sorted(picked)}",
+            help="Keep this source and its actual line numbers. Review before preparation.",
+        ):
+            preview.prepare(source_text_sha256(source.body), picked)
+            stage_description(source)
+            st.session_state["checklist_mode"] = True
+            st.session_state[f"ticket_lines_{preview.source_text_sha256}"] = sorted(picked)
             st.rerun()
 
 

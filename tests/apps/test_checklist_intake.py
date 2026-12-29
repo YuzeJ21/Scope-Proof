@@ -330,3 +330,55 @@ def test_multi_item_reply_keeps_local_questions_and_one_action_per_source_line()
     assert not app.exception and not app.session_state["criteria_confirmed"]
     assert [c.source_span for c in app.session_state["criteria"]] == ["L7", "L8", "L10"]
     assert app.button(key="run_analysis").disabled
+
+
+def test_recover_an_issue_requirement_from_the_pr_without_mixing_source_anchors():
+    from scopeproof_core.criteria.confirmation import pr_description_revision
+    from tests.criteria.test_checklist_scope import ISSUE_LIST, PR_LIST
+    from tests.github.test_actions_discovery import PR, api
+
+    snapshot = public_snapshot().model_copy(update={"description": PR_LIST})
+    pull = "/pulls/44", {**PR, "body": PR_LIST}
+    issue = fetch_linked_issue(
+        snapshot, 12, transport=api(pull, ("/issues/12", {**ISSUE, "body": ISSUE_LIST}), pull),
+    )
+    changed = issue.model_copy(update={"updated_at": "2026-11-30T12:00:00Z"})
+    app = new_app()
+    app.session_state["snapshot"] = snapshot
+    app.run()
+
+    def read():
+        next(b for b in app.button if b.label == "Read public issue").click().run()
+        assert not app.exception
+
+    def picker():
+        return next(m for m in app.multiselect if m.label == "Matching lines in the PR description")
+
+    with patch("apps.web.ci_discovery.fetch_linked_issue", side_effect=[issue, changed]) as fetch:
+        assert not any("PR list" in d.value for d in app.dataframe)
+        read()
+        table, = [d.value for d in app.dataframe if "PR list" in d.value]
+        assert "Never include secret rows." in set(table["Checklist wording"])
+        assert "Issue list only" in set(table["Comparison"])
+        assert len(picker().options) == 1 and not picker().value
+        picker().set_value([8]).run()
+        read()
+        assert not picker().value and not app.session_state["criteria"]
+        picker().set_value([8]).run()
+        next(b for b in app.button if b.label == "Stage PR description with selected lines").click()
+        app.run()
+        assert not app.exception and fetch.call_count == 2
+        assert app.text_area(key="requirements_input").value == PR_LIST
+        extra, = [m for m in app.multiselect if m.label == "Include other source lines"]
+        assert extra.value == [8]
+        assert not app.session_state["criteria_confirmed"]
+        assert app.button(key="run_analysis").disabled
+        next(b for b in app.button if b.label == "Prepare listed criteria").click().run()
+        assert app.session_state["criteria"][-1].source_span == "L8"
+        assert app.session_state["source_text"] == PR_LIST
+        assert app.text_input(key="criteria_source_reference").value.endswith("/pull/44")
+        revision = app.text_input(key="criteria_source_revision").value
+        assert revision == pr_description_revision(PR_LIST)
+        assert not any(b.label.startswith("Stage PR description") for b in app.button)
+        assert not app.session_state["criteria_confirmed"]
+        assert app.button(key="run_analysis").disabled

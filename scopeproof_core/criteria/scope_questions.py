@@ -247,3 +247,88 @@ def compare_lines(
         source_text_sha256=preview.source_text_sha256, questions=questions, line_review=review,
         basis="wording" if reply is None else "assistant",
     )
+
+
+_LineNumber = Annotated[int, Field(gt=0)]
+
+
+class SourceWording(BaseModel):
+    model_config = _CONFIG
+    wording: str = Field(min_length=1)
+    status: Literal[
+        "Same wording", "First list only", "Second list only", "Repeated wording",
+        "Check crossed-out wording",
+    ]
+    first: tuple[_LineNumber, ...] = Field(max_length=100)
+    second: tuple[_LineNumber, ...] = Field(max_length=100)
+    outside_first: tuple[_LineNumber, ...] = Field(max_length=200)
+    outside_second: tuple[_LineNumber, ...] = Field(max_length=200)
+    related_first: tuple[_LineNumber, ...] = Field(max_length=3)
+    related_second: tuple[_LineNumber, ...] = Field(max_length=3)
+
+
+class ChecklistSources(BaseModel):
+    model_config = _CONFIG
+    confirmed: Literal[False] = False
+    first_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    second_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    rows: tuple[SourceWording, ...] = Field(min_length=1, max_length=200)
+    surrounding_incomplete: bool
+    guidance: str = (
+        "Line numbers refer to each original source. Outside means the same wording appears "
+        "outside that list. Related lines share words only. Compare limits, exceptions and "
+        "scope in context. Checkbox marks do not establish verification. Choose one source "
+        "for the draft and review unmatched requirements separately."
+    )
+
+
+class _SourceIndex:
+    def __init__(self, preview: ChecklistPreview):
+        self.listed: dict[str, list[int]] = {}
+        self.outside: dict[str, list[int]] = {}
+        self.terms = {}
+        for c in preview.listed:
+            if not c.source_span or not re.fullmatch(r"L[1-9]\d*", c.source_span):
+                raise ValueError("Preview the original checklist to locate its source lines.")
+            self.listed.setdefault(c.text, []).append(int(c.source_span[1:]))
+            if not has_crossed_out_wording(c.text):
+                self.terms[c.text] = {word for word in _words(c.text) if not word.isdecimal()}
+        for line in preview.other_lines:
+            self.outside.setdefault(line.text, []).append(line.number)
+
+    def related(self, words: set[str]) -> tuple[int, ...]:
+        ranked = sorted(
+            (-score, line) for wording, terms in self.terms.items()
+            if (score := len(words & terms)) >= 2 for line in self.listed[wording]
+        )
+        return tuple(line for _, line in ranked[:3])
+
+
+def compare_sources(first: ChecklistPreview, second: ChecklistPreview) -> ChecklistSources:
+    """Two independent sources. Never equate their list IDs or transfer provenance."""
+    a, b = _SourceIndex(first), _SourceIndex(second)
+    rows = []
+    for wording in a.listed | b.listed:
+        left, right = tuple(a.listed.get(wording, ())), tuple(b.listed.get(wording, ()))
+        if has_crossed_out_wording(wording):
+            status = "Check crossed-out wording"
+        elif max(len(left), len(right)) > 1:
+            status = "Repeated wording"
+        elif left and right:
+            status = "Same wording"
+        else:
+            status = "First list only" if left else "Second list only"
+        only_first = status == "First list only"
+        only_second = status == "Second list only"
+        rows.append(SourceWording(
+            wording=wording, status=status, first=left, second=right,
+            outside_first=tuple(a.outside.get(wording, ())) if only_second else (),
+            outside_second=tuple(b.outside.get(wording, ())) if only_first else (),
+            related_first=a.related(b.terms[wording]) if only_second else (),
+            related_second=b.related(a.terms[wording]) if only_first else (),
+        ))
+    return ChecklistSources(
+        first_sha256=first.source_text_sha256, second_sha256=second.source_text_sha256,
+        rows=tuple(rows),
+        surrounding_incomplete=bool(first.beyond_preview or second.beyond_preview),
+    )

@@ -43,7 +43,7 @@ from scopeproof_core.criteria.document import (
     NormalizedCriteriaDocument,
 )
 from scopeproof_core.criteria.reconciliation import preview_reconciliation
-from scopeproof_core.criteria.scope_questions import compare_lines, scope_request
+from scopeproof_core.criteria.scope_questions import compare_lines, compare_sources, scope_request
 from scopeproof_core.criteria.service import parse_criteria
 from scopeproof_core.evals.comparison_runner import run_bundled_comparison_benchmark
 from scopeproof_core.evals.metrics import EvidenceQualityMetrics
@@ -2448,7 +2448,12 @@ def _checklist_text(path: str) -> str:
 
 def _preview_checklist(args: argparse.Namespace) -> int:
     preview = preview_checklist(_checklist_text(args.requirements))
-    if args.idea_request:
+    if args.compare_source is not None:
+        if args.against or args.consider_line:
+            raise ValueError("Choose --compare-source separately from local line questions.")
+        other = preview_checklist(_checklist_text(args.compare_source))
+        _print_check(compare_sources(preview, other).model_dump_json(indent=2))
+    elif args.idea_request:
         _print_check(scope_request(preview, args.against, args.consider_line).prompt())
     elif args.compare_lines or args.idea_reply is not None:
         reply = _read_idea_reply(args.idea_reply, None) if args.idea_reply is not None else None
@@ -3471,6 +3476,10 @@ def _parser() -> argparse.ArgumentParser:
     preview.add_argument("--requirements", required=True)
     comparison = preview.add_mutually_exclusive_group()
     comparison.add_argument("--compare-lines", action="store_true", help="Find possible omissions")
+    comparison.add_argument(
+        "--compare-source", metavar="FILE",
+        help="Compare two checklists with source line numbers before choosing one for a draft.",
+    )
     comparison.add_argument("--idea-request", action="store_true", help="Show a local AI request")
     comparison.add_argument("--idea-reply", metavar="FILE", help="Inspect a local reply or -")
     preview.add_argument(

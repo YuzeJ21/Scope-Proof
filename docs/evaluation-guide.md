@@ -1890,6 +1890,25 @@ Choose the same issue and select **Read public issue** to check its update time
 and state. For closed issues, check the closure reason before staging a draft.
 A completed issue cannot verify this PR. Reopen the preview and read the issue
 again to check for a change in status.
+
+When both descriptions contain a supported checklist, compare their exact
+wording and source lines after reading the issue. A similar line may have
+a different limit or exception. Check repeated and crossed-out wording
+in the originals. If a listed item appears exactly once outside the other
+list, you can select that line before staging the other source. For example,
+**Stage PR description with selected lines** keeps the PR body, its revision
+and its own line numbers. The issue remains a separate reference. Review
+the selected lines in the draft before preparing and confirming criteria.
+
+For two local files, compare them before choosing a draft source.
+
+```sh
+scopeproof preview-checklist --requirements pr.md --compare-source issue.md
+```
+
+Use the selected file’s hash and its own line numbers with `prepare-criteria`.
+The comparison cannot combine two sources or verify any result.
+
 Refreshing the PR alone leaves the recorded issue revision in place. If the
 draft’s issue is among the first five eligible references, the refreshed
 preview starts there. If it is outside that list, check the source separately
