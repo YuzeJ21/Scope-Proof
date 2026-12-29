@@ -1042,6 +1042,7 @@ def _offer_sheets(
     except ValueError as error:
         st.warning(str(error))
         return
+    render_rule_reports(plan, batch)
     reassessment = any(row.reassessment for row in plan.sheets)
     manifests = any(row.planned_ci for row in plan.sheets)
     if manifests:
@@ -1648,7 +1649,6 @@ def _plan_rule(
     except ValueError as error:
         st.warning(str(error))
         return
-    render_rule_reports(plan)
     st.text(f"Blank worksheet · {choices[side]} · Reviewer {reviewer}")
     if not plan.sheets[0].scenarios:
         st.caption("No cases suggested for this sentence. Use the worksheet for the full check.")

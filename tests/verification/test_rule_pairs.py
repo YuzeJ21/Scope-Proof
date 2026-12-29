@@ -223,3 +223,70 @@ def test_selected_rule_finds_unmapped_cases_and_keeps_worksheet_independent(tmp_
     with pytest.raises(SystemExit):
         main(use)
     assert all(store.load(k) == s for k, s in states.items())
+
+
+def title_builds(store):
+    requirement = "Only managers may export."
+    states = [
+        scenario_build("a" * 40, first=requirement + " Save a receipt."),
+        scenario_build("b" * 40, second=requirement),
+    ]
+    for key, pr, state in zip(("first", "second"), (11, 12), states, strict=True):
+        for review in (state.review, state.bundle.review):
+            review.review_id = key
+            review.pr_number = pr
+        store.save(state)
+    return ["handoff", "first", "second", "--storage-dir", str(store.directory), "--plan-checks",
+            "--reviewer", "Private QA", "--choose", "first", "AC-01",
+            "--choose", "second", "AC-02"]
+
+
+def test_search_unmapped_titles_by_sentence_across_selected_checks(tmp_path, capsys):
+    from scopeproof_core.storage.json_store import JsonReviewStore
+
+    store = JsonReviewStore(tmp_path / "saved")
+    args = title_builds(store)
+    before = {p: p.read_bytes() for p in store.directory.glob("*.json")}
+    path = tmp_path / "cases.zip"
+    path.write_bytes(rule_reports())
+    scan = [*args, "--candidate-zip", str(path)]
+    assert main(scan) == 0
+    raw = capsys.readouterr().out
+    assert all(s not in raw for s in ("Private QA", "private.xml", "managers", "testManagers"))
+    data = json.loads(raw)
+    assert data["unreadable_members"] == [1]
+    first, none, second = data["sentences"]
+    assert (first["review_id"], second["review_id"]) == ("first", "second")
+    assert first["members"] == second["members"] == [2, 3, 4]
+    assert first["shared_members"] == second["shared_members"] == [2, 3, 4]
+    assert first["opposing_members"] == [2, 3, 4]
+    assert not none["members"] and none["sentence"] == 2
+    assert main(args) == 0
+    preview = capsys.readouterr().out
+    assert json.loads(preview)["preview_sha256"] == data["plan_sha256"]
+    current = [*scan, "--title-sentence", "first", "AC-01", "1"]
+    assert main(current) == 0
+    detail = json.loads(capsys.readouterr().out)
+    assert detail["plan_position"] == 1 and detail["plan_sha256"] == data["plan_sha256"]
+    assert [m["positions"] for m in detail["matches"]] == [[2]] * 3
+    assert main([*current, "--name-request"]) == 0
+    request = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert request["requirement"] == "Only managers may export."
+    reply = tmp_path / "names.json"
+    reply.write_text(json.dumps({"context": request["context"], "names": [
+        {"quote": request["requirement"], "term": "supervisor_download"},
+    ]}))
+    use = ["--name-reply", str(reply)]
+    assert main([*current, *use]) == 0
+    assert json.loads(capsys.readouterr().out)["matches"][0]["skipped"] == [3]
+    for bad in (
+        [*scan, "--title-sentence", "second", "AC-02", "1", *use],
+        [*scan, "--title-sentence", "first", "AC-02", "1"],
+        [*current, "--reviewer", "Other", *use], [*scan, "--term", "test"],
+        [*scan, "--sheet-zip", data["plan_sha256"], "--output", str(tmp_path / "bad.zip")],
+    ):
+        with pytest.raises(SystemExit):
+            main(bad)
+        assert not capsys.readouterr().out
+    assert not (tmp_path / "bad.zip").exists()
+    assert all(p.read_bytes() == raw for p, raw in before.items())

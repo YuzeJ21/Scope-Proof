@@ -183,6 +183,16 @@ scopeproof handoff REVIEW_A REVIEW_B --plan-checks --reviewer QA \
   --sheet-zip PREVIEW_SHA256 --output worksheets.zip
 ```
 
+To look for tests before assigning them, select **Find tests for selected
+checks** or add `--candidate-zip reports.zip` to the preview command.
+The search covers up to 256 sentences and needs no prior test mappings.
+Check titles that match several requirements, opposing results and checks
+without a lead. Add `--title-sentence REVIEW_A AC-01 1` to inspect the case
+positions for one sentence. Use `--term export_rows` for a manual search,
+or `--name-request` and then `--name-reply names.json` with a trusted
+offline assistant. No names or results enter the worksheet. Omit the
+search options to preview and issue the original plan.
+
 Keep **Download worksheet plan** separately or save the CLI preview as
 `plan.json`. The plan includes IDs and fingerprints. Use **Compare with
 worksheet plan** before recording decisions, with the original reviewer and

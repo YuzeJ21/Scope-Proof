@@ -11,7 +11,7 @@ from scopeproof_core.verification.report_candidates import (
     ReportCandidates,
     ReportScan,
 )
-from scopeproof_core.verification.rule_reports import RuleLookup
+from scopeproof_core.verification.rule_reports import RuleLookup, search_plan_titles
 from scopeproof_core.verification.sheet_pack import SheetPlan
 
 
@@ -179,21 +179,63 @@ def search_member_titles(
     return None
 
 
-def render_rule_reports(plan: SheetPlan) -> None:
-    key = f"rule_reports_{plan.preview_sha256}"
-    if not st.toggle("Look for tests for this rule", key=key):
+def _pick_sentence(plan: SheetPlan, archive: ReportArchive, key: str) -> RuleLookup | None:
+    index = search_plan_titles(plan, archive)
+    st.caption(index.guidance)
+    if index.unreadable_members:
+        st.text("Unsupported members · " + ", ".join(map(str, index.unreadable_members)))
+    if any(row.shared_members for row in index.sentences):
+        st.warning("A title matches multiple checks. Verify each PR and mapping independently.")
+    if any(row.opposing_members for row in index.sentences):
+        st.warning("Some cases report opposing results. Inspect each original execution.")
+
+    def numbers(values: tuple[int, ...]) -> str:
+        return ", ".join(map(str, values))
+
+    st.dataframe([{
+        "Review": r.review_id, "Check": r.criterion_id, "Sentence": r.sentence,
+        "Title members": numbers(r.members) or "No lead",
+        "Shared title members": numbers(r.shared_members),
+        "Opposing members": numbers(r.opposing_members),
+    } for r in index.sentences], hide_index=True)
+    labels = [
+        f"{r.review_id} · {r.criterion_id} · {r.sentence} · {r.text[:96]}"
+        for r in index.sentences
+    ]
+    pos = st.selectbox(
+        "Planned sentence to inspect", range(len(labels)), index=None,
+        format_func=labels.__getitem__, key=f"{key}_sentence_{archive.digest}",
+    )
+    if pos is None:
+        return None
+    row = index.sentences[pos]
+    return index.lookup(archive, row.review_id, row.criterion_id, row.sentence)
+
+
+def render_rule_reports(plan: SheetPlan, batch: str = "") -> None:
+    key = f"rule_reports_{batch}_{plan.preview_sha256}"
+    label = "Look for tests for this rule" if plan.rule else "Find tests for selected checks"
+    if not st.toggle(label, key=key):
         return
     upload = st.file_uploader(
-        "JUnit reports for this rule", type=["zip"], key=f"{key}_zip",
+        "JUnit reports for this rule" if plan.rule else "JUnit ZIP for selected checks",
+        type=["zip"], key=f"{key}_zip",
         max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20,
         help="Local inspection only. Use a report ZIP or pack loose XML with pack-junit-reports.",
     )
     if upload is None:
         return
     try:
-        lookup = RuleLookup.for_plan(plan, upload.getvalue())
-    except ValueError:
-        st.warning("Choose a valid report ZIP containing supported JUnit XML.")
+        if plan.rule:
+            lookup = RuleLookup.for_plan(plan, upload.getvalue())
+        else:
+            archive = ReportArchive.read(upload.getvalue())
+            lookup = _pick_sentence(plan, archive, key)
+            if lookup is None:
+                return
+            key += f"_{lookup.plan_position}"
+    except ValueError as error:
+        st.warning(str(error))
         return
     st.text(lookup.sentence)
     st.caption(

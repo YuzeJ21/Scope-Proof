@@ -235,7 +235,7 @@ from scopeproof_core.verification.repeat_build import baseline_failure
 from scopeproof_core.verification.replan_returns import return_options
 from scopeproof_core.verification.report_candidates import ReportArchive
 from scopeproof_core.verification.rule_pairs import RuleComparison, RuleSearch, SentencePair
-from scopeproof_core.verification.rule_reports import RuleLookup
+from scopeproof_core.verification.rule_reports import RuleLookup, search_plan_titles
 from scopeproof_core.verification.service import build_findings
 from scopeproof_core.verification.session import (
     MAX_CHECKS,
@@ -1453,6 +1453,28 @@ def _worksheet_replies(args: argparse.Namespace) -> dict[str, tuple[str, list[st
 
 
 def _output_plan(plan: SheetPlan | PrivateReturn, args: argparse.Namespace) -> None:
+    if isinstance(plan, SheetPlan) and args.candidate_zip is not None:
+        payload = _read_bounded_regular_file(
+            Path(args.candidate_zip), max_bytes=MAX_CI_ARTIFACT_BYTES, label="Candidate ZIP",
+        )
+        if plan.rule:
+            lookup = RuleLookup.for_plan(plan, payload)
+        else:
+            archive = ReportArchive.read(payload)
+            search = search_plan_titles(plan, archive)
+            if not args.title_sentence:
+                _print_check(search.model_dump_json(indent=2))
+                return
+            rid, cid, number = args.title_sentence
+            if not re.fullmatch(r"[1-9][0-9]{0,2}", number):
+                raise ValueError("Choose a listed sentence number.")
+            lookup = search.lookup(archive, rid, cid, int(number))
+        if args.name_request:
+            _print_check(lookup.request().prompt())
+        else:
+            reply = _read_idea_reply(args.name_reply, None) if args.name_reply is not None else None
+            _print_check(lookup.search(term=args.term, reply=reply).model_dump_json())
+        return
     if args.sheet_zip is None:
         _print_check(plan.model_dump_json(indent=2))
         return
@@ -1502,11 +1524,22 @@ def _compare_handoffs(args: argparse.Namespace) -> int:
 
 def _handoff(args: argparse.Namespace) -> int:
     rule_zip = args.candidate_zip is not None and args.plan_side is not None
-    if args.candidate_zip is not None and not (args.check_run or rule_zip):
-        raise ValueError("Use --candidate-zip with --check-run or --plan-side.")
-    if (args.term is not None or args.name_request or args.name_reply is not None) and not rule_zip:
-        raise ValueError("Use name searches with --plan-side and --candidate-zip.")
-    if rule_zip and (args.sheet_zip is not None or args.output is not None):
+    plan_zip = args.candidate_zip is not None and args.plan_checks
+    if args.candidate_zip is not None and not (args.check_run or rule_zip or plan_zip):
+        raise ValueError("Use --candidate-zip with --check-run, --plan-checks or --plan-side.")
+    if args.title_sentence and not plan_zip:
+        raise ValueError("Choose --title-sentence with --plan-checks and --candidate-zip.")
+    if plan_zip and (
+        args.updated_return or args.resume_unfinished or args.preview_scenarios or args.idea_request
+        or (args.from_returns and not args.repeat_on)
+        or ((args.batch_ideas or args.idea_reply) and not args.use_question)
+    ):
+        raise ValueError("Inspect titles with a selected blank worksheet plan separately.")
+    if (
+        args.term is not None or args.name_request or args.name_reply is not None
+    ) and not (rule_zip or args.title_sentence):
+        raise ValueError("Choose --title-sentence or --plan-side with --candidate-zip.")
+    if (rule_zip or plan_zip) and (args.sheet_zip is not None or args.output is not None):
         raise ValueError("Inspect names separately. Omit --candidate-zip when issuing checks.")
     if args.plan_side and not args.rule_pair:
         raise ValueError("Choose both sentences with --rule-pair before selecting a side.")
@@ -1909,20 +1942,6 @@ def _handoff(args: argparse.Namespace) -> int:
                     sources, args.reviewer, pair,
                     SentencePair(anchor=first, other=second), args.plan_side,
                 )
-                if rule_zip:
-                    lookup = RuleLookup.for_plan(plan, _read_bounded_regular_file(
-                        Path(args.candidate_zip), max_bytes=MAX_CI_ARTIFACT_BYTES,
-                        label="Candidate ZIP",
-                    ))
-                    if args.name_request:
-                        _print_check(lookup.request().prompt())
-                    else:
-                        reply = (
-                            _read_idea_reply(args.name_reply, None)
-                            if args.name_reply is not None else None
-                        )
-                        _print_check(lookup.search(term=args.term, reply=reply).model_dump_json())
-                    return 0
                 _output_plan(plan, args)
                 return 0
             if not suggest_rules and not args.rule_pair:
@@ -3278,7 +3297,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     handoff.add_argument(
         "--candidate-zip", metavar="FILE",
-        help="Compare local bytes with --check-run or inspect JUnit titles for --plan-side",
+        help="Compare bytes with --check-run or inspect titles for --plan-checks or --plan-side",
+    )
+    handoff.add_argument(
+        "--title-sentence", nargs=3, metavar=("REVIEW_ID", "AC_ID", "NUMBER"),
+        help="Inspect JUnit positions for one sentence in a worksheet plan with --candidate-zip",
     )
     names = handoff.add_mutually_exclusive_group()
     names.add_argument("--term", help="Find a specific identifier in the rule ZIP")

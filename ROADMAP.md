@@ -108,6 +108,9 @@ builds and explicitly choose a local pair for fresh checks. Without local
 records, compare two exported summaries offline. Inspect changed human
 decisions and report warnings within each matching review scope.
 
+Before assigning checks, search JUnit titles by sentence across selected
+PRs without a mapping. Flag ambiguous matches and conflicting case results
+and inspect individual test positions without populating observations.
 Prepare blank worksheets across selected PRs in one private ZIP. Keep each
 review's chosen checks and scenarios separate and revalidate every record
 at download. Reissue missing checks with the selected cases intact.

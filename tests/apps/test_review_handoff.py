@@ -2857,3 +2857,48 @@ def test_reconcile_a_second_issue_assignment_without_duplicating_checks(monkeypa
     upload([extra, extra])
     assert any("distinct assignment ZIP" in w.value for w in app.warning)
     assert not any(m.label == "Unassigned checks to prepare" for m in app.multiselect)
+
+
+def test_inspect_titles_for_blank_checks_without_changing_plan(monkeypatch, capsys):
+    from scopeproof_core.cli import main
+    from tests.verification.test_rule_pairs import rule_reports, title_builds
+
+    store = JsonReviewStore(default_local_review_directory())
+    args = title_builds(store)
+    records = {k: store.load(k) for k in ("first", "second")}
+    plans = _capture_downloads(monkeypatch, "Download worksheet plan")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(records)).run()
+    app.toggle(key="plan_sheets").set_value(True).run()
+    app.text_input(key="pack_reviewer").set_value("Private QA").run()
+    for n, cid in enumerate(("AC-01", "AC-02")):
+        picks = [m for m in app.multiselect if m.label.startswith("Checks for worksheet")]
+        picks[n].set_value([cid]).run()
+    option = next(t for t in app.toggle if t.label == "Find tests for selected checks")
+    option.set_value(True).run()
+    upload = next(f for f in app.file_uploader if f.label == "JUnit ZIP for selected checks")
+    upload.set_value(("test.zip", rule_reports(), "application/zip")).run()
+    assert not app.exception
+    table, = [d.value for d in app.dataframe if "Shared title members" in d.value]
+    assert table["Shared title members"].tolist() == ["2, 3, 4", "", "2, 3, 4"]
+    assert any("multiple checks" in w.value for w in app.warning)
+    assert not plans
+    pick = next(s for s in app.selectbox if s.label == "Planned sentence to inspect")
+    assert pick.value is None
+    pick.set_value(1).run()
+    assert any("No matching supported titles" in t.value for t in app.info)
+    next(t for t in app.text_input if t.label == "Search by test name").set_value(
+        "supervisor_download",
+    ).run()
+    rows, = [d.value for d in app.dataframe if "Opposing results" in d.value]
+    assert rows["Skipped"].tolist() == ["3", "3", "3"]
+    consent = next(c for c in app.checkbox if c.label.startswith("Include the selected wording"))
+    consent.check().run()
+    read = plans[-1]
+    assert main(args) == 0
+    assert json.loads(read()) == json.loads(capsys.readouterr().out)
+    app.text_input(key="pack_reviewer").set_value("Other reviewer").run()
+    assert not app.exception and not any("Shared title members" in d.value for d in app.dataframe)
+    with pytest.raises(DeferredExportUnavailable):
+        read()
+    assert all(store.load(k) == state for k, state in records.items())
