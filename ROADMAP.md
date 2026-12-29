@@ -152,8 +152,10 @@ IDs beside separate matches for identical wording. When wording and IDs
 both change, select the two checks explicitly. Compare their saved citations
 and decisions side by side. Search for a rewritten rule across another
 build even if the old ID still exists. Inspect local suggestions before
-choosing a sentence and issuing a blank check. Keep source text and
-decision notes out of the comparison download.
+choosing a sentence. Look for matching JUnit titles across a local ZIP,
+inspect conflicting results and issue a blank check even when there are
+no generated cases. Keep source text, test names and decision notes out
+of the comparison download.
 
 Reassess recorded decisions across the selected PRs. Compare saved snapshots
 of the same PR even when only test mappings changed. Inspect accepted targets

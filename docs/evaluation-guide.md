@@ -270,10 +270,22 @@ Choose **Build for this rule** to prepare a fresh worksheet for one open
 check. It includes that build’s full requirement and the cases generated
 for its selected sentence. The other side stays out of the ZIP. A single
 rule may leave other parts of the requirement unverified. If no specific
-cases are available, plan the full check separately. In the CLI add
+cases are available, you can still issue the full check with a blank
+observation. In the CLI add
 `--reviewer QA --plan-side other` (or `anchor`) to the `--rule-pair`
 command. Keep the redacted plan and repeat the command with
 `--sheet-zip PREVIEW_SHA256 --output rule.zip` using its preview digest.
+
+Before issuing the worksheet, choose **Look for tests for this rule** or
+add `--candidate-zip reports.zip` to the preview. The search looks for two
+distinct words from the selected sentence in a JUnit test title. Inspect
+duplicate reports, contradictory outcomes, skips and zero assertions at
+the original member and case positions. Check the actual job and checkout
+separately. To search another name, add `--term export_rows` or preview
+`--name-request` and supply `--name-reply names.json` from a trusted offline
+assistant. The request includes only that sentence and a reference bound
+to the comparison, reviewer and reports. Omit the ZIP and name options
+when issuing. No matching title becomes a mapping or observation.
 
 For optional help choosing sentences, turn on **Suggest sentence pairs locally**.
 Review both texts before copying the request to a local assistant with tools

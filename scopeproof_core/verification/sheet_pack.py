@@ -503,8 +503,8 @@ def rule_sheet_plan(
         f"{cid}.{n}" for n, guide in enumerate(scenario_guides(target.local.requirement), 1)
         if guide.sentence == number
     )
-    if not cases:
-        raise ValueError("No specific cases for this sentence. Plan the full check separately.")
+    # An unsupported sentence keeps the full requirement and blank observation.
+    # Never substitute examples from a different sentence or the other build.
     return _assemble(sources, reviewer, [(key, cid)], {}, scenarios={key: cases}, rule=rule)
 
 

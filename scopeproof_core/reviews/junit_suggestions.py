@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import pairwise
@@ -667,12 +668,8 @@ class AssignedNameCaution:
     reason: str
 
 
-def matching_titles(attempt: ParsedCIAttempt, words: list[str]) -> set[str]:
-    """Find adjacent complete title tokens. Ignore result, suite, class and parameters."""
-    expected = _NAME_PARTS.findall("_".join(words))
-    if not expected:
-        return set()
-    found = set()
+def searchable_titles(attempt: ParsedCIAttempt) -> Iterator[tuple[str, list[str]]]:
+    """Yield complete title tokens without suite, class or parameters."""
     for test in attempt.junit_name_sha256.keys() - attempt.junit_uncertain_parameters:
         match = _JUNIT_ID.fullmatch(test)
         if not match or is_opaque_junit_id(test) or test not in attempt.junit_title_lengths:
@@ -683,7 +680,16 @@ def matching_titles(attempt: ParsedCIAttempt, words: list[str]) -> set[str]:
         )
         if not parts:
             continue
-        tokens = [word.lower() for word in _NAME_PARTS.findall(parts[1])]
+        yield test, [word.lower() for word in _NAME_PARTS.findall(parts[1])]
+
+
+def matching_titles(attempt: ParsedCIAttempt, words: list[str]) -> set[str]:
+    """Find adjacent complete title tokens. Ignore result, suite, class and parameters."""
+    expected = _NAME_PARTS.findall("_".join(words))
+    if not expected:
+        return set()
+    found = set()
+    for test, tokens in searchable_titles(attempt):
         if any(tokens[i:i + len(expected)] == expected for i in range(len(tokens))):
             found.add(test)
     return found

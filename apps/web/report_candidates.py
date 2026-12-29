@@ -2,6 +2,7 @@
 
 import streamlit as st
 
+from scopeproof_core.importers.ci_artifact import MAX_CI_ARTIFACT_BYTES
 from scopeproof_core.schemas.models import ReviewState
 from scopeproof_core.verification.archive_titles import archive_name_request, search_archive_titles
 from scopeproof_core.verification.check_ideas import MAX_REPLY_BYTES
@@ -10,6 +11,8 @@ from scopeproof_core.verification.report_candidates import (
     ReportCandidates,
     ReportScan,
 )
+from scopeproof_core.verification.rule_reports import RuleLookup
+from scopeproof_core.verification.sheet_pack import SheetPlan
 
 
 def render_scan(
@@ -174,3 +177,74 @@ def search_member_titles(
             ):
                 return name
     return None
+
+
+def render_rule_reports(plan: SheetPlan) -> None:
+    key = f"rule_reports_{plan.preview_sha256}"
+    if not st.toggle("Look for tests for this rule", key=key):
+        return
+    upload = st.file_uploader(
+        "JUnit reports for this rule", type=["zip"], key=f"{key}_zip",
+        max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20,
+        help="Local inspection only. Use a report ZIP or pack loose XML with pack-junit-reports.",
+    )
+    if upload is None:
+        return
+    try:
+        lookup = RuleLookup.for_plan(plan, upload.getvalue())
+    except ValueError:
+        st.warning("Choose a valid report ZIP containing supported JUnit XML.")
+        return
+    st.text(lookup.sentence)
+    st.caption(
+        "Shows titles sharing at least two distinct words with this sentence. "
+        "Search another name to replace these leads. Clear it to restore them."
+    )
+    key += "_" + lookup.archive.digest
+    term = reply = None
+    try:
+        if st.toggle("Suggest other test names locally", key=f"{key}_suggest"):
+            request = lookup.request()
+            st.caption(
+                "Review the sentence before copying it to a trusted offline assistant with "
+                "tools disabled. Skip sensitive wording. Nothing is sent by ScopeProof."
+            )
+            st.code(request.prompt(), language=None, wrap_lines=True)
+            reply = st.text_area(
+                "Suggested rule names (JSON)", key=f"{key}_reply", max_chars=MAX_REPLY_BYTES,
+            ) or None
+        else:
+            term = st.text_input(
+                "Search by test name", placeholder="export_rows", key=f"{key}_term", max_chars=80,
+            ).strip() or None
+        result = lookup.search(term=term, reply=reply)
+    except ValueError as error:
+        st.warning(str(error))
+        return
+
+    def numbers(values: tuple[int, ...]) -> str:
+        return ", ".join(map(str, values))
+
+    st.caption(f"{result.mode} · {result.guidance}")
+    if result.unreadable_members:
+        st.text("Unsupported members · " + numbers(result.unreadable_members))
+    if not result.matches:
+        st.info("No matching supported titles. Check other names and the original test reports.")
+        return
+    st.dataframe([{
+        "Member": str(m.member), "Cases": numbers(m.positions),
+        "Opposing results": numbers(m.opposing), "Failures": numbers(m.failures),
+        "Skipped": numbers(m.skipped), "Zero assertions": numbers(m.zero_assertions),
+        "Same bytes as": str(m.same_bytes_as or ""), "Check warnings": m.warnings,
+    } for m in result.matches], hide_index=True)
+    by_id = {m.member: m for m in result.matches}
+    selected = st.selectbox("Inspect report member", list(by_id), index=None, key=f"{key}_member")
+    if selected is not None:
+        name, report = lookup.archive.parsed[selected - 1]
+        st.text(f"{name} · SHA-256 {report.artifact_sha256}")
+        for warning in report.warnings:
+            st.text(warning)
+        positions = set(by_id[selected].positions)
+        for n, (case, status) in enumerate(report.outcomes.items(), 1):
+            if n in positions:
+                st.text(f"Case {n} · Reported {status} · {case}")

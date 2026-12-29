@@ -229,6 +229,7 @@ from scopeproof_core.verification.repeat_build import baseline_failure
 from scopeproof_core.verification.replan_returns import return_options
 from scopeproof_core.verification.report_candidates import ReportArchive
 from scopeproof_core.verification.rule_pairs import RuleComparison, RuleSearch, SentencePair
+from scopeproof_core.verification.rule_reports import RuleLookup
 from scopeproof_core.verification.service import build_findings
 from scopeproof_core.verification.session import (
     MAX_CHECKS,
@@ -1494,8 +1495,13 @@ def _compare_handoffs(args: argparse.Namespace) -> int:
 
 
 def _handoff(args: argparse.Namespace) -> int:
-    if args.candidate_zip is not None and not args.check_run:
-        raise ValueError("Use --candidate-zip with --check-run to match local report bytes.")
+    rule_zip = args.candidate_zip is not None and args.plan_side is not None
+    if args.candidate_zip is not None and not (args.check_run or rule_zip):
+        raise ValueError("Use --candidate-zip with --check-run or --plan-side.")
+    if (args.term is not None or args.name_request or args.name_reply is not None) and not rule_zip:
+        raise ValueError("Use name searches with --plan-side and --candidate-zip.")
+    if rule_zip and (args.sheet_zip is not None or args.output is not None):
+        raise ValueError("Inspect names separately. Omit --candidate-zip when issuing checks.")
     if args.plan_side and not args.rule_pair:
         raise ValueError("Choose both sentences with --rule-pair before selecting a side.")
     suggest_rules = args.rule_request or args.rule_reply is not None
@@ -1865,6 +1871,20 @@ def _handoff(args: argparse.Namespace) -> int:
                     sources, args.reviewer, pair,
                     SentencePair(anchor=first, other=second), args.plan_side,
                 )
+                if rule_zip:
+                    lookup = RuleLookup.for_plan(plan, _read_bounded_regular_file(
+                        Path(args.candidate_zip), max_bytes=MAX_CI_ARTIFACT_BYTES,
+                        label="Candidate ZIP",
+                    ))
+                    if args.name_request:
+                        _print_check(lookup.request().prompt())
+                    else:
+                        reply = (
+                            _read_idea_reply(args.name_reply, None)
+                            if args.name_reply is not None else None
+                        )
+                        _print_check(lookup.search(term=args.term, reply=reply).model_dump_json())
+                    return 0
                 _output_plan(plan, args)
                 return 0
             if not suggest_rules and not args.rule_pair:
@@ -3205,8 +3225,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     handoff.add_argument(
         "--candidate-zip", metavar="FILE",
-        help="Compare report ZIP bytes locally with live artifacts from --check-run",
+        help="Compare local bytes with --check-run or inspect JUnit titles for --plan-side",
     )
+    names = handoff.add_mutually_exclusive_group()
+    names.add_argument("--term", help="Find a specific identifier in the rule ZIP")
+    names.add_argument("--name-request", action="store_true", help="Preview a local name request")
+    names.add_argument("--name-reply", metavar="FILE", help="Search suggested names in the ZIP")
     mode.add_argument(
         "--check-attempts", action="store_true",
         help="Check public Actions metadata for numbered runs in current --plan-ci inputs",

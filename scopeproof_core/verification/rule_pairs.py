@@ -135,7 +135,7 @@ _IGNORED_WORDS = frozenset({
 })
 
 
-def _words(text: str) -> set[str]:
+def rule_words(text: str) -> set[str]:
     return {w for w in re.findall(r"[^\W\d_]{3,}", text.casefold()) if w not in _IGNORED_WORDS}
 
 
@@ -200,13 +200,13 @@ class RuleSearch(_Record):
         """Show bounded reading leads. Never discard alternatives because an ID matches."""
         leads = dict.fromkeys(suggestions, "Local suggestion")
         candidates = [
-            (i, j, sentence, _words(sentence))
+            (i, j, sentence, rule_words(sentence))
             for i, group in enumerate(self.requirements, 1)
             for j, sentence in enumerate(group, 1)
         ]
         ranked = []
         for n, text in enumerate(self.anchor, 1):
-            words = _words(text)
+            words = rule_words(text)
             per_sentence = []
             for i, j, sentence, terms in candidates:
                 shared = words & terms

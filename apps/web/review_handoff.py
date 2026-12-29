@@ -9,7 +9,7 @@ import streamlit as st
 
 from apps.web.deferred_exports import DeferredExportUnavailable, _leased_download
 from apps.web.replan_wording import offer_wording_leads
-from apps.web.report_candidates import render_scan
+from apps.web.report_candidates import render_rule_reports, render_scan
 from apps.web.requirement_links import render_test_links
 from apps.web.session_capture import render_rerun_details, render_shared_ci_rows
 from apps.web.source_attachment import block_source_context, source_authority_guard
@@ -1617,6 +1617,9 @@ def _plan_rule(
     store: JsonReviewStore, sources: dict[str, ReviewState], expected: dict[str, str],
     pair: EvidencePair, sentences: SentencePair, reviewer: str, token: str,
 ) -> None:
+    if any(not source_authority_guard().allows(s) for s in sources.values()):
+        st.caption("Resolve source conflicts before preparing a rule worksheet.")
+        return
     choices = {
         role: f"{role.title()} · {row.review_id} · {row.head[:12]} · {row.check.criterion_id}"
         for role, row in (("anchor", pair.anchor), ("other", pair.other))
@@ -1641,7 +1644,10 @@ def _plan_rule(
     except ValueError as error:
         st.warning(str(error))
         return
+    render_rule_reports(plan)
     st.text(f"Blank worksheet · {choices[side]} · Reviewer {reviewer}")
+    if not plan.sheets[0].scenarios:
+        st.caption("No cases suggested for this sentence. Use the worksheet for the full check.")
     st.caption(
         "Inspect the entire requirement. Checking one rule may leave others unverified. "
         "No prior observation or decision carries over."

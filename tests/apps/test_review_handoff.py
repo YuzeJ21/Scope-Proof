@@ -104,13 +104,7 @@ def test_find_changed_rule_across_a_build_and_prepare_its_worksheet(monkeypatch)
     assert all(not store.load(k).bundle.resolutions for k in ids)
 
 
-def test_issue_one_compared_rule_without_reselecting_scenarios(monkeypatch, capsys, tmp_path):
-    from scopeproof_core.cli import main
-    from tests.verification.test_rule_pairs import paired_rules
-
-    store = JsonReviewStore(default_local_review_directory())
-    ids, args = paired_rules(store)
-    downloads = _capture_downloads(monkeypatch, "Download rule worksheets")
+def _selected_rule(ids, sentence):
     app = load_details(new_app())
     app.multiselect(key="handoff_ids").set_value(ids).run()
     app.toggle(key="trace_selected").set_value(True).run()
@@ -124,10 +118,21 @@ def test_issue_one_compared_rule_without_reselecting_scenarios(monkeypatch, caps
     select("Compare evidence with this requirement", "AC-02")
     next(t for t in app.toggle if t.label == "Compare individual rules").set_value(True).run()
     select("Anchor sentence", 1)
-    select("Other sentence", 2)
+    select("Other sentence", sentence)
     assert not next(s for s in app.selectbox if s.label == "Build for this rule").value
     select("Build for this rule", "other")
     next(t for t in app.text_input if t.label == "Rule worksheet reviewer").set_value("QA").run()
+    return app, select
+
+
+def test_issue_one_compared_rule_without_reselecting_scenarios(monkeypatch, capsys, tmp_path):
+    from scopeproof_core.cli import main
+    from tests.verification.test_rule_pairs import paired_rules
+
+    store = JsonReviewStore(default_local_review_directory())
+    ids, args = paired_rules(store)
+    downloads = _capture_downloads(monkeypatch, "Download rule worksheets")
+    app, select = _selected_rule(ids, 2)
     assert not app.exception and not downloads
     assert any("Count 21" in c.value and "Count 11" not in c.value for c in app.code)
     consent = next(c for c in app.checkbox if c.label.startswith("Include the selected wording"))
@@ -2695,3 +2700,50 @@ def test_review_a_split_after_a_decision_and_open_the_unanswered_target(monkeypa
     assert not app.exception and app.session_state["reopened_review_id"] == "split"
     assert app.session_state["selected_criterion"] == "AC-04"
     assert all(store.load(k) == v for k, v in records.items())
+
+
+def test_inspect_unassigned_titles_before_issuing_a_rule(monkeypatch):
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.verification.test_rule_pairs import paired_rules, rule_reports
+
+    store = JsonReviewStore(default_local_review_directory())
+    ids, _ = paired_rules(store)
+    downloads = _capture_downloads(monkeypatch, "Download rule worksheets")
+    app, select = _selected_rule(ids, 1)
+    assert not app.exception
+    assert any("full check" in t.value for t in app.caption)
+    next(t for t in app.toggle if t.label == "Look for tests for this rule").set_value(True).run()
+    upload = next(f for f in app.file_uploader if f.label == "JUnit reports for this rule")
+    upload.set_value(("cases.zip", rule_reports(), "application/zip")).run()
+    assert not app.exception
+    rows, = [d.value for d in app.dataframe if "Opposing results" in d.value]
+    assert rows["Opposing results"].tolist() == ["2", "2", "2"]
+    assert rows["Zero assertions"].tolist() == ["2", "2", ""]
+    select("Inspect report member", 2)
+    assert any("testManagersExport" in t.value for t in app.text)
+    assist = next(t for t in app.toggle if t.label == "Suggest other test names locally")
+    assist.set_value(True).run()
+    prompt, = [c.value for c in app.code if "alternative identifiers" in c.value]
+    assert "Only managers may export." in prompt and "testManagers" not in prompt
+    reply = json.dumps({
+        "context": json.loads(prompt.splitlines()[-1])["context"],
+        "names": [{"quote": "Only managers may export.", "term": "supervisor_download"}],
+    })
+    names = next(t for t in app.text_area if t.label == "Suggested rule names (JSON)")
+    names.set_value(reply).run()
+    assert not app.exception and not downloads
+    rows, = [d.value for d in app.dataframe if "Opposing results" in d.value]
+    assert rows["Skipped"].tolist() == ["3", "3", "3"]
+    consent = next(c for c in app.checkbox if c.label.startswith("Include the selected wording"))
+    consent.check().run()
+    read = downloads[-1]
+    sheet, = WorksheetArchive.read(read(), issued_only=True).sheets
+    assert not sheet.checks[0].scenarios and "supervisor" not in sheet.export()
+    app.session_state["source_authority_guard"].block(store.load(ids[1]))
+    app.run()
+    assert not app.exception
+    assert not any(t.label == "Build for this rule" for t in app.selectbox)
+    assert any(t.label == "Other sentence" for t in app.selectbox)
+    with pytest.raises(DeferredExportUnavailable):
+        read()
+    assert all(not store.load(k).bundle.resolutions for k in ids)

@@ -140,3 +140,86 @@ def test_compare_distant_limits_in_two_explicit_rules(tmp_path, capsys):
         with pytest.raises(SystemExit):
             main(bad)
     assert all(p.read_bytes() == raw for p, raw in originals.items())
+
+
+def rule_reports():
+    from tests.importers.test_ci_artifact import archive
+
+    cases = (
+        b'<testsuite name="managers_export">'
+        b'<testcase name="test_other[managers_export]"/>'
+        b'<testcase name="testManagersExport" assertions="0"/>'
+        b'<testcase name="test_supervisor_download"><skipped/></testcase>'
+        b'<testcase name="test_other" classname="managers_export"/>'
+        b'</testsuite>'
+    )
+    return archive(
+        ("private.json", b"{}"), ("private.xml", cases), ("copy.xml", cases),
+        ("private-rerun.xml", cases.replace(b' assertions="0"/>', b'><failure/></testcase>')),
+    )
+
+
+def test_selected_rule_finds_unmapped_cases_and_keeps_worksheet_independent(tmp_path, capsys):
+    from scopeproof_core.storage.json_store import JsonReviewStore
+    from scopeproof_core.verification.sheet_pack import restore_sheet_plan
+
+    store = JsonReviewStore(tmp_path / "records")
+    ids, compare = paired_rules(store)
+    states = {key: store.load(key) for key in ids}
+    plan = [*compare, "--reviewer", "Private QA", "--rule-pair", "1", "1", "--plan-side", "other"]
+    file = tmp_path / "reports.zip"
+    file.write_bytes(rule_reports())
+    args = [*plan, "--candidate-zip", str(file)]
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    assert all(x not in raw for x in (
+        "Private QA", "managers", "Managers", "supervisor", ".xml", "private", "Export",
+    ))
+    found = json.loads(raw)
+    a, b, c = found["matches"]
+    assert found["unreadable_members"] == [1]
+    assert a["member"] == 2 and b["same_bytes_as"] == 2 and c["member"] == 4
+    assert a["positions"] == b["positions"] == c["positions"] == [2]
+    assert a["zero_assertions"] == [2] and c["failures"] == [2]
+    assert a["opposing"] == c["opposing"] == [2]
+    assert main([*args, "--name-request"]) == 0
+    prompt = capsys.readouterr().out
+    selected = json.loads(prompt.splitlines()[-1])
+    quote = "Only managers may export."
+    assert selected["requirement"] == quote and set(selected) == {"requirement", "context"}
+    assert not any(s in prompt for s in ("Private", "private", "rows", "testManagers", *ids))
+    reply = tmp_path / "reply.txt"
+    proposed = {"context": selected["context"], "names": [
+        {"quote": quote, "term": "supervisor_download"},
+    ]}
+    reply.write_text(json.dumps(proposed))
+    use = [*args, "--name-reply", str(reply)]
+    assert main(use) == 0
+    assisted = capsys.readouterr().out
+    assert "supervisor" not in assisted and "managers" not in assisted
+    assert json.loads(assisted)["matches"][0]["skipped"] == [3]
+    assert main([*args, "--term", "supervisor_download"]) == 0
+    assert json.loads(capsys.readouterr().out)["matches"] == json.loads(assisted)["matches"]
+    assert main(plan) == 0
+    receipt = capsys.readouterr().out
+    assert json.loads(receipt)["preview_sha256"] == found["plan_sha256"]
+    sheet = restore_sheet_plan(states, "Private QA", receipt.encode()).sheets[0].sheet
+    item, = json.loads(sheet.export())["checks"]
+    assert item["criterion_id"] == "AC-02" and not item.get("scenarios")
+    assert not any(item["observation"].values())
+    assert "testManagers" not in sheet.export() and "supervisor" not in sheet.export()
+    for change in (["--rule-pair", "2", "1"], ["--reviewer", "Other"], ["--plan-side", "anchor"],
+                   ["--sheet-zip", found["plan_sha256"], "--output", str(tmp_path / "bad.zip")]):
+        with pytest.raises(SystemExit):
+            main([*use, *change])
+        assert not capsys.readouterr().out and not (tmp_path / "bad.zip").exists()
+    proposed["names"][0]["quote"] = "Export at most 20 rows."
+    reply.write_text(json.dumps(proposed))
+    with pytest.raises(SystemExit):
+        main(use)
+    proposed["names"][0]["quote"] = quote
+    reply.write_text(json.dumps(proposed))
+    file.write_bytes(file.read_bytes() + b"\n")
+    with pytest.raises(SystemExit):
+        main(use)
+    assert all(store.load(k) == s for k, s in states.items())
