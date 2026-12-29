@@ -381,6 +381,19 @@ evidence level on both sides. Additional matches are optional. Select a
 target ID explicitly to include it in a worksheet. The plan records why
 it was selected and leaves the new observation blank.
 
+When an earlier decision covers a rule that was rewritten or split, choose
+**Earlier decisions to trace** and select the open checks under **Rewritten
+checks**. Compare both definitions and required evidence levels. Shared words
+only affect the order of suggestions. Each target starts blank, even when
+you link several earlier decisions to it. Keep the plan for the comparison
+links. Reissuing missing checks from that plan keeps only their own links.
+
+For example, add both `--recheck-link TARGET AC-01 AC-03` and
+`--recheck-link TARGET AC-01 AC-04` to `--plan-checks --from-reassessment
+BASELINE TARGET --reviewer QA` to revisit two parts of the earlier AC-01.
+These links select the two target checks. Use `--choose` for any additional
+affected checks. No earlier result or exception applies to the new wording.
+
 For an interaction within one worksheet, turn on **Check requirements
 together**. Choose two of its checks in order, then choose overlap, order
 or exception. In the CLI add `--check-together REVIEW_A AC-02 AC-01 order`

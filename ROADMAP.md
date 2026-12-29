@@ -157,8 +157,10 @@ decision notes out of the comparison download.
 
 Reassess recorded decisions across the selected PRs. Compare saved snapshots
 of the same PR even when only test mappings changed. Inspect accepted targets
-separately or open blank affected checks on an undecided target. After a
-public PR check, use a stale build as history and start fresh checks on a
+separately or open blank affected checks on an undecided target. For split
+or combined requirements, link earlier decisions to rewritten open checks
+explicitly. Preserve those links when reissuing missing checks from the plan.
+After a public PR check, use a stale build as history and start fresh checks on a
 selected saved target that matches the observed head and base.
 
 Restore several missing CI attempts or parallel job reports in one pass.

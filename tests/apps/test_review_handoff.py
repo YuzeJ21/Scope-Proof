@@ -2611,3 +2611,39 @@ def test_targeted_run_prefers_the_missing_attempt_and_rechecks_the_pr(changed):
             assert any(b.label == "Inspect missing attempt 2 · Run 77" for b in app.button)
             assert not any(b.label == "Inspect later attempt 4 · Run 77" for b in app.button)
         assert path.read_bytes() == original
+
+
+def test_choose_rewrites_from_a_removed_requirement_and_expire_old_selection(monkeypatch, capsys):
+    from scopeproof_core.cli import main
+    from tests.verification.test_sheet_pack import split_args, split_requirements
+
+    store = JsonReviewStore(default_local_review_directory())
+    records = split_requirements(store)
+    receipts = _capture_downloads(monkeypatch, "Download reassessment plan")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(records)).run()
+    app.toggle(key="handoff_reassess").set_value(True).run()
+    app.toggle(key="reassessment_pack").set_value(True).run()
+    next(m for m in app.multiselect if m.label == "Comparisons to assign").set_value([0]).run()
+    app.text_input(key="reassessment_reviewer").set_value("QA").run()
+    next(m for m in app.multiselect if m.label == "Earlier decisions to trace in split").set_value(
+        ["AC-01"]
+    ).run()
+    label = "Rewritten checks in split for AC-01"
+    targets = next(m for m in app.multiselect if m.label == label)
+    assert not targets.value and not receipts
+    assert "Shared words" in targets.options[0]
+    targets.set_value(["AC-03", "AC-04"]).run()
+    assert not app.exception
+    assert any("Invoice totals include tax" in t.value for t in app.text)
+    assert any("AC-04" in t.value and "sales tax" in t.value for t in app.text)
+    consent = next(c for c in app.checkbox if c.label.startswith("Include the selected wording"))
+    consent.check().run()
+    assert not app.exception and main(split_args(store)) == 0
+    reader = receipts[-1]
+    assert json.loads(reader()) == json.loads(capsys.readouterr().out)
+    next(m for m in app.multiselect if m.label == label).set_value(["AC-03"]).run()
+    assert not app.exception
+    with pytest.raises(DeferredExportUnavailable):
+        reader()
+    assert all(store.load(k) == v for k, v in records.items())

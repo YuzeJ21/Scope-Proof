@@ -419,3 +419,128 @@ def test_reject_unselected_or_repeated_assignment_pair_and_stale_preview(tmp_pat
         with pytest.raises(SystemExit):
             main(invalid)
         assert not capsys.readouterr().out and not target.exists()
+
+
+def split_requirements(store):
+    from scopeproof_core.criteria.confirmation import build_criteria_source_provenance
+    from scopeproof_core.reviews.lifecycle import new_review_state
+    from tests.reviews.test_comparison import bundle_with, evidence
+    from tests.storage.test_requirement_trace import trace_selection
+    from tests.verification.test_plan import _refresh
+
+    _, old, _, _ = trace_selection(store, current_decision=None)
+    head = "f" * 40
+    definitions = {
+        "AC-03": "Show the invoice subtotal without sales tax.",
+        "AC-04": "Include sales tax in the final invoice totals.",
+        "AC-05": "Allow search by customer number.",
+    }
+    bundle = bundle_with(*(
+        evidence(f"EV-{cid}", sha=head, criterion_id=cid) for cid in definitions
+    ), head_sha=head)
+    bundle.review.review_id = "split"
+    for c in bundle.criteria:
+        c.text = definitions[c.criterion_id]
+    bundle.source_text = "\n".join(definitions.values())
+    bundle.review.criteria_source_provenance = build_criteria_source_provenance(
+        source_uri="https://example.test/private", source_text=bundle.source_text,
+        criteria=bundle.criteria, confirmed_by="Private author",
+        confirmed_at=bundle.review.created_at,
+    )
+    _refresh(bundle)
+    current = new_review_state(bundle)
+    store.save(current)
+    return {"baseline": old, "split": current}
+
+
+def split_args(store):
+    return ["handoff", "baseline", "split", "--storage-dir", str(store.directory),
+            "--plan-checks", "--from-reassessment", "baseline", "split", "--reviewer", "QA",
+            "--recheck-link", "split", "AC-01", "AC-03",
+            "--recheck-link", "split", "AC-01", "AC-04"]
+
+
+def test_reassess_one_decision_split_across_rewritten_checks_and_reissue_missing(tmp_path, capsys):
+    from scopeproof_core.verification.sheet_pack import compare_sheet_plan, restore_sheet_plan
+
+    store = JsonReviewStore(tmp_path)
+    records = split_requirements(store)
+    args = split_args(store)
+    assert main([*args, "--check-together", "split", "AC-03", "AC-04", "overlap"]) == 0
+    raw = capsys.readouterr().out.encode()
+    for secret in (b"Private author", b"Private reviewer", b"Private rationale", b"invoice"):
+        assert secret not in raw
+    plan = restore_sheet_plan(records, "QA", raw)
+    issued, = plan.sheets
+    assert issued.criteria == ("AC-03", "AC-04") and issued.interaction
+    review = issued.reassessment
+    assert review.baseline == "baseline"
+    assert [(r.baseline_id, r.target_id) for r in review.links] == [
+        ("AC-01", "AC-03"), ("AC-01", "AC-04"),
+    ]
+    for row in review.changes:
+        assert row.previous_decision is None and row.current_decision is None
+        assert any("AC-01" in r and "accepted exception" in r for r in row.reasons)
+    assert all(not any(t.observation.model_dump().values()) for t in issued.sheet.checks)
+    assert "Private rationale" not in issued.sheet.export()
+    assert "Invoice totals include tax" not in issued.sheet.export()
+    one = json.loads(filled_sheet(issued.sheet.export()))
+    one["checks"].pop()
+    diff = compare_sheet_plan(records, "QA", raw, [json.dumps(one).encode()])
+    pending = restore_sheet_plan(records, "QA", diff.missing.model_dump_json().encode())
+    row, = pending.sheets
+    assert row.criteria == ("AC-04",) and row.reassessment.links == review.links[1:]
+    tampered = json.loads(raw)
+    tampered["sheets"][0]["reassessment"]["links"][0]["target_id"] = "AC-05"
+    with pytest.raises(ValueError):
+        restore_sheet_plan(records, "QA", json.dumps(tampered).encode())
+    output = tmp_path / "invalid.zip"
+    with pytest.raises(SystemExit):
+        main([*args[:-4], "--sheet-zip", plan.preview_sha256, "--output", str(output)])
+    assert not output.exists() and all(store.load(k) == v for k, v in records.items())
+
+
+def test_rewrite_requires_affected_decision_and_distinct_open_target(tmp_path):
+    from scopeproof_core.verification.sheet_pack import sheet_plan
+    from tests.storage.test_requirement_trace import trace_selection
+
+    store = JsonReviewStore(tmp_path)
+    _, baseline, decided, _ = trace_selection(store)
+    pair = [("baseline", "changed")]
+    records = {"baseline": baseline, "changed": decided}
+    for links in (
+        [("changed", "AC-01", "AC-02")],
+        [("changed", "AC-99", "AC-01")],
+        [("other", "AC-01", "AC-01")],
+        [("changed", "AC-01", "AC-01")] * 2,
+    ):
+        with pytest.raises(ValueError):
+            sheet_plan(records, "QA", [], reassessments=pair, recheck_links=links)
+    with pytest.raises(ValueError):
+        sheet_plan(records, "QA", [], recheck_links=[("changed", "AC-01", "AC-01")])
+
+
+def test_merge_two_earlier_decisions_into_one_blank_check_without_inheriting_either(tmp_path):
+    from scopeproof_core.reviews.lifecycle import append_resolution
+    from scopeproof_core.schemas.models import HumanDecision, ResolutionEvent
+    from scopeproof_core.verification.sheet_pack import restore_sheet_plan, sheet_plan
+
+    store = JsonReviewStore(tmp_path)
+    records = split_requirements(store)
+    previous = records["split"]
+    for cid in ("AC-03", "AC-04"):
+        previous = append_resolution(previous, ResolutionEvent(
+            criterion_id=cid, decision=HumanDecision.ACCEPTED_EXCEPTION,
+            comment="Private rationale", reviewer="Private reviewer",
+        ))
+    builds = {"split": previous, "anchor": store.load("anchor")}
+    request = sheet_plan(
+        builds, "QA", [], reassessments=[("split", "anchor")],
+        recheck_links=[("anchor", "AC-03", "AC-01"), ("anchor", "AC-04", "AC-01")],
+    )
+    plan = restore_sheet_plan(builds, "QA", request.model_dump_json().encode())
+    row, = plan.sheets
+    assert row.criteria == ("AC-01",) and len(row.reassessment.links) == 2
+    reasons = row.reassessment.changes[0].reasons
+    assert all(any(cid in s for s in reasons) for cid in ("AC-03", "AC-04"))
+    assert not any(row.sheet.checks[0].observation.model_dump().values())

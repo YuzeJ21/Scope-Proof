@@ -1568,6 +1568,8 @@ def _handoff(args: argparse.Namespace) -> int:
         replies = {}
     else:
         replies = _worksheet_replies(args)
+    if args.recheck_link and (not args.from_reassessment or args.from_assignment is not None):
+        raise ValueError("Select a baseline and target with --from-reassessment for each link.")
     if args.from_reassessment and (not args.plan_checks or args.from_ci):
         raise ValueError("Use --from-reassessment with --plan-checks separately from --from-ci.")
     if args.from_ci and not args.plan_checks:
@@ -1765,6 +1767,7 @@ def _handoff(args: argparse.Namespace) -> int:
                 plan = sheet_plan(
                     sources, args.reviewer, choices, manifests=planning_inputs,
                     reassessments=[(a, b) for a, b in args.from_reassessment], origins=origins,
+                    recheck_links=[(key, old, new) for key, old, new in args.recheck_link],
                 )
             plan = plan.with_interactions(sources, args.reviewer, args.check_together)
             if args.idea_request is not None:
@@ -3233,6 +3236,12 @@ def _parser() -> argparse.ArgumentParser:
         metavar=("REVIEW", "FIRST", "SECOND", "FOCUS"),
         help="Plan an ordered pair of selected checks. Choose overlap, order or exception. "
              "Repeat for another worksheet.",
+    )
+    handoff.add_argument(
+        "--recheck-link", nargs=3, action="append", default=[],
+        metavar=("TARGET", "BASELINE_AC", "TARGET_AC"),
+        help="With --from-reassessment, select one rewritten open check for an earlier "
+             "decision. Repeat for split or combined requirements.",
     )
     handoff.add_argument(
         "--from-reassessment", nargs=2, action="append", default=[],

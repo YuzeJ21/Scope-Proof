@@ -35,7 +35,7 @@ from scopeproof_core.storage.ci_queue import CIQueue, ci_queue
 from scopeproof_core.storage.discovery import DISCOVERY_PAGE_SIZE
 from scopeproof_core.storage.evidence_reuse import shared_evidence
 from scopeproof_core.storage.json_store import JsonReviewStore
-from scopeproof_core.storage.reassessment_queue import DecisionQueue, decision_queue
+from scopeproof_core.storage.reassessment_queue import DecisionPair, DecisionQueue, decision_queue
 from scopeproof_core.storage.requirement_trace import (
     EvidencePair,
     EvidenceSide,
@@ -1869,6 +1869,69 @@ def _trace(
     return None
 
 
+def _recheck_links(
+    pair: DecisionPair, sources: dict[str, ReviewState], token: str, reviewer: str,
+) -> list[tuple[str, str, str]]:
+    if pair.scope != "requirements_only" or not pair.affected:
+        return []
+    before = {c.criterion_id: c for c in sources[pair.baseline].bundle.criteria}
+    target = sources[pair.target].bundle
+    plans = verification_plans(target)
+    current = {c.criterion_id: c for c in target.criteria if c.criterion_id in plans}
+    decisions = {r.criterion_id: r.previous_decision for r in pair.affected}
+    options = [
+        cid for cid in decisions if any(c.text != before[cid].text for c in current.values())
+    ]
+    if not options:
+        return []
+    chosen = st.multiselect(
+        f"Earlier decisions to trace in {pair.target}", options,
+        key=f"rewrite_origins_{token}", max_selections=MAX_CHECKS,
+        format_func=lambda cid: f"{cid} · {before[cid].text[:100]}",
+        help="For a split or rewrite, choose each earlier decision and the open checks to revisit.",
+    )
+    links = []
+    for origin in chosen:
+        old = before[origin]
+        st.text(
+            f"Baseline {origin} · {decisions[origin].value.replace('_', ' ')} · "
+            f"{old.required_evidence_level.value} · {old.text}"
+        )
+        wording = {cid: c.text for cid, c in current.items() if c.text != old.text}
+        hints = {}
+        try:
+            search = RuleSearch.for_build(
+                old.text, wording, selection=f"{token}_{origin}", other=pair.target,
+                reviewer=reviewer,
+            )
+        except ValueError:
+            st.caption("Compare these definitions manually. The wording exceeds search limits.")
+        else:
+            for pointer, reason in search.leads().items():
+                hints.setdefault(search.ids[pointer.requirement - 1], reason)
+        labels = {
+            cid: f"{cid} · {hints.get(cid, 'Other open check')} · {text[:100]}"
+            for cid, text in wording.items()
+        }
+        selected = st.multiselect(
+            f"Rewritten checks in {pair.target} for {origin}",
+            list(dict.fromkeys([*hints, *labels])),
+            format_func=labels.__getitem__, key=f"rewrite_checks_{token}_{origin}",
+            max_selections=MAX_CHECKS,
+            help="Shared words are leads only. Select every target that needs independent review.",
+        )
+        for cid in selected:
+            c = current[cid]
+            st.text(f"Target {cid} · {c.required_evidence_level.value} · {c.text}")
+            links.append((pair.target, origin, cid))
+    if links:
+        st.caption(
+            "Each linked check will appear once. Earlier results and decisions stay with the "
+            "baseline. Choose any additional checks separately."
+        )
+    return links
+
+
 def _reassessment_pack(
     store: JsonReviewStore, sources: dict[str, ReviewState], queue: DecisionQueue, pin: str,
 ) -> None:
@@ -1878,7 +1941,13 @@ def _reassessment_pack(
         checks = [row for row in pair.affected if row.criterion_id in pair.open_checks]
         if pair.target_accepted or pair.scope == "unavailable":
             continue
-        if not checks and not any(lead.open_ids for lead in pair.wording_leads):
+        if not (
+            checks or any(lead.open_ids for lead in pair.wording_leads)
+            or (
+                pair.scope == "requirements_only" and pair.affected
+                and verification_plans(sources[pair.target].bundle)
+            )
+        ):
             continue
         target = sources[pair.target].review
         options.append((pair, checks))
@@ -1903,6 +1972,7 @@ def _reassessment_pack(
     reviewer = st.text_input("Reassessment reviewer", key="reassessment_reviewer").strip()
     choices = []
     pairs = []
+    links = []
     for i in selected:
         pair, rows = options[i]
         st.text(labels[i])
@@ -1934,14 +2004,20 @@ def _reassessment_pack(
                                 f"{label} · {criterion.criterion_id} · "
                                 f"{criterion.required_evidence_level.value} · {criterion.text}"
                             )
-        if len(ids) > MAX_CHECKS:
-            st.warning(f"Choose up to {MAX_CHECKS} of the {len(ids)} affected checks.")
-        chosen = st.multiselect(
-            f"Recheck in {pair.target}", ids,
-            default=proposed if len(proposed) <= MAX_CHECKS else [],
-            max_selections=MAX_CHECKS, key=f"recheck_rows_{pin}_{i}",
-            help="Clear all checks to omit this comparison.",
-        )
+        context = sha256(f"{pin}_{i}_{reviewer}".encode()).hexdigest()
+        selected_links = _recheck_links(pair, sources, context, reviewer)
+        links.extend(selected_links)
+        linked = list(dict.fromkeys(cid for _, _, cid in selected_links))
+        ids = [cid for cid in ids if cid not in linked]
+        chosen = []
+        if ids:
+            chosen = st.multiselect(
+                f"Recheck in {pair.target}", ids,
+                default=proposed if not linked and len(proposed) <= MAX_CHECKS else [],
+                max_selections=MAX_CHECKS, key=f"recheck_rows_{pin}_{i}_{bool(linked)}",
+                help="Clear all selections, including rewrite links, to omit this comparison.",
+            )
+        chosen = [*chosen, *linked]
         if chosen:
             pairs.append((pair.baseline, pair.target))
             choices.extend((pair.target, cid) for cid in chosen)
@@ -1951,7 +2027,10 @@ def _reassessment_pack(
         reports = _matched_ci(sources, choices, reviewer, input_key="recheck_ci_inputs")
         if reports is None:
             return
-        plan = sheet_plan(sources, reviewer, choices, manifests=reports, reassessments=pairs)
+        plan = sheet_plan(
+            sources, reviewer, choices, manifests=reports, reassessments=pairs,
+            recheck_links=links,
+        )
     except ValueError as error:
         st.warning(str(error))
         return

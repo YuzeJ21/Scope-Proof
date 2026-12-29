@@ -62,7 +62,15 @@ class _Review(_Entry):
     available: tuple[str, ...]
 
 
+class _RecheckLink(_Entry):
+    baseline_id: str = Field(pattern=r"^AC-[0-9]{2,}$")
+    target_id: str = Field(pattern=r"^AC-[0-9]{2,}$")
+
+
 class _Reassessment(_Entry):
+    links: tuple[_RecheckLink, ...] = Field(
+        default=(), max_length=MAX_CHECKS * MAX_CHECKS, exclude_if=lambda v: not v,
+    )
     baseline: LocalReviewId
     scope: Literal["analysis", "requirements_only"]
     changes: tuple[RecheckRow, ...] = Field(min_length=1, max_length=MAX_CHECKS)
@@ -85,6 +93,17 @@ class _Issued(_Entry):
     planned_ci: tuple[_Digest, ...] = Field(
         default=(), max_length=2, exclude_if=lambda digests: not digests,
     )
+
+
+def _selected_links(
+    sheets: Sequence[_Issued], missing: Sequence[tuple[str, str]] | None = None,
+) -> list[tuple[str, str, str]]:
+    include = set(missing) if missing is not None else None
+    return [
+        (s.review_id, link.baseline_id, link.target_id)
+        for s in sheets if s.reassessment for link in s.reassessment.links
+        if include is None or (s.review_id, link.target_id) in include
+    ]
 
 
 class _Worksheet(_Issued):
@@ -361,6 +380,7 @@ class SheetPlan(_PlanFields):
             interactions=interactions if interactions is not None else {
                 s.review_id: s.interaction for s in self.sheets if s.interaction
             },
+            recheck_links=_selected_links(self.sheets),
             reassessments=[(s.reassessment.baseline, s.review_id)
                            for s in self.sheets if s.reassessment],
             recoveries={s.review_id: s.recovery for s in self.sheets if s.recovery},
@@ -433,11 +453,14 @@ def sheet_plan(
     sources: Mapping[str, ReviewState], reviewer: str, choices: Sequence[tuple[str, str]],
     *, manifests: Mapping[str, Sequence[bytes]] | None = None,
     reassessments: Sequence[tuple[str, str]] = (),
+    recheck_links: Sequence[tuple[str, str, str]] = (),
     origins: Mapping[str, ReturnOrigin] | None = None,
 ) -> SheetPlan:
     """Validate each chosen report against its worksheet. Discard the bytes before returning."""
     reports = manifests or {}
-    selected = {key for key, _ in choices} or {target for _, target in reassessments}
+    selected = {key for key, _ in choices} | {key for key, _, _ in recheck_links}
+    if not selected:
+        selected = {target for _, target in reassessments}
     if reports.keys() - selected:
         raise ValueError("Choose checks for every review with a supplied CI manifest.")
     pins = {}
@@ -447,7 +470,7 @@ def sheet_plan(
         pins[key] = tuple(sha256(data).hexdigest() for data in files)
     return _assemble(
         sources, reviewer, choices, pins, reports=reports, reassessments=reassessments,
-        origins=origins,
+        recheck_links=recheck_links, origins=origins,
     )
 
 
@@ -487,6 +510,7 @@ def rule_sheet_plan(
 
 def _recheck(
     sources: Mapping[str, ReviewState], baseline: str, target: str, requested: list[str],
+    links: tuple[_RecheckLink, ...],
 ) -> _Reassessment:
     before, after = sources[baseline], sources[target]
     if (
@@ -515,13 +539,46 @@ def _recheck(
                 previous_decision=None, current_decision=decisions.get(cid),
                 disposition="Open check",
             )
+    if links:
+        prior = {row.criterion_id: row.previous_decision for row in brief.changes}
+        old = {c.criterion_id: c.text for c in before.bundle.criteria}
+        new = {c.criterion_id: c.text for c in after.bundle.criteria}
+        open_ids = set(brief.open_checks) | set(brief.other_open_checks)
+        reasons_by_target: dict[str, list[str]] = {}
+        for link in links:
+            origin, cid = link.baseline_id, link.target_id
+            decision = prior.get(origin)
+            if (
+                brief.scope != "requirements_only" or decision is None or cid not in open_ids
+                or old[origin] == new[cid]
+            ):
+                raise ValueError(
+                    "Link an affected earlier decision to an open check with different wording."
+                )
+            label = decision.value.replace("_", " ")
+            reasons_by_target.setdefault(cid, []).append(
+                f"Reviewer selected baseline {origin} ({label}) for comparison with {cid}"
+            )
+        for cid, reasons in reasons_by_target.items():
+            # A selected link records a question, never a reassignment of an earlier decision.
+            existing = eligible.get(cid)
+            eligible[cid] = RecheckRow(
+                criterion_id=cid, disposition="Open check",
+                previous_decision=existing.previous_decision if existing else None,
+                current_decision=decisions.get(cid),
+                reasons=(
+                    *(existing.reasons if existing else ()), *reasons,
+                    "Wording differs. Verify the target independently.",
+                ),
+            )
     if not eligible or set(requested) - eligible.keys():
         raise ValueError("Choose open checks tied to affected decisions on this baseline.")
     chosen = requested or list(eligible)
     if len(chosen) > MAX_CHECKS:
         raise ValueError(f"Select up to {MAX_CHECKS} affected checks per target.")
     return _Reassessment(
-        baseline=baseline, scope=brief.scope, changes=tuple(eligible[cid] for cid in chosen),
+        baseline=baseline, scope=brief.scope, links=links,
+        changes=tuple(eligible[cid] for cid in chosen),
     )
 
 
@@ -529,6 +586,7 @@ def _assemble(
     sources: Mapping[str, ReviewState], reviewer: str, choices: Sequence[tuple[str, str]],
     pins: Mapping[str, tuple[str, ...]], *, reports: Mapping[str, Sequence[bytes]] | None = None,
     reassessments: Sequence[tuple[str, str]] = (),
+    recheck_links: Sequence[tuple[str, str, str]] = (),
     questions: Mapping[str, tuple[QuestionRef, ...]] | None = None,
     scenarios: Mapping[str, tuple[str, ...]] | None = None,
     interactions: Mapping[str, InteractionGuide] | None = None,
@@ -560,7 +618,17 @@ def _assemble(
         ):
             raise ValueError("Choose one distinct saved baseline per selected target.")
         baselines[target] = baseline
-    if baselines and choices and {key for key, _ in choices} != baselines.keys():
+    links: dict[str, list[_RecheckLink]] = {}
+    seen = set()
+    for key, origin, cid in recheck_links:
+        if key not in baselines or (key, origin, cid) in seen:
+            raise ValueError("Use distinct rewrite links on selected reassessment targets.")
+        seen.add((key, origin, cid))
+        links.setdefault(key, []).append(_RecheckLink(baseline_id=origin, target_id=cid))
+        if cid not in selected[key]:
+            selected[key].append(cid)
+    chosen = {key for key, ids in selected.items() if ids}
+    if baselines and chosen and chosen != baselines.keys():
         raise ValueError("Select affected checks for each requested target only.")
     reviews = []
     sheets = []
@@ -574,7 +642,9 @@ def _assemble(
         ))
         reassessment = None
         if key in baselines:
-            reassessment = _recheck(sources, baselines[key], key, selected[key])
+            reassessment = _recheck(
+                sources, baselines[key], key, selected[key], tuple(links.get(key, ())),
+            )
             selected[key] = [row.criterion_id for row in reassessment.changes]
         if not selected[key]:
             continue
@@ -682,6 +752,7 @@ def restore_sheet_plan(
                 scenarios={s.review_id: s.scenarios for s in receipt.sheets},
                 interactions={s.review_id: s.interaction for s in receipt.sheets if s.interaction},
                 origins={s.review_id: s.from_return for s in receipt.sheets if s.from_return},
+                recheck_links=_selected_links(receipt.sheets),
                 reassessments=[(s.reassessment.baseline, s.review_id)
                                for s in receipt.sheets if s.reassessment],
             )
@@ -779,6 +850,7 @@ def compare_sheet_plan(
                 )
                 for s in plan.sheets
             },
+            recheck_links=_selected_links(plan.sheets, missing),
             reassessments=[
                 (row.reassessment.baseline, row.review_id) for row in plan.sheets
                 if row.reassessment and any(key == row.review_id for key, _ in missing)
