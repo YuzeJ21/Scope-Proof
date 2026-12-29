@@ -183,9 +183,9 @@ def _parallel_target(saved: CIStatusManifest, key: str) -> tuple[str, int] | Non
 def recovery_pin(
     suffix: str, uploads: list[tuple[BytesIO, bytes]], links: ReattachedLinks,
 ) -> str:
-    """Bind the preparation to the saved review and all live inputs, without retaining bytes."""
+    """Bind the live inputs independently of the saved decision history."""
     return sha256(repr((
-        suffix, st.session_state.get("saved_review_fingerprint"),
+        suffix,
         tuple(sha256(raw).digest() for _, raw in uploads),
         tuple(sha256(raw).digest() for _, raw in links.uploads),
     )).encode()).hexdigest()
@@ -202,7 +202,10 @@ def prepare_inspected_job(
         if comparison else (sha256(baseline).hexdigest(),)
     )
     try:
-        if pin != start.pin or fingerprints != start.plan.manifest_sha256:
+        if (
+            pin != start.pin or fingerprints != start.plan.manifest_sha256
+            or start.saved_fingerprint != st.session_state.get("saved_review_fingerprint")
+        ):
             raise ValueError
         start.require_current(bundle, st.session_state.get("decision_reviewer", ""))
     except ValueError:
@@ -454,7 +457,10 @@ def render_ci_continuation(
     draft_key: str | None = None, recovery: RecoveryStart | None = None,
 ) -> CIStatusView | None:
     """Attach an explicitly selected manifest pair to the current review for this session."""
-    if prepare_download is None and not draft_key:
+    locked = prepare_download is None and not draft_key
+    if locked and (
+        not recovery or not review_saved or st.session_state.get("final_acceptance_note_context")
+    ):
         st.caption(
             "Use a current review with confirmed criteria and resolve any pending inputs "
             "before attaching a saved CI comparison file."
@@ -504,7 +510,7 @@ def render_ci_continuation(
 
     reason = append_blocker(comparison)
     pin = ""
-    if not reason and review_saved and prepare_download is not None:
+    if not reason and review_saved and (prepare_download is not None or recovery):
         uploads = [(uploaded, payload)]
         pin = recovery_pin(key, uploads, links)
         if recovery:
@@ -512,8 +518,10 @@ def render_ci_continuation(
                 recovery, pin, bundle, comparison.current_manifest, comparison.current_payload,
                 links, uploads, prepare_download, before_note=before_note, comparison=comparison,
             )
-            if prepared is not None:
+            if prepared is not None or "prepare_recovery" in st.session_state:
                 return prepared
+    if locked:
+        return None
     if reason:
         st.caption(f"Appending a rerun is unavailable. {reason}")
     else:

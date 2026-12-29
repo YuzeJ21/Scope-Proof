@@ -20,6 +20,7 @@ from apps.web.ci_attempt_search import render_attempt_search
 from apps.web.ci_discovery import (
     IssueBaseline,
     changed_issue_number,
+    continue_recovery_after_decision,
     criterion_editor_values,
     keep_saved_issue_wording,
     render_linked_requirements,
@@ -3847,6 +3848,9 @@ else:
                     st.session_state["review_state"] = review_state
                     st.session_state["bundle"] = review_state.bundle
                     bundle = review_state.bundle
+                    continue_recovery_after_decision(
+                        inspection_fingerprint, review_state, decision_reviewer,
+                    )
                     continue_return_after_decision(
                         inspection_fingerprint, review_state, selected_id, decision_reviewer,
                     )
@@ -4377,6 +4381,9 @@ else:
                         st.session_state["review_state"] = review_state
                         st.session_state["bundle"] = review_state.bundle
                         bundle = review_state.bundle
+                        continue_recovery_after_decision(
+                            inspection_fingerprint, review_state, normalized_runtime_reviewer,
+                        )
                         continue_return_after_decision(
                             inspection_fingerprint, review_state, selected_id,
                             normalized_runtime_reviewer,

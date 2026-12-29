@@ -647,8 +647,10 @@ job. Check the actual checkout before entering the tested commit for JUnit.
 The workbench reuses the inspected job and original manifest or comparison.
 Skipped jobs are excluded. Preparation is unavailable if replacing the earlier
 input would drop a conflicting run or mapping. Review the combined results
-and confirm explicitly. Keep the new comparison file before switching reviews
-or choosing **Return to original CI**.
+and confirm explicitly. The combined results stay visible while you draft
+and save criterion decisions in this session. Downloads pause during edits.
+Save the new comparison file before switching reviewers, opening a final
+note, changing reviews or choosing **Return to original CI**.
 
 **Add scenario guides** works with or without an assistant. Choose cases for
 limits, conditions, rate windows or prohibitions. Inspect each source sentence,

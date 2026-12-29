@@ -2335,6 +2335,29 @@ def test_recover_inspected_job_into_the_original_ci_without_another_lookup(
     result = load_ci_continuation(state.bundle, comparison_file().encode())
     assert result.previous_payload == payload and result.current_payload == download().encode()
     assert app.button(key="add_final_acceptance_note").disabled
+    if mode in ("manifest", "saved"):
+        app.selectbox(key="resolution_decision").set_value(HumanDecision.CHANGE_REQUIRED).run()
+        app.text_area(key="resolution_note").set_value("Investigate the conflicting job.").run()
+        assert not app.exception
+        assert confirmations() and confirmations()[0].value
+        assert any("Conflicting" in str(d.value) for d in app.dataframe)
+        assert not any(b.label in ("Download prepared manifest", _RESUME_FILE_DOWNLOAD)
+                       for b in app.get("download_button"))
+        _expired(download)
+        _expired(comparison_file)
+        assert record.read_bytes() == before
+        click("Save resolution")
+        updated = store.load(state.review.review_id)
+        assert updated.resolution_events[-1].decision == HumanDecision.CHANGE_REQUIRED
+        assert not updated.review.final_acceptance
+        assert confirmations() and confirmations()[0].value
+        assert any("Conflicting" in str(d.value) for d in app.dataframe)
+        download, comparison_file = downloads[-1], comparison_files[-1]
+        assert json.loads(download())["runs"] == rows
+        assert load_ci_continuation(updated.bundle, comparison_file().encode()).current_payload == (
+            result.current_payload
+        )
+        before = record.read_bytes()
     if mode == "saved":
         click("Return to original CI")
         assert comparison_files[-1]() == export_ci_continuation(pair)

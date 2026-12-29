@@ -1862,8 +1862,11 @@ def confirm_preparation(
         archives.summary_artifacts, sorted(archives.xml_checks),
     )
     base = sha256(repr(inputs).encode()).hexdigest()
+    # An inspected job already has the attempt preview needed to check its reports.
+    # Discovery for other preparations remains hidden while a decision is being drafted.
+    inspected = archives.recovery_job is not None
     binding = _archive_confirmation_key(
-        base, archives, discovery_hidden=prepare_download is None,
+        base, archives, discovery_hidden=prepare_download is None and not inspected,
     )
     if not st.checkbox(
         "I confirm the tested commit, selected attempts and test mappings for this review",
@@ -1877,14 +1880,16 @@ def confirm_preparation(
     if prepare_download is None:
         st.info("Resolve pending review changes before downloading a report.")
         if (
-            not st.session_state.get("final_acceptance_note_context")
+            (not inspected and not st.session_state.get("final_acceptance_note_context"))
             or st.session_state.get("ci_note_display") == "visible"
         ):
             return None
         # Discovery is hidden during editing. Never refresh away a ZIP attribution
         # warning that cannot be recomputed from the supplied reports alone.
-        if not archives.historical and "ci_archive_confirmation" in st.session_state and any(
-            getattr(upload, "name", "").lower().endswith(".zip") for upload, _ in uploads
+        if (
+            not inspected and not archives.historical
+            and "ci_archive_confirmation" in st.session_state
+            and any(getattr(upload, "name", "").lower().endswith(".zip") for upload, _ in uploads)
         ):
             st.caption(
                 "GitHub ZIP attribution needs another inspection. Finish or clear the note "

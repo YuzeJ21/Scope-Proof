@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from difflib import unified_diff
 from hashlib import sha256
@@ -57,8 +57,10 @@ from scopeproof_core.schemas.models import (
     PullRequestSnapshot,
     Review,
     ReviewBundle,
+    ReviewState,
     source_text_sha256,
 )
+from scopeproof_core.storage.json_store import JsonReviewStore
 from scopeproof_core.verification.recovery import RecoveryChecklist
 
 
@@ -942,6 +944,7 @@ class RecoveryStart:
     preview: AttemptPreview
     job_id: int
     nonce: str
+    saved_fingerprint: str
 
     def require_current(self, bundle: ReviewBundle, reviewer: str) -> None:
         run = self.preview.attempt
@@ -959,6 +962,21 @@ class RecoveryStart:
             )
         ):
             raise ValueError("Inspect the missing attempt and its jobs again.")
+
+
+def continue_recovery_after_decision(previous: str, updated: ReviewState, reviewer: str) -> None:
+    """Expect only this local decision. The next render must still match the actual save."""
+    start = st.session_state.get("prepare_recovery")
+    if not start or not updated.bundle or start.saved_fingerprint != previous:
+        return
+    try:
+        start.require_current(updated.bundle, reviewer)
+    except ValueError:
+        st.session_state.pop("prepare_recovery", None)
+        return
+    st.session_state["prepare_recovery"] = replace(
+        start, saved_fingerprint=JsonReviewStore.state_fingerprint(updated),
+    )
 
 
 def _begin_recovery(key: str, start: RecoveryStart, live: Callable[[], str]) -> None:
@@ -1067,8 +1085,9 @@ def render_recovery_lookup(
             format_func=options.__getitem__, key=f"recover_job_{key}_{details.jobs_checked_at}",
             help="Check which job produced the report. A run-wide artifact list cannot tell you.",
         )
-        if selection is not None:
-            start = RecoveryStart(preparation_pin, plan, details, selection, uuid4().hex)
+        saved = st.session_state.get("saved_review_fingerprint")
+        if selection is not None and saved:
+            start = RecoveryStart(preparation_pin, plan, details, selection, uuid4().hex, saved)
             st.button(
                 "Prepare the selected job report", key=f"prepare_job_{key}_{selection}",
                 on_click=_begin_recovery, args=(key, start, live),

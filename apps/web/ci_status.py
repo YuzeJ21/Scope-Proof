@@ -371,6 +371,8 @@ def render_criterion_ci_status(
             statuses = criterion_ci_statuses(bundle)
         if uploaded is not None and manifest is not None and handoff_directory:
             st.caption("CI source: manual upload.")
+        if recovery and manifest:
+            st.caption("Original CI before recovery. Updated results appear below.")
         st.table(
             [
                 {"Criterion": item.criterion_id, "CI status": CI_STATUS_LABELS[item.status]}

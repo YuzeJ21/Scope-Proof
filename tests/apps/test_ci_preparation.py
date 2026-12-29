@@ -711,6 +711,13 @@ def test_constructed_ticket_to_rerun_decision_and_report(tmp_path, monkeypatch):
     assert "New failures 1" in html and "77/attempts/2" in html
     assert not app.session_state["review_state"].resolution_events
     app.text_input(key="decision_reviewer").set_value("Constructed reviewer").run()
+    assert not _by_label(app.checkbox, _CONFIRM).value
+    assert not any(b.label == "Download CI comparison" for b in app.get("download_button"))
+    with pytest.raises(DeferredExportUnavailable):
+        issued()
+    _by_label(app.checkbox, _CONFIRM).check().run()
+    issued = reports[-1]
+    assert "New failures 1" in issued()
     app.selectbox(key="resolution_decision").set_value(HumanDecision.CHANGE_REQUIRED).run()
     app.text_area(key="resolution_note").set_value("Investigate the reported CSV failure.").run()
     assert not any(b.label == "Download CI comparison" for b in app.get("download_button"))
@@ -755,9 +762,8 @@ def _check_resumed_discovery(app, packages, state):
         _by_label(app.checkbox, "Append a rerun").check().run()
         refresh.assert_not_called()
         _by_label(app.button, "Refresh GitHub runs").click().run()
-        _by_label(app.selectbox, "Workflow run").select(77).run()
         inspect.assert_not_called()
-        _by_label(app.button, "Inspect attempt").click().run()
+        _by_label(app.button, "Inspect later attempt 3 · Run 77").click().run()
         xml = b'<testsuite name="s"><testcase name="csv"/></testsuite>'
         _upload(app, "New rerun results", "third.xml", xml)
         assert not _by_label(app.text_input, "New rerun run ID").value
