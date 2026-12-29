@@ -3055,3 +3055,48 @@ def test_trace_an_unnumbered_job_from_an_accepted_review():
         assert any("Skipped job 42" in w.value for w in app.warning)
         assert app.session_state["review_state"] == state
         assert before == path.read_bytes()
+
+
+def test_revisit_cross_zip_failure_and_expire_when_the_proposal_changes(
+    monkeypatch, capsys, tmp_path,
+):
+    from scopeproof_core.cli import main
+    from tests.verification.test_issue_assignments import split_ci_args, split_ci_assignments
+
+    store = JsonReviewStore(default_local_review_directory())
+    states, files = split_ci_assignments(store)
+    first, second, original_b, original_a, proposed = files
+    downloads = _capture_downloads(monkeypatch, "Download issue assignments")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(states)).run()
+    app.toggle(key="track_worksheets").set_value(True).run()
+    app.file_uploader(key="issued_worksheets").set_value(
+        ("one.zip", first, "application/zip"),
+    ).run()
+    app.text_input(key="handoff_reviewer").set_value("QA").run()
+    app.toggle(key="issue_assignments").set_value(True).run()
+    picker = next(f for f in app.file_uploader if f.label == "Other issued worksheet ZIPs")
+    picker.set_value([("two.zip", second, "application/zip")]).run()
+    app.toggle(key="track_assignment_ci").set_value(True).run()
+
+    def reports(label, data):
+        upload = next(f for f in app.file_uploader if f.label == label)
+        files = [(f"ci-{n}.json", x, "application/json") for n, x in enumerate(data)]
+        upload.set_value(files).run()
+        assert not app.exception
+
+    reports("Original assignment CI files", [original_b, original_a])
+    reports("Proposed assignment reruns", [proposed])
+    assert any("Opposing results across builds" in w.value for w in app.warning)
+    table, = [d.value for d in app.dataframe if "In this assignment" in d.value]
+    row = table[(table["ZIPs"] == "2") & (table["Check"] == "AC-01")].iloc[0]
+    assert "Failure" in row["CI follow-up"]
+    assert any("Revisit saved decision" in s for s in table["CI follow-up"])
+    read = downloads[-1]
+    assert main(split_ci_args(store, states, files, tmp_path)) == 0
+    assert read() == capsys.readouterr().out
+    reports("Proposed assignment reruns", [proposed.replace(b"failed", b"skipped")])
+    assert not any("Opposing results across builds" in w.value for w in app.warning)
+    with pytest.raises(DeferredExportUnavailable):
+        read()
+    assert all(store.load(k) == s for k, s in states.items())

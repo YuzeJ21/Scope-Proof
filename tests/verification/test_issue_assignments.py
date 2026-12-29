@@ -199,3 +199,72 @@ def test_compare_separate_batches_and_dispute_overlaps_before_reissuing(tmp_path
             main(invalid)
         assert not capsys.readouterr().out and not dest.exists()
     assert all(store.load(key) == state for key, state in states.items())
+
+
+def split_ci_assignments(store):
+    from tests.storage.test_ci_queue import cited_run
+
+    states = split_reviews()
+    url = "https://ci.example.org/reused"
+    original = cited_run(states["a"], url, cid="AC-02")
+    second = cited_run(states["b"], "https://ci.example.org/initial")
+    proposed = cited_run(states["b"], url, "failed")
+    files = []
+    for key, cid, raw in (("a", "AC-02", original), ("b", "AC-01", second)):
+        plan = sheet_plan(states, "QA", [(key, cid)], manifests={key: [raw]})
+        files.append(plan.archive(plan.preview_sha256))
+    states["a"] = append_resolution(states["a"], ResolutionEvent(
+        criterion_id="AC-02", decision=HumanDecision.ACCEPTED_EXCEPTION,
+        comment="PRIVATE reason", reviewer="QA",
+    ))
+    for state in states.values():
+        store.save(state)
+    return states, (*files, second, original, proposed)
+
+
+def split_ci_args(store, states, files, directory):
+    args = ["handoff", *states, "--storage-dir", str(store.directory), "--reviewer", "QA",
+            "--issue-assignments"]
+    flags = ["--track-worksheets", "--also-issued", "--manifest", "--manifest", "--compare-rerun"]
+    for i, (flag, raw) in enumerate(zip(flags, files, strict=True)):
+        path = directory / f"file-{i}"
+        path.write_bytes(raw)
+        args.extend((flag, str(path)))
+    return args
+
+
+def test_reconcile_reruns_across_split_issue_assignments(tmp_path, capsys):
+    from hashlib import sha256
+
+    store = JsonReviewStore(tmp_path / "saved")
+    states, files = split_ci_assignments(store)
+    args = split_ci_args(store, states, files, tmp_path)
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    assert all(t not in raw for t in ("PRIVATE", "private_shared", "private_job", "https:"))
+    report = json.loads(raw)
+    a, b = report["issues"][0]["rules"][1]["checks"]
+    assert a["decision"] == "accepted_exception"
+    assert a["rerun"]["action"] == "Revisit saved decision"
+    assert b["rerun"]["file_number"] == 1 and b["rerun"]["sheet_number"] == 2
+    assert "Failure" in b["rerun"]["signals"]
+    assert all("Opposing results across builds" in r["rerun"]["signals"] for r in (a, b))
+    one, two = report["ci_inputs"]
+    assert one["zip_number"] == 1 and one["review_id"] == "a"
+    assert two["zip_number"] == 2 and two["proposed_sha256"] == sha256(files[-1]).hexdigest()
+    assert two["planned_ci"] == [sha256(files[2]).hexdigest()]
+    group, = report["shared_sources"]
+    assert group["opposing_results"] and {u["role"] for u in group["uses"]} == {
+        "current", "proposed",
+    }
+    overlap = sheet_plan(states, "QA", [("b", "AC-03")])
+    duplicate = tmp_path / "overlap.zip"
+    duplicate.write_bytes(overlap.archive(overlap.preview_sha256))
+    for invalid in (
+        args[:-6] + args[-4:], args + args[-2:],
+        [*args, "--also-issued", str(duplicate)],
+    ):
+        with pytest.raises(SystemExit):
+            main(invalid)
+        assert not capsys.readouterr().out
+    assert all(store.load(k) == state for k, state in states.items())

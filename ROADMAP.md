@@ -154,7 +154,9 @@ Compare confirmed wording across distinct PRs citing the same dated issue
 offline. Inspect different decisions and missing matches. Open one check or
 prepare separate blank worksheets without transferring evidence between PRs.
 Compare issued ZIPs with those PRs after decisions. Flag overlapping
-requests without crediting one response twice. Issue selected open checks
+requests without crediting one response twice. Compare reruns across
+distinct reviews in separate ZIPs, including conflicting results on shared
+sources and their effects on earlier decisions. Issue selected open checks
 outside the supplied assignments separately. Keep unexpected returns and
 changed contexts out of new assignments.
 For a live comparison, check the closing reference before and after the

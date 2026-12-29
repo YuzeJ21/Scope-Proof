@@ -3011,12 +3011,35 @@ def _track_assignments(
     store: JsonReviewStore, expected: dict[str, str],
     sources: dict[str, ReviewState], reviewer: str, issued: bytes, payloads: tuple[bytes, ...],
 ) -> InboxTarget | None:
+    across_issues = len(sources) > 1 and st.toggle(
+        "Check assignments across shared issues", key="issue_assignments",
+        help="Find open checks outside this ZIP on PRs citing the same dated GitHub issue.",
+    )
+    others = []
+    if across_issues:
+        uploads = st.file_uploader(
+            "Other issued worksheet ZIPs", type=["zip"], accept_multiple_files=True,
+            key=f"other_assignments_{sha256(issued).hexdigest()}", max_upload_size=6,
+            help="Optional. Same reviewer, up to ten blank sheets total across all ZIPs.",
+        )
+        if (
+            len(uploads) >= DISCOVERY_PAGE_SIZE
+            or sum(item.size for item in uploads) + len(issued) > MAX_WORKBOOK_BYTES
+        ):
+            st.warning("Choose up to ten worksheets within the original ZIP size limit.")
+            return None
+        others = [item.getvalue() for item in uploads]
     originals, proposals = [], []
     if st.toggle(
         "Compare CI reruns with assignments", key="track_assignment_ci",
         help="Compare reports with the original ZIP, including checks already decided.",
     ):
         key = sha256(issued).hexdigest()
+        if others:
+            st.caption(
+                "Match original files and proposals across all selected ZIPs. Choose a single "
+                "worksheet per saved review for this comparison."
+            )
         originals = st.file_uploader(
             "Original assignment CI files", type=["json"], accept_multiple_files=True,
             key=f"tracked_inputs_{key}", max_upload_size=_CI_UPLOAD_MB,
@@ -3041,9 +3064,11 @@ def _track_assignments(
     )
     if reference is not None and reference.size > MAX_PLAN_BYTES:
         raise ValueError("Choose a reassessment plan up to 1 MiB.")
+    reports = [f.getvalue() for f in originals]
+    updates = [f.getvalue() for f in proposals]
     progress = assignment_progress(
         sources, reviewer, issued, payloads,
-        manifests=[f.getvalue() for f in originals], reruns=[f.getvalue() for f in proposals],
+        manifests=() if others else reports, reruns=() if others else updates,
         reassessment_plan=reference.getvalue() if reference is not None else None,
     )
     st.caption(progress.guidance)
@@ -3062,25 +3087,13 @@ def _track_assignments(
         or r.response in ("Repeated", "Changed plan", "Unrequested") for r in progress.checks
     ):
         st.warning("Check changed or disputed entries separately against the original records.")
-    if len(sources) > 1 and st.toggle(
-        "Check assignments across shared issues", key="issue_assignments",
-        help="Find open checks outside this ZIP on PRs citing the same dated GitHub issue.",
-    ):
-        uploads = st.file_uploader(
-            "Other issued worksheet ZIPs", type=["zip"], accept_multiple_files=True,
-            key=f"other_assignments_{progress.issued_sha256}", max_upload_size=6,
-            help="Optional. Same reviewer, up to ten blank sheets total across all ZIPs.",
+    if across_issues:
+        comparison = compare_issued(
+            sources, reviewer, issued, payloads, progress, others,
+            manifests=reports if others else (), reruns=updates if others else (),
         )
-        if (
-            len(uploads) >= DISCOVERY_PAGE_SIZE
-            or sum(item.size for item in uploads) + len(issued) > MAX_WORKBOOK_BYTES
-        ):
-            st.warning("Choose up to ten worksheets within the original ZIP size limit.")
-            return None
-        others = [item.getvalue() for item in uploads]
-        comparison = compare_issued(sources, reviewer, issued, payloads, progress, others)
         selection = sha256(progress.model_dump_json().encode())
-        for raw in (*payloads, *others):
+        for raw in (*payloads, *others, *reports, *updates):
             selection.update(sha256(raw).digest())
         token = selection.hexdigest()
         target, choices = render_issue_assignments(comparison, store, expected, sources, token)

@@ -607,8 +607,15 @@ repeat `--also-issued FILE.zip` on both commands below. Keep the same
 reviewer and use at most ten sheets within the original combined size
 limit. ZIP 1 is the original. Additional ZIPs follow selection order.
 A check in more than one ZIP is flagged for separate inspection. No answer
-is credited to either batch in that case. Inspect CI follow-ups for one
-batch at a time with that ZIP as the original.
+is credited to either batch in that case.
+
+For distinct reviews, turn on **Compare CI reruns with assignments** or
+supply `--manifest` and `--compare-rerun` on the tracking command. Use
+the original files from any selected ZIP. Proposals need all their
+original inputs. Sheet numbers continue across ZIPs in selection order.
+Check the shared citation table for opposing results, including on a
+build where no rerun was supplied. If two ZIPs contain the same review,
+compare their CI separately to avoid attributing a result twice.
 
 ```sh
 scopeproof handoff REVIEW_A REVIEW_B --reviewer QA --issue-assignments \

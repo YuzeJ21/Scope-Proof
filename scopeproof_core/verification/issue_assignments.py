@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from scopeproof_core.reviews.ci_shared_sources import SharedCISource
 from scopeproof_core.reviews.historical_analysis import Fingerprint
 from scopeproof_core.schemas.models import (
     GITHUB_REPOSITORY_PATTERN,
@@ -21,11 +22,13 @@ from scopeproof_core.verification.assignment_progress import (
     AssignmentRerun,
     CurrentStatus,
     ResponseStatus,
+    _track_reruns,
     assignment_progress,
 )
 from scopeproof_core.verification.plan import verification_plans
 from scopeproof_core.verification.sheet_pack import SheetPlan, sheet_plan
-from scopeproof_core.verification.worksheet_archive import MAX_WORKBOOK_BYTES
+from scopeproof_core.verification.worksheet_archive import MAX_WORKBOOK_BYTES, WorksheetArchive
+from scopeproof_core.verification.worksheet_ci import compare_workbook_reruns, workbook_inputs
 
 
 class _Row(BaseModel, strict=True, frozen=True, extra="forbid", hide_input_in_errors=True):
@@ -61,7 +64,21 @@ class IssueGroup(_Row):
     changed_contexts: tuple[LocalReviewId, ...]
 
 
+class IssueInputs(_Row):
+    zip_number: int = Field(ge=1, le=DISCOVERY_PAGE_SIZE)
+    sheet_number: int = Field(ge=1, le=DISCOVERY_PAGE_SIZE)
+    review_id: LocalReviewId
+    planned_ci: tuple[Fingerprint, ...] = Field(max_length=2)
+    missing_originals: bool
+    file_number: int | None = Field(ge=1, le=DISCOVERY_PAGE_SIZE)
+    proposed_sha256: Fingerprint | None
+
+
 class IssueAssignments(_Row):
+    ci_inputs: tuple[IssueInputs, ...] = Field(
+        default=(), max_length=DISCOVERY_PAGE_SIZE, exclude_if=lambda v: not v,
+    )
+    shared_sources: tuple[SharedCISource, ...] = Field(default=(), exclude_if=lambda v: not v)
     format: Literal["scopeproof-issue-assignments-v1"] = "scopeproof-issue-assignments-v1"
     issued_sha256: Fingerprint
     additional_sha256: tuple[Fingerprint, ...] = Field(
@@ -70,8 +87,9 @@ class IssueAssignments(_Row):
     issues: tuple[IssueGroup, ...]
     excluded: tuple[LocalReviewId, ...]
     guidance: str = (
-        "ZIP 1 is the original. Other ZIPs follow selection order. CI follow-ups apply only "
-        "to ZIP 1. Inspect overlapping assignments separately. Other assignments may exist. "
+        "ZIP 1 is the original. Other ZIPs follow selection order. Number sheets across ZIPs "
+        "in that order. Proposed file numbers follow upload order. Missing reports leave "
+        "verification open. Check overlapping ZIPs separately. Other assignments may exist. "
         "Matching text cannot transfer evidence or decisions. Absent wording may be "
         "rewritten or out of scope. Check changed contexts and unrequested returns separately. "
         "A returned observation does not establish verification."
@@ -92,7 +110,8 @@ class IssueAssignments(_Row):
 
 def compare_issued(
     sources: Mapping[str, ReviewState], reviewer: str, issued: bytes, files: Sequence[bytes],
-    progress: AssignmentProgress, others: Sequence[bytes],
+    progress: AssignmentProgress, others: Sequence[bytes], *,
+    manifests: Sequence[bytes] = (), reruns: Sequence[bytes] = (),
 ) -> IssueAssignments:
     """Preserve the total blank worksheet budget. Match each return to each original separately."""
     if (
@@ -114,12 +133,43 @@ def compare_issued(
         if count > DISCOVERY_PAGE_SIZE:
             raise ValueError("Choose at most ten blank worksheets across all ZIPs.")
         summaries.append(extra)
-    return issue_assignments(sources, *summaries)
+    if not manifests and not reruns:
+        return issue_assignments(sources, *summaries)
+    if not manifests or not reruns or progress.reruns:
+        raise ValueError("Compare the original CI inputs and proposals together across all ZIPs.")
+
+    # Match against every sheet before considering which originals the reviewer supplied.
+    # A repeated review cannot be disambiguated by filename or by omitting a report.
+    members = [
+        (n, sheet) for n, data in enumerate((issued, *others), 1)
+        for sheet in WorksheetArchive.read(data, issued_only=True).sheets
+    ]
+    if len({s.context.review_id for _, s in members}) != len(members):
+        raise ValueError("Select one sheet per review for CI. Inspect overlapping ZIPs separately.")
+    book = WorksheetArchive(sheets=tuple(s for _, s in members))
+    comparison = compare_workbook_reruns(book, workbook_inputs(book, manifests), reruns)
+    checks = [
+        c for batch in summaries for c in batch.checks if c.current != "Outside assignment"
+    ]
+    linked = _track_reruns(book, sources, checks, comparison)
+    matched = {r.sheet_number: r for r in comparison.matches}
+    inputs = tuple(IssueInputs(
+        zip_number=n, sheet_number=i, review_id=sheet.context.review_id,
+        planned_ci=sheet.planned_ci, missing_originals=i in comparison.missing_originals,
+        file_number=matched[i].file_number if i in matched else None,
+        proposed_sha256=matched[i].report.proposed_sha256 if i in matched else None,
+    ) for i, (n, sheet) in enumerate(members, 1))
+    return issue_assignments(
+        sources, *summaries, ci_inputs=inputs, shared_sources=comparison.shared_sources,
+        follow_ups={(r.review_id, r.criterion_id): r.rerun for r in linked if r.rerun},
+    )
 
 
 def issue_assignments(
     sources: Mapping[str, ReviewState], progress: AssignmentProgress,
-    *additional: AssignmentProgress,
+    *additional: AssignmentProgress, ci_inputs: tuple[IssueInputs, ...] = (),
+    shared_sources: tuple[SharedCISource, ...] = (),
+    follow_ups: Mapping[tuple[str, str], AssignmentRerun] | None = None,
 ) -> IssueAssignments:
     packet = handoff_from_sources(sources)
     pins = {r.review_id: r.state_fingerprint for r in packet.records}
@@ -169,7 +219,7 @@ def issue_assignments(
                     zip_numbers=tuple(n for n, _ in found or ()),
                     assignment=scope, response=assigned.response if assigned else None,
                     current=assigned.current if assigned else None,
-                    rerun=assigned.rerun if assigned else None,
+                    rerun=(follow_ups or {}).get((rid, cid), assigned.rerun) if assigned else None,
                     can_assign=not changes and found is None and cid in open_ids[rid],
                 ))
             rules.append(IssueWork(
@@ -181,6 +231,7 @@ def issue_assignments(
             rules=tuple(rules), changed_contexts=changes,
         ))
     return IssueAssignments(
+        ci_inputs=ci_inputs, shared_sources=shared_sources,
         issued_sha256=progress.issued_sha256, issues=tuple(groups),
         additional_sha256=tuple(item.issued_sha256 for item in additional),
         excluded=tuple(sorted(sources.keys() - included)),

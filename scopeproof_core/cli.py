@@ -1824,12 +1824,15 @@ def _handoff(args: argparse.Namespace) -> int:
         planning_inputs = planned_ci_files(sources, planning_uploads)
         if args.track_worksheets is not None:
             progress = assignment_progress(
-                sources, args.reviewer, issued, sheets, manifests=return_uploads, reruns=proposals,
-                reassessment_plan=trace_plan,
+                sources, args.reviewer, issued, sheets,
+                manifests=() if other_zips else return_uploads,
+                reruns=() if other_zips else proposals, reassessment_plan=trace_plan,
             )
             if args.issue_assignments:
                 _print_check(compare_issued(
                     sources, args.reviewer, issued, sheets, progress, other_zips,
+                    manifests=return_uploads if other_zips else (),
+                    reruns=proposals if other_zips else (),
                 ).export())
                 return 0
             report = (

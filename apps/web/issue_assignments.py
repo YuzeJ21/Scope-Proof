@@ -53,6 +53,33 @@ def render_issue_assignments(
     if report.additional_sha256:
         for n, digest in enumerate((report.issued_sha256, *report.additional_sha256), 1):
             st.text(f"ZIP {n} · SHA-256 {digest}")
+    if report.ci_inputs:
+        for source in report.ci_inputs:
+            if source.file_number is not None:
+                status = f"Proposed file {source.file_number} · SHA-256 {source.proposed_sha256}"
+            elif not source.planned_ci:
+                status = "No CI planned"
+            elif source.missing_originals:
+                status = "Missing original CI"
+            else:
+                status = "No proposed report"
+            st.text(
+                f"ZIP {source.zip_number} · Sheet {source.sheet_number} · "
+                f"{source.review_id} · {status}"
+            )
+        if any(group.opposing_results for group in report.shared_sources):
+            st.warning(
+                "Opposing results across builds cite the same source. Recheck the original "
+                "reports before relying on either decision."
+            )
+        if report.shared_sources:
+            st.dataframe([{
+                "Shared citation": i, "Kind": group.kind, "Sheet": use.sheet_number,
+                "Input": use.role, "Report row": use.report_row,
+                "Checks": ", ".join(use.criterion_ids),
+                "Opposing results": ", ".join(use.opposed_criteria),
+            } for i, group in enumerate(report.shared_sources, 1) for use in group.uses],
+                hide_index=True)
     groups = {f"{g.repository} #{g.issue_number}": g for g in report.issues}
     name = st.selectbox("Issue to reconcile", list(groups), key=f"assignment_group_{pin}")
     issue = groups[name]
