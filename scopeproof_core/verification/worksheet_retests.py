@@ -101,6 +101,19 @@ def plan_retests(
     return _selection(sheet, pinned_reports(sheet, files), only=only)
 
 
+def _reasons(rows: RetestRows, conflicting: bool) -> list[_Reason]:
+    reasons = []
+    if conflicting or (rows.passed_rows and rows.failed_rows):
+        reasons.append("Conflicting outcomes")
+    if rows.failed_rows:
+        reasons.append("Failure")
+    if rows.skipped_rows:
+        reasons.append("Skipped alongside a pass" if rows.passed_rows else "Skipped")
+    if not (rows.passed_rows or rows.failed_rows or rows.skipped_rows):
+        reasons.append("Other commit only" if rows.other_commit_rows else "Missing result")
+    return reasons
+
+
 def _selection(
     sheet: VerificationSheet, reports: PinnedReports, *, only: str | None = None,
 ) -> RetestSelection:
@@ -127,15 +140,7 @@ def _selection(
     items, names = [], []
     for test, refs in links.items():
         now = RetestRows(**report_rows_for_test(current, test, head))
-        reasons = []
-        if test in conflicts or (now.passed_rows and now.failed_rows):
-            reasons.append("Conflicting outcomes")
-        if now.failed_rows:
-            reasons.append("Failure")
-        if now.skipped_rows:
-            reasons.append("Skipped alongside a pass" if now.passed_rows else "Skipped")
-        if not (now.passed_rows or now.failed_rows or now.skipped_rows):
-            reasons.append("Other commit only" if now.other_commit_rows else "Missing result")
+        reasons = _reasons(now, test in conflicts)
         if test in lost:
             reasons.append("Earlier execution missing")
         if reasons:
@@ -165,15 +170,82 @@ class RetestTrace(_Entry):
     different_source_rows: tuple[_Row, ...]
 
 
+class FollowUpTest(_Entry):
+    links: tuple[_Position, ...] = Field(min_length=1)
+    assigned_links: tuple[_Position, ...]
+    original_number: int | None = Field(ge=1, le=MAX_TEST_MAPPINGS)
+    reasons: tuple[_Reason | Literal["No distinct pass source"], ...] = Field(min_length=1)
+    earlier: RetestRows | None
+    assigned: RetestRows
+    proposed: RetestRows
+
+
+class FollowUpPlan(_Entry):
+    original_plan_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    proposed_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    tests: tuple[FollowUpTest, ...] = Field(max_length=MAX_TEST_MAPPINGS)
+    removed_links: tuple[_Position, ...] = Field(max_length=MAX_TEST_MAPPINGS)
+    unmapped: tuple[Annotated[str, Field(pattern=r"^AC-[0-9]{2,}$")], ...]
+    guidance: str = (
+        "Use proposed positions for the next lookup. Original numbers refer to the assigned "
+        "retest list. Check removed assignments, missing attempts and lost rows separately. "
+        "A new citation cannot prove execution. No check or decision is closed by this list."
+    )
+
+    preview_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+def _follow_up(
+    selection: RetestSelection, traces: list[RetestTrace], reports: PinnedReports,
+    proposed: CIStatusManifest, digest: str, links: dict[str, list[str]], conflicts: set[str],
+) -> FollowUpPlan:
+    """Start with the proposed assignments, including tests absent from the original plan."""
+    plan = selection.preview
+    head = plan.recovery.reviewed_head
+    ids = plan.recovery.selected
+    assigned = _links(reports.current, ids)
+    original = {name: n for n, name in enumerate(selection._ids, 1)}
+    memberships = {cid: set(proposed.expected_tests.get(cid, ())) for cid in ids}
+    items = []
+    for name, refs in links.items():
+        n = original.get(name)
+        trace = traces[n - 1] if n else None
+        rows = trace.reported if trace else RetestRows(**report_rows_for_test(proposed, name, head))
+        reasons = _reasons(rows, name in conflicts)
+        if not reasons:
+            # A changed claim or duplicate pass alone cannot answer a request to retest.
+            if trace is None or not set(rows.passed_rows).isdisjoint(trace.different_source_rows):
+                continue
+            reasons = ["No distinct pass source"]
+        items.append(FollowUpTest(
+            links=tuple(refs), assigned_links=tuple(assigned.get(name, ())), original_number=n,
+            reasons=tuple(reasons), proposed=rows,
+            assigned=RetestRows(**report_rows_for_test(reports.current, name, head)),
+            earlier=RetestRows(**report_rows_for_test(reports.previous, name, head))
+            if reports.previous else None,
+        ))
+    # The original preview pins the reviewer, scope, selected checks and ordered CI inputs.
+    # Recompute from the source files on disclosure. Never trust positions from a saved preview.
+    origin = plan.preview_sha256
+    pin = sha256(f"worksheet-follow-up-v1:{origin}:{digest}".encode()).hexdigest()
+    return FollowUpPlan(
+        original_plan_sha256=origin, proposed_sha256=digest, preview_sha256=pin, tests=tuple(items),
+        removed_links=tuple(
+            f"{cid}.{i}" for cid in ids
+            for i, name in enumerate(reports.current.expected_tests.get(cid, ()), 1)
+            if name not in memberships[cid]
+        ),
+        unmapped=tuple(cid for cid in ids if not memberships[cid]),
+    )
+
+
 def trace_retests(
     sheet: VerificationSheet, reports: PinnedReports, proposed: CIStatusManifest,
-    conflicts: set[str],
-) -> tuple[str, tuple[RetestTrace, ...]]:
+    conflicts: set[str], digest: str,
+) -> tuple[FollowUpPlan, tuple[RetestTrace, ...]]:
     """Follow the assigned list even if a proposal moves, skips or removes its tests."""
     selection = _selection(sheet, reports)
     plan = selection.preview
-    if not plan.tests:
-        return plan.preview_sha256, ()
     head = sheet.context.head_sha
     links = _links(proposed, plan.recovery.selected)
     # A renamed run or a new GitHub step anchor cannot establish an independent source.
@@ -207,4 +279,5 @@ def trace_retests(
             repeated_rows=tuple(repeated), revised_rows=tuple(revised),
             different_source_rows=tuple(different),
         ))
-    return plan.preview_sha256, tuple(traces)
+    follow_up = _follow_up(selection, traces, reports, proposed, digest, links, conflicts)
+    return follow_up, tuple(traces)

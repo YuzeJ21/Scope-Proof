@@ -19,6 +19,7 @@ from scopeproof_core.reviews.ci_status import (
     MAX_CI_STATUS_BYTES,
     MAX_TESTS_PER_CRITERION,
     CIStatusManifest,
+    ci_test_ids_text,
     load_ci_status_manifest,
 )
 from scopeproof_core.verification.ci_files import check_upload_sizes
@@ -43,7 +44,7 @@ from scopeproof_core.verification.worksheet_reports import (
     report_rows_for_test,
     worksheet_citation,
 )
-from scopeproof_core.verification.worksheet_retests import RetestTrace, trace_retests
+from scopeproof_core.verification.worksheet_retests import FollowUpPlan, RetestTrace, trace_retests
 
 _Row = Annotated[int, Field(ge=1, le=100)]
 
@@ -421,6 +422,7 @@ class WorksheetRerun(BaseModel, frozen=True, strict=True, extra="forbid"):
     plan_sha256: tuple[_Digest, ...] = Field(min_length=1, max_length=MAX_CHECKS)
     proposed_sha256: _Digest
     retest_plan_sha256: _Digest | None = Field(default=None, exclude_if=lambda v: v is None)
+    next_retests: FollowUpPlan | None = Field(default=None, exclude_if=lambda v: v is None)
     retests: tuple[RetestTrace, ...] = Field(default=(), exclude_if=lambda v: not v)
     check_sources: tuple[_Row, ...]
     checks: tuple[RerunCheck, ...] = Field(min_length=1, max_length=MAX_CHECKS)
@@ -480,6 +482,22 @@ def compare_worksheet_rerun(
     return _compare_proposal(sheet, reports, proposed, digest)
 
 
+def reveal_rerun_tests(
+    sheet: VerificationSheet, originals: Sequence[bytes], raw: bytes, expected: str,
+) -> str:
+    """Resolve only validated, still-mapped positions after an explicit local preview."""
+    reports = pinned_reports(sheet, originals)
+    _, proposed, digest = _proposed_manifest((sheet,), raw)
+    plan = _compare_proposal(sheet, reports, proposed, digest).next_retests
+    if not plan or not plan.tests or plan.preview_sha256 != expected:
+        raise ValueError("Preview a nonempty follow-up list for this worksheet and proposed CI.")
+    names = []
+    for item in plan.tests:
+        cid, pos = item.links[0].split(".")
+        names.append(proposed.expected_tests[cid][int(pos) - 1])
+    return ci_test_ids_text(names)
+
+
 def _compare_proposal(
     sheet: VerificationSheet, reports: PinnedReports, proposed: CIStatusManifest, digest: str,
 ) -> WorksheetRerun:
@@ -532,9 +550,9 @@ def _compare_proposal(
             proposed_rows=tuple(i for i, r in rows if not after.isdisjoint(r.outcomes)),
             attempt_gaps=sum(cid in g.reported_criteria for g in gaps),
         ))
-    pin, retests = trace_retests(sheet, reports, proposed, conflicts)
+    plan, retests = trace_retests(sheet, reports, proposed, conflicts, digest)
     return WorksheetRerun(
-        retest_plan_sha256=pin, retests=retests,
+        retest_plan_sha256=plan.original_plan_sha256, retests=retests, next_retests=plan,
         planned_ci=sheet.planned_ci, plan_sha256=tuple(c.plan_sha256 for c in sheet.checks),
         proposed_sha256=digest, checks=tuple(checks),
         check_sources=tuple(

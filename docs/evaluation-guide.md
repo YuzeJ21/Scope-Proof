@@ -919,6 +919,21 @@ specify `--sheet-number`. In the comparison, `retests` follows the original
 worksheet-wide plan order. Match `retest_plan_sha256` to the preview of
 `--plan-retests` without a criterion filter.
 
+Use **What still needs investigation** to rebuild the list from proposed
+mappings. Check new failures even when the original list was empty. A pass
+that only repeats or revises an original citation stays flagged for an
+assigned retest. A pass on a different source can still conflict with a
+prior failure. Removed links and requirements without a proposed mapping
+remain visible separately. Inspect source changes and missing reports
+even when no tests remain on the list.
+
+For a private lookup choose **Show follow-up test IDs for local lookup**.
+In the CLI, repeat the single-worksheet `--compare-rerun` command with
+`--reveal-test-ids` and the `preview_sha256` inside `next_retests`. For a ZIP,
+select one `--sheet-number` and use only its proposed report. The lookup
+uses the current proposal and original files. It cannot reassign tests or
+change observations.
+
 For a pack, use **Compare new CI reports across worksheets** or repeat
 `--compare-rerun FILE` without a sheet number. Choose one proposed manifest
 or continued comparison per affected worksheet. Numbers identify uploads

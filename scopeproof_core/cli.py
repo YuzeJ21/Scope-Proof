@@ -253,6 +253,7 @@ from scopeproof_core.verification.worksheet_ci import (
     compare_workbook_reruns,
     compare_worksheet_rerun,
     inspect_worksheet_ci,
+    reveal_rerun_tests,
     scan_workbook,
     scan_worksheet,
     workbook_inputs,
@@ -719,7 +720,7 @@ def _worksheet_ci(args: argparse.Namespace) -> int:
         _read_bounded_regular_file(Path(p), max_bytes=MAX_CI_CONTINUATION_BYTES, label="CI input")
         for p in args.manifest
     ])
-    if args.plan_retests or args.reveal_test_ids is not None:
+    if args.plan_retests or (args.reveal_test_ids is not None and not args.compare_rerun):
         number = args.sheet_number if archive else 1
         if (
             not args.plan_retests or args.compare_rerun or args.scan_workbook
@@ -750,6 +751,14 @@ def _worksheet_ci(args: argparse.Namespace) -> int:
                 Path(path), max_bytes=MAX_CI_CONTINUATION_BYTES, label="Proposed CI",
             ) for path in args.compare_rerun
         ]
+        if args.reveal_test_ids is not None:
+            if batch:
+                raise ValueError("Choose one ZIP worksheet with --sheet-number to reveal IDs.")
+            _print_check(reveal_rerun_tests(
+                book.sheets[number - 1], sources.files[number - 1], candidates[0],
+                args.reveal_test_ids,
+            ))
+            return 0
         result = compare_workbook_reruns(book, sources, candidates) if batch else (
             compare_worksheet_rerun(
                 book.sheets[number - 1], sources.files[number - 1], candidates[0],
@@ -2664,7 +2673,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     worksheet_ci.add_argument(
         "--reveal-test-ids", metavar="PREVIEW_SHA256",
-        help="Print private test identifiers for a matching --plan-retests preview.",
+        help="Show IDs from one --plan-retests or --compare-rerun next_retests preview.",
     )
     worksheet_ci.set_defaults(handler=_worksheet_ci)
     session = commands.add_parser(

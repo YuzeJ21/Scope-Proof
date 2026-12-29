@@ -469,6 +469,11 @@ def test_batch_reruns_follow_navigation_without_entering_the_return(monkeypatch)
     upload(label, second, first)
     assert any("Worksheet 1 · Proposed file 2" in t.value for t in app.text)
     assert any("Worksheet 2 · Proposed file 1" in t.value for t in app.text)
+    lookups = [b for b in app.checkbox if b.label == "Show follow-up test IDs for local lookup"]
+    assert len(lookups) == 2
+    lookups[1].check().run()
+    assert any(c.value.strip() == "private_other_test" for c in app.code)
+    assert not any("category_filter" in c.value for c in app.code)
     jump = next(t for t in app.selectbox if t.label == "Jump to a worksheet check")
     option = next(s for s in jump.options if "File 2" in s and "Rerun conflict" in s)
     jump.select(option).run()
@@ -677,4 +682,38 @@ def test_inspect_retest_sources_without_changing_the_active_draft():
     assert "Other commit" in table["Reported rows"].iloc[4]
     assert "shared_failure" not in str(table)
     assert _field(app, "What did you check?").value == "Keep this draft"
+    assert not _field(app, "What did you observe?").value
+
+
+def test_private_next_retests_expire_on_proposal_change_without_losing_notes():
+    from tests.verification.test_worksheet_ci import partial_retest
+
+    worksheet, files, proposed = partial_retest()
+    app = new_app()
+    _open(app, worksheet)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    _field(app, "What did you check?").set_value("Inspect the follow-up").run()
+    label = "Original CI files for this worksheet"
+    original = next(u for u in app.file_uploader if u.label == label)
+    original.set_value([
+        (str(i) + ".json", b, "application/json") for i, b in enumerate(files)
+    ]).run()
+
+    def compare(raw):
+        field = next(u for u in app.file_uploader if u.label == "Compare a new CI report")
+        field.set_value(("rerun.json", raw, "application/json")).run()
+        assert not app.exception
+
+    compare(proposed)
+    table, = [d.value for d in app.dataframe if "Proposed retest" in d.value]
+    assert len(table) == 7 and table.iloc[2]["Proposed retest"] == "AC-01.3, AC-03.1"
+    assert "clean_case" not in str(table)
+    label = "Show follow-up test IDs for local lookup"
+    next(box for box in app.checkbox if box.label == label).check().run()
+    assert any("clean_case" in c.value and "absent_case" not in c.value for c in app.code)
+    compare(proposed + b" ")
+    assert not next(box for box in app.checkbox if box.label == label).value
+    assert not any("clean_case" in c.value for c in app.code)
+    assert _field(app, "What did you check?").value == "Inspect the follow-up"
     assert not _field(app, "What did you observe?").value

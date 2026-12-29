@@ -483,3 +483,85 @@ def test_whole_attempt_anchor_changes_cannot_make_a_different_execution():
     row = report.retests[0]
     assert row.repeated_rows == (1,) and not row.different_source_rows
     assert not report.checks[0].lost_rows
+
+
+def partial_retest():
+    sheet, files = retest_inputs()
+    data = json.loads(files[-1])
+    data["expected_tests"] = {
+        "AC-01": ["clean_case", "private_conflict", "new_skip", "shared_failure"],
+        "AC-03": ["new_skip", "absent_case", "stale_case", "skipped_case", "new_missing"],
+        "AC-04": ["unselected_case"],
+    }
+    first, later, stale = data["runs"]
+    root = f"https://github.com/{data['repository']}/actions/runs/"
+    data["runs"] = [
+        dict(first, source_url=root + "79/attempts/1/job/84", outcomes={
+            "clean_case": "failed", "private_conflict": "passed", "new_skip": "skipped",
+            "absent_case": "passed", "shared_failure": "passed", "unselected_case": "failed",
+        }),
+        dict(later, outcomes={"skipped_case": "passed"}),
+        stale,
+    ]
+    return sheet, files, json.dumps(data).encode()
+
+
+def test_proposal_follow_up_groups_new_failures_and_keeps_original_conflicts(tmp_path, capsys):
+    sheet, files, proposal = partial_retest()
+    path, rerun = tmp_path / "checks", tmp_path / "new"
+    path.write_bytes(sheet)
+    rerun.write_bytes(proposal)
+    args = ["worksheet-ci", str(path), "--reviewer", "QA", "--compare-rerun", str(rerun)]
+    for i, data in enumerate(files):
+        f = tmp_path / str(i)
+        f.write_bytes(data)
+        args.extend(["--manifest", str(f)])
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    assert not any(s in raw for s in ("clean_case", "new_skip", "private", "https:"))
+    comparison = json.loads(raw)
+    plan = comparison["next_retests"]
+    new, disputed, shared, prior, stale, revised, missing = plan["tests"]
+    assert new["original_number"] is None and new["assigned"]["passed_rows"] == [1]
+    assert new["proposed"]["failed_rows"] == [1] and "Failure" in new["reasons"]
+    assert disputed["earlier"]["failed_rows"] == [1]
+    assert disputed["original_number"] == 1 and "Conflicting outcomes" in disputed["reasons"]
+    assert shared["links"] == ["AC-01.3", "AC-03.1"] and shared["reasons"] == ["Skipped"]
+    assert prior["original_number"] == 2 and "Conflicting outcomes" in prior["reasons"]
+    assert stale["reasons"] == ["Other commit only"]
+    assert revised["reasons"] == ["No distinct pass source"]
+    assert missing["reasons"] == ["Missing result"]
+    assert plan["removed_links"] == ["AC-01.4", "AC-03.2"]
+    reveal = ["--reveal-test-ids", plan["preview_sha256"]]
+    assert main([*args, *reveal]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "clean_case", "private_conflict", "new_skip", "shared_failure", "stale_case",
+        "skipped_case", "new_missing",
+    ]
+    with pytest.raises(SystemExit):
+        main([*args, "--reveal-test-ids", comparison["retest_plan_sha256"]])
+    rerun.write_bytes(proposal + b"\n")
+    with pytest.raises(SystemExit):
+        main([*args, *reveal])
+    assert not capsys.readouterr().out and path.read_bytes() == sheet
+
+
+def test_partial_rerun_with_no_original_retests_still_finds_a_regression():
+    from scopeproof_core.verification.session import read_sheet
+    from scopeproof_core.verification.worksheet_ci import compare_worksheet_rerun
+
+    state, _, current = gap_sources()
+    original = json.loads(current)
+    original["expected_tests"] = {"AC-01": ["clean"]}
+    original["runs"] = [dict(original["runs"][0], outcomes={"clean": "passed"})]
+    data = json.dumps(original).encode()
+    sheet = read_sheet(export_session(
+        state.bundle, "QA", ["AC-01", "AC-03"], planned_ci=(sha256(data).hexdigest(),),
+    ).encode())
+    original["runs"][0]["outcomes"]["clean"] = "failed"
+    result = compare_worksheet_rerun(sheet, [data], json.dumps(original).encode())
+    assert not result.retests
+    assert type(result).model_validate_json(result.model_dump_json()) == result
+    assert result.next_retests.unmapped == ("AC-03",)
+    item, = result.next_retests.tests
+    assert "Conflicting outcomes" in item.reasons and item.original_number is None

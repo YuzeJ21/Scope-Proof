@@ -211,6 +211,11 @@ def _track_reruns(
         criteria = {c.criterion_id: c for c in bundle.criteria} if bundle else {}
         match = matches.get(n)
         reports = {r.criterion_id: r for r in match.report.checks} if match else {}
+        follow_up = match.report.next_retests if match else None
+        reused_passes = {
+            link.split(".")[0] for item in follow_up.tests
+            if "No distinct pass source" in item.reasons for link in item.links
+        } if follow_up else set()
         for original in sheet.checks:
             cid = original.criterion_id
             row = tracked[key, cid]
@@ -228,6 +233,7 @@ def _track_reruns(
                     (not r.proposed_to_assigned, "No proposed mapping"),
                     (r.removed or r.added, "Changed mapping"),
                     (r.attempt_gaps, "Missing attempts"),
+                    (cid in reused_passes, "No distinct pass source"),
                     (match.report.check_sources, "Check report sources"),
                 ) if flag)
             revisit = bool(signals)

@@ -31,6 +31,7 @@ from scopeproof_core.verification.worksheet_ci import (
     compare_workbook_reruns,
     compare_worksheet_rerun,
     inspect_worksheet_ci,
+    reveal_rerun_tests,
     scan_workbook,
     scan_worksheet,
     workbook_inputs,
@@ -278,6 +279,26 @@ def _rerun_preview(editor: _Editor, files: tuple[bytes, ...]) -> None:
         st.warning(str(error))
         return
     render_rerun_details(report, editor.index)
+    _follow_up_lookup(report, sheet, files, upload.getvalue(), editor.ci_key)
+
+
+def _follow_up_lookup(
+    report: WorksheetRerun, sheet: VerificationSheet, files: tuple[bytes, ...],
+    raw: bytes, key: str,
+) -> None:
+    plan = report.next_retests
+    if plan and plan.tests and st.checkbox(
+        "Show follow-up test IDs for local lookup",
+        key=f"next_retests_{key}_{plan.preview_sha256}",
+        help="Only the proposed tests in the follow-up list. IDs stay out of the return.",
+    ):
+        try:
+            names = reveal_rerun_tests(sheet, files, raw, plan.preview_sha256)
+        except ValueError as error:
+            st.warning(str(error))
+            return
+        st.caption("Private manifest identifiers in table order. Verify runner names separately.")
+        st.code(names, language=None)
 
 
 def render_rerun_details(
@@ -293,6 +314,34 @@ def render_rerun_details(
     focus = report.checks[index]
     for check in (focus,) if focused else report.checks:
         st.text(check.summary())
+    if plan := report.next_retests:
+        cid = focus.criterion_id
+        items = [
+            t for t in plan.tests
+            if not focused or any(link.startswith(cid + ".") for link in t.links)
+        ]
+        removed = [
+            link for link in plan.removed_links if not focused or link.startswith(cid + ".")
+        ]
+        unmapped = [c for c in plan.unmapped if not focused or c == cid]
+        st.markdown("**What still needs investigation**")
+        st.caption(plan.guidance)
+        if removed:
+            st.warning("Check removed assigned positions · " + ", ".join(removed))
+        if unmapped:
+            st.warning("No proposed mapping · " + ", ".join(unmapped))
+        if items:
+            st.dataframe([{
+                "Proposed retest": ", ".join(row.links),
+                "Why inspect": " · ".join(row.reasons),
+                "Original retest": str(row.original_number or "Outside original list"),
+                "Proposed rows": row.proposed.label(),
+                "Assigned positions": ", ".join(row.assigned_links) or "—",
+                "Assigned rows": row.assigned.label(),
+                "Earlier rows": row.earlier.label() if row.earlier else "—",
+            } for row in items], hide_index=True)
+        else:
+            st.caption("No mapped follow-up tests listed. Check the report history and coverage.")
     retests = report.retests
     if focused:
         retests = tuple(
@@ -366,6 +415,11 @@ def _batch_reruns(
         with st.expander(f"Inspect proposed CI for worksheet {match.sheet_number}"):
             index = editor.index if match.sheet_number == editor.position + 1 else 0
             render_rerun_details(match.report, index)
+            i = match.sheet_number - 1
+            _follow_up_lookup(
+                match.report, book.sheets[i], inputs.files[i],
+                uploads[match.file_number - 1].getvalue(), f"{editor.ci_key}_{i}",
+            )
     return True, result
 
 
