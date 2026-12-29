@@ -2366,3 +2366,34 @@ def test_revoke_note_keeps_original_shared_source_warning_without_peer_reports()
     assert app.text_area(key="final_acceptance_note").value == "Check which commit actually ran."
     assert store.load(active.review.review_id) == active and active.review.final_acceptance
     assert store.load(peer.review.review_id) == peer
+
+
+def test_peer_comparison_never_takes_another_lock_inside_active_review(monkeypatch):
+    from contextlib import contextmanager
+
+    active = set()
+    nested = []
+    original = JsonReviewStore.locked_load
+    bulk = JsonReviewStore.locked_review_ids
+
+    @contextmanager
+    def inspect_one(store, key):
+        with original(store, key) as record:
+            active.add(key)
+            try:
+                yield record
+            finally:
+                active.discard(key)
+
+    @contextmanager
+    def inspect_many(store, keys):
+        if active and set(keys) - active:
+            nested.append(tuple(keys))
+        with bulk(store, keys) as records:
+            yield records
+
+    monkeypatch.setattr(JsonReviewStore, "locked_load", inspect_one)
+    monkeypatch.setattr(JsonReviewStore, "locked_review_ids", inspect_many)
+    app, _, _, _ = _cross_build_inspection(accepted=True)
+    assert any("Inbox comparison ·" in w.value for w in app.warning)
+    assert not nested

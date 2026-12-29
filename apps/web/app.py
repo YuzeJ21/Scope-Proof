@@ -4962,6 +4962,18 @@ else:
         else:
             st.caption(RESOLUTION_HISTORY_EMPTY)
 
+    # Finish the bounded peer read before locking this review. Another session
+    # may be inspecting the same records with the opposite review selected.
+    inbox_inspection = st.session_state.get("handoff_inspection")
+    if (
+        inbox_inspection and inbox_inspection.peers and review_store_available
+        and inbox_inspection.reviewer == decision_reviewer.strip()
+        and inbox_inspection.fingerprint == st.session_state["saved_review_fingerprint"]
+    ):
+        st.session_state["handoff_inspection"] = inbox_inspection.revalidate_comparison(
+            review_store,
+        )
+
     with _locked_review_status_snapshot(
         review_state,
         store=review_store,
@@ -5072,9 +5084,6 @@ else:
         ):
             detach_ci_inspection()
             inspection = None
-        if inspection and inspection.peers:
-            inspection = inspection.revalidate_comparison(review_store)
-            st.session_state["handoff_inspection"] = inspection
         shared_ci_notice = inspection.reminder() if inspection else ""
         if inspection and not final_acceptance_recorded and (
             reminder := inspection.reminder(selected_id)
