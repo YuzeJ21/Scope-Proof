@@ -565,3 +565,69 @@ def test_report_only_output_binds_ordinary_package_names_to_existing_case_ids():
     prepared = prepare_junit_report(raw).encode()
     assert b"com.example" in prepared and b"orders.unit" in prepared
     assert parse_ci_attempt(raw).outcomes == parse_ci_attempt(prepared).outcomes
+
+
+@pytest.mark.parametrize("opaque", [False, True])
+def test_pack_separate_reports_and_reproduce_exact_zip_without_disclosing_names(
+    tmp_path, capsys, opaque,
+):
+    from scopeproof_core.importers.ci_artifact import iter_ci_reports
+
+    first = tmp_path / "private-one.xml"
+    second = tmp_path / "private-two.xml"
+    left = _RAW.replace(b'name="rows"', b'name="rows" assertions="0"')
+    right = left.replace(b"<failure>private</failure>", b"")
+    first.write_bytes(left)
+    second.write_bytes(right)
+    args = ["pack-junit-reports", str(first), str(second), str(first)]
+    if opaque:
+        args.append("--opaque-ids")
+    path = tmp_path / "prepared.zip"
+    assert main([*args, "--output", str(path)]) == 0
+    receipt = capsys.readouterr().out
+    assert all(term not in receipt for term in ("private", "backend", "csv", "header", "filter"))
+    report = json.loads(receipt)
+    data = path.read_bytes()
+    assert b"private" not in data and (b"backend" not in data) == opaque
+    assert report["archive_sha256"] == sha256(data).hexdigest()
+    assert report["opaque_ids"] == opaque
+    assert report["repeated_tests"] == 4 and report["conflicting_tests"] == 1
+    assert report["members"][2]["same_bytes_as"] == 1
+    assert report["members"][1]["original_xml_sha256"] == sha256(right).hexdigest()
+    items = list(iter_ci_reports(data))
+    assert [name for name, _ in items] == ["report-01.xml", "report-02.xml", "report-03.xml"]
+    for i, (_, parsed) in enumerate(items):
+        row = report["members"][i]
+        assert parsed.artifact_sha256 == row["report_sha256"]
+        assert len(parsed.zero_assertion_digests) == row["zero_assertion_passes"] == 1
+        assert row["failed"] == (1 if i == 1 else 2) and row["skipped"] == 1
+    assert main([*args, "--check", str(path)]) == 0
+    assert capsys.readouterr().out == receipt
+    assert first.read_bytes() == left and second.read_bytes() == right
+
+
+def test_pack_refuses_invalid_oversized_or_reordered_inputs_without_replacing_files(
+    tmp_path, capsys,
+):
+    first, other = tmp_path / "a.xml", tmp_path / "b.xml"
+    output = tmp_path / "new.zip"
+    first.write_bytes(_RAW)
+    args = ["pack-junit-reports", str(first)]
+    for raw in (b"<bad>Private data", b"not XML", b"x" * (MAX_CI_STATUS_BYTES + 1)):
+        other.write_bytes(raw)
+        with pytest.raises(SystemExit):
+            main([*args, str(other), "--output", str(output)])
+        assert not output.exists() and "Private data" not in capsys.readouterr().err
+    other.write_bytes(_RAW.ljust(MAX_CI_STATUS_BYTES))
+    for group in ([str(first)] * 32, [str(other)] * 4):
+        with pytest.raises(SystemExit):
+            main([*args, *group, "--output", str(output)])
+        assert not output.exists()
+    other.write_bytes(_RAW.replace(b"filter", b"other_filter"))
+    assert main([*args, str(other), "--output", str(output)]) == 0
+    before = output.read_bytes()
+    with pytest.raises(SystemExit):
+        main(["pack-junit-reports", str(other), str(first), "--check", str(output)])
+    with pytest.raises(SystemExit):
+        main([*args, "--output", str(output)])
+    assert output.read_bytes() == before

@@ -1,0 +1,115 @@
+"""Build a deterministic, report-only ZIP from individually bounded JUnit files."""
+
+from collections.abc import Iterable, Sequence
+from io import BytesIO
+from typing import Annotated, Literal
+from zipfile import ZIP_STORED, ZipFile, ZipInfo
+
+from pydantic import BaseModel, Field
+
+from scopeproof_core.importers.ci_artifact import (
+    _MAX_ENTRIES,
+    MAX_CI_ARTIFACT_BYTES,
+    prepare_junit_with_fingerprints,
+)
+from scopeproof_core.reviews.ci_status import MAX_CI_STATUS_BYTES
+from scopeproof_core.verification.report_candidates import ReportArchive
+
+_Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+_Count = Annotated[int, Field(ge=0, le=512)]
+
+
+class PreparedMember(BaseModel, strict=True, frozen=True, extra="forbid"):
+    member: int = Field(gt=0, le=_MAX_ENTRIES)
+    original_xml_sha256: _Digest
+    report_sha256: _Digest
+    same_bytes_as: int | None = Field(gt=0, le=_MAX_ENTRIES)
+    passed: _Count
+    failed: _Count
+    skipped: _Count
+    zero_assertion_passes: _Count
+    warnings: bool
+
+
+class JUnitPack(BaseModel, strict=True, frozen=True, extra="forbid"):
+    format: Literal["scopeproof-junit-pack-v1"] = "scopeproof-junit-pack-v1"
+    archive_sha256: _Digest
+    opaque_ids: bool
+    members: tuple[PreparedMember, ...] = Field(min_length=1, max_length=_MAX_ENTRIES)
+    repeated_tests: int = Field(ge=0)
+    conflicting_tests: int = Field(ge=0)
+    guidance: str = (
+        "Members follow the supplied order. Each preserves one report. Counts describe supplied "
+        "cases only and include errors in failures. Check repeated IDs, conflicting results, "
+        "original jobs, tested commits and mappings separately. This locally prepared archive "
+        "cannot establish the origin of an Actions download or verify an execution."
+    )
+    payload: bytes = Field(exclude=True, repr=False, max_length=MAX_CI_ARTIFACT_BYTES)
+    archive: ReportArchive = Field(exclude=True, repr=False)
+
+
+def check_report_count(count: int) -> None:
+    if not 1 <= count <= _MAX_ENTRIES:
+        raise ValueError(f"Choose 1 to {_MAX_ENTRIES} separate JUnit XML files.")
+
+
+def check_report_sizes(sizes: Sequence[int]) -> None:
+    check_report_count(len(sizes))
+    if (
+        any(not 0 < size <= MAX_CI_STATUS_BYTES for size in sizes)
+        or sum(sizes) > MAX_CI_ARTIFACT_BYTES
+    ):
+        raise ValueError("Choose 1 to 32 JUnit XML reports up to 1 MiB each and 4 MiB in total.")
+
+
+def pack_junit_reports(files: Iterable[bytes], *, opaque_ids: bool = False) -> JUnitPack:
+    """Fail the whole pack on any rejected input. Do not merge cases or accept source paths."""
+    buffer = BytesIO()
+    pins = []
+    sizes = []
+    with ZipFile(buffer, "w", compression=ZIP_STORED) as output:
+        for n, raw in enumerate(files, 1):
+            sizes.append(len(raw))
+            check_report_sizes(sizes)
+            try:
+                text, receipt = prepare_junit_with_fingerprints(raw, opaque_ids=opaque_ids)
+            except ValueError:
+                raise ValueError(
+                    f"Report {n} could not be prepared. Check the original JUnit and ID mode."
+                ) from None
+            entry = ZipInfo(f"report-{n:02d}.xml")
+            entry.create_system = 3
+            entry.external_attr = 0o600 << 16
+            output.writestr(entry, text.encode())
+            if buffer.tell() > MAX_CI_ARTIFACT_BYTES:
+                raise ValueError("Prepared reports exceed 4 MiB. Choose a smaller group.")
+            pins.append(receipt)
+    check_report_sizes(sizes)
+    payload = buffer.getvalue()
+    # Read the finished ZIP with the same bounded importer used for reviewer uploads.
+    archive = ReportArchive.read(payload)
+    members = []
+    seen = {}
+    outcomes: dict[str, set[str]] = {}
+    repeated = set()
+    for n, (pin, (_, parsed)) in enumerate(zip(pins, archive.parsed, strict=True), 1):
+        if not parsed or parsed.format != "junit" or parsed.artifact_sha256 != pin.report_sha256:
+            raise ValueError("Prepared ZIP could not reproduce the selected reports.")
+        for test, status in parsed.outcomes.items():
+            if test in outcomes:
+                repeated.add(test)
+            outcomes.setdefault(test, set()).add(status)
+        results = list(parsed.outcomes.values())
+        members.append(PreparedMember(
+            member=n, original_xml_sha256=pin.original_xml_sha256, report_sha256=pin.report_sha256,
+            same_bytes_as=seen.get(pin.report_sha256), passed=results.count("passed"),
+            failed=results.count("failed"), skipped=results.count("skipped"),
+            zero_assertion_passes=len(parsed.zero_assertion_digests),
+            warnings=bool(parsed.warnings),
+        ))
+        seen.setdefault(pin.report_sha256, n)
+    return JUnitPack(
+        archive_sha256=archive.digest, opaque_ids=opaque_ids, members=tuple(members),
+        repeated_tests=len(repeated), payload=payload, archive=archive,
+        conflicting_tests=sum({"passed", "failed"} <= values for values in outcomes.values()),
+    )

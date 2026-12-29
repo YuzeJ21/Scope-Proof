@@ -2476,7 +2476,28 @@ checkout. Use a new destination file.
 scopeproof prepare-junit-report raw-junit.xml --output results.xml
 ```
 
-The command and [existing script](../scripts/prepare_junit_report.py) accept one
+For several jobs, keep the original XML reports separate. Select **Search
+loose XML** while working on one worksheet or a pack to inspect them in
+memory. To make a separate report-only ZIP for offline use, run
+
+```sh
+scopeproof pack-junit-reports unit.xml integration.xml --output reports.zip
+scopeproof pack-junit-reports unit.xml integration.xml --check reports.zip
+```
+
+The inputs become `report-01.xml`, `report-02.xml` and so on. Each command
+prints a receipt with the original and prepared fingerprints, duplicate
+members and counts of repeated or conflicting test IDs. The second command
+checks the prepared bytes. Compare the original XML hashes separately since
+diagnostics are removed. Use the same order and ID mode for both commands.
+Review retained names before sharing or add `--opaque-ids` to both.
+
+Keep each file within 1 MiB and the batch within 32 reports and 4 MiB,
+including the final ZIP overhead. One rejected input stops the whole batch.
+Keep original job references separately. The local ZIP has its own digest
+and cannot replace the original Actions download for source verification.
+
+The single-report command and [existing script](../scripts/prepare_junit_report.py) accept one
 JUnit file within the limits above. They strip diagnostic text and properties,
 then check that every test identity and outcome survived. When a passing case
 explicitly reports zero assertions, ordinary and opaque preparation keep that

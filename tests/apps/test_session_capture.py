@@ -770,3 +770,49 @@ def test_search_the_existing_zip_for_newly_assigned_retests_without_changing_dra
     assert not any("Follow-up positions" in d.value for d in app.dataframe)
     assert _field(app, "What did you check?").value == "Keep my original draft"
     assert not _field(app, "What did you observe?").value
+
+
+def test_search_loose_reports_across_assignments_and_keep_conflicts_out_of_returns(monkeypatch):
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.verification.test_candidate_reports import mixed_workbook
+
+    book, files, _ = mixed_workbook()
+    downloads = _capture_downloads(monkeypatch, "Download return ZIP")
+    app = new_app()
+    _open(app, book)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    _field(app, "What did you check?").set_value("Keep this draft").run()
+    next(u for u in app.file_uploader if u.label == "Original CI files for this ZIP").set_value([
+        ("m.json", b, "application/json") for b in files
+    ]).run()
+    xml = b'<testsuite name="private"><testcase name="shared"/></testsuite>'
+    failed = xml.replace(b'/>', b'><failure>Private failure</failure></testcase>')
+    next(t for t in app.toggle if t.label == "Search loose XML across worksheets").set_value(
+        True,
+    ).run()
+
+    def upload(data):
+        picker = next(u for u in app.file_uploader if u.label == "JUnit reports across worksheets")
+        picker.set_value([("same.xml", b, "text/xml") for b in data]).run()
+        assert not app.exception
+
+    upload([xml, failed])
+    assert any("1 test ID with opposing results" in w.value for w in app.warning)
+    assert any("Several worksheets" in w.value for w in app.warning)
+    assert not any("Private failure" in str(d.value) for d in app.dataframe)
+    select = next(s for s in app.selectbox if s.label == "Inspect report leads on worksheet")
+    select.set_value(1).run()
+    table, = [d.value for d in app.dataframe if "ZIP report" in d.value]
+    assert table["ZIP report"].tolist() == ["report-01.xml", "report-02.xml"]
+    assert any("Candidate reports disagree" in w.value for w in app.warning)
+    upload([xml, b"<bad>"])
+    assert any("Report 2" in w.value for w in app.warning)
+    assert not any("ZIP report" in d.value for d in app.dataframe)
+    assert _field(app, "What did you check?").value == "Keep this draft"
+    assert not _field(app, "What did you observe?").value
+    _click(app, "Prepare return ZIP")
+    next(w for w in app.checkbox if w.label.startswith("Include all worksheets")).check().run()
+    first, other = WorksheetArchive.read(downloads[-1](), returns_only=True).sheets
+    assert first.checks[0].observation.scenario == "Keep this draft"
+    assert not any(other.checks[0].observation.model_dump().values())

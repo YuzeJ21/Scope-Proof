@@ -15,6 +15,7 @@ from scopeproof_core.reviews.ci_shared_sources import SharedCISource
 from scopeproof_core.schemas.models import ReviewBundle
 from scopeproof_core.verification.ci_files import check_upload_sizes
 from scopeproof_core.verification.handoff_returns import shared_references
+from scopeproof_core.verification.junit_pack import check_report_sizes, pack_junit_reports
 from scopeproof_core.verification.report_candidates import ReportArchive
 from scopeproof_core.verification.session import (
     CaseNote,
@@ -156,26 +157,62 @@ def _open_file() -> None:
         st.rerun()
 
 
-def _read_report_zip(upload) -> ReportArchive | None:
-    if upload is None:
+def _report_files(key: str, *, across: bool) -> ReportArchive | None:
+    scope = "across worksheets" if across else "for this worksheet"
+    if not st.toggle(f"Search loose XML {scope}", key=f"loose_{key}"):
+        upload = st.file_uploader(
+            "Search a report ZIP across worksheets" if across
+            else "Find mapped tests in a report ZIP",
+            type=["zip"], key=key, max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20,
+            help=(
+                "Only worksheets with their original files are searched." if across else
+                "Search original and proposed mappings here. Batch reruns use the shared ZIP."
+            ),
+        )
+        if upload is None:
+            return None
+        try:
+            return ReportArchive.read(upload.getvalue())
+        except ValueError as error:
+            st.warning(str(error))
+            return None
+    uploads = st.file_uploader(
+        f"JUnit reports {scope}", type=["xml"], key=f"xml_{key}",
+        accept_multiple_files=True, max_upload_size=1,
+        help="One report per member in upload order. Up to 32 XML files and 4 MiB total.",
+    )
+    if not uploads:
         return None
+    opaque = st.checkbox(
+        f"Prepare opaque test IDs {scope}", key=f"opaque_{key}",
+        help="Use only when the mappings use the corresponding pseudonyms.",
+    )
     try:
-        return ReportArchive.read(upload.getvalue())
+        check_report_sizes([u.size for u in uploads])
+        pack = pack_junit_reports((u.getvalue() for u in uploads), opaque_ids=opaque)
     except ValueError as error:
         st.warning(str(error))
         return None
+    st.caption(pack.guidance)
+    st.text(f"Local ZIP · SHA-256 {pack.archive_sha256} · Repeated IDs {pack.repeated_tests}")
+    if pack.conflicting_tests:
+        noun = "test ID" if pack.conflicting_tests == 1 else "test IDs"
+        st.warning(f"{pack.conflicting_tests} {noun} with opposing results. Inspect each job.")
+    st.dataframe([{
+        "XML input": r.member, "Same prepared bytes as": str(r.same_bytes_as or ""),
+        "Passed": r.passed, "Failed or error": r.failed, "Skipped": r.skipped,
+        "Passes with zero assertions": r.zero_assertion_passes,
+        "Check warnings": r.warnings, "Original XML SHA-256": r.original_xml_sha256,
+        "Prepared XML SHA-256": r.report_sha256,
+    } for r in pack.members], hide_index=True)
+    return pack.archive
 
 
 def _workbook_archive(editor: _Editor, inputs: WorkbookInputs | None) -> ReportArchive | None:
     book = editor.workbook
     if not inputs or not book or len(book.sheets) < 2:
         return None
-    upload = st.file_uploader(
-        "Search a report ZIP across worksheets", type=["zip"],
-        key=f"workbook_zip_{editor.ci_key}", max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20,
-        help="Optional local lookup. Only worksheets with all their original files are searched.",
-    )
-    archive = _read_report_zip(upload)
+    archive = _report_files(f"workbook_zip_{editor.ci_key}", across=True)
     if archive:
         _search_workbook(book, inputs, editor, archive)
     return archive
@@ -524,13 +561,7 @@ def _report_context(
     candidate = None
     if selection and selection.files[editor.position]:
         _retests(editor, selection.files[editor.position])
-        upload = st.file_uploader(
-            "Find mapped tests in a report ZIP", type=["zip"],
-            key=f"candidate_reports_{editor.key}",
-            max_upload_size=MAX_CI_ARTIFACT_BYTES // 2**20,
-            help="Search original and proposed mappings here. Batch reruns use the shared ZIP.",
-        )
-        candidate = _read_report_zip(upload)
+        candidate = _report_files(f"candidate_reports_{editor.key}", across=False)
         if not batch:
             with st.expander("Check for CI changes since assignment"):
                 _rerun_preview(editor, selection.files[editor.position], candidate)

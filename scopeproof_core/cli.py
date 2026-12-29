@@ -215,6 +215,7 @@ from scopeproof_core.verification.interactions import (
     interaction_menu,
     interaction_request,
 )
+from scopeproof_core.verification.junit_pack import check_report_count, pack_junit_reports
 from scopeproof_core.verification.plan import (
     VerificationPlan,
     boundary_choices,
@@ -2284,6 +2285,32 @@ def _inspect_ci_artifact(args: argparse.Namespace) -> int:
     return 0
 
 
+def _pack_junit_reports(args: argparse.Namespace) -> int:
+    check_report_count(len(args.reports))
+    destination = Path(args.output if args.output is not None else args.check)
+    if destination.suffix.lower() != ".zip":
+        raise ValueError("Choose a report-only ZIP.")
+    remaining = MAX_CI_ARTIFACT_BYTES
+    files = []
+    for n, name in enumerate(args.reports, 1):
+        raw = _read_bounded_regular_file(
+            Path(name), max_bytes=min(remaining, MAX_CI_STATUS_BYTES), label=f"Report {n}",
+        )
+        remaining -= len(raw)
+        files.append(raw)
+    result = pack_junit_reports(files, opaque_ids=args.opaque_ids)
+    if args.output is not None:
+        atomic_create_bytes(destination, result.payload)
+    else:
+        existing = _read_bounded_regular_file(
+            destination, max_bytes=MAX_CI_ARTIFACT_BYTES, label="Prepared ZIP",
+        )
+        if existing != result.payload:
+            raise ValueError("The prepared ZIP differs. Check report order, inputs and ID mode.")
+    print(result.model_dump_json(indent=2))
+    return 0
+
+
 def _prepare_junit_report(args: argparse.Namespace) -> int:
     output = Path(args.output)
     if output.suffix.casefold() != ".xml":
@@ -3420,6 +3447,22 @@ def _parser() -> argparse.ArgumentParser:
         help="Find the original XML and check any ZIP hash in a local JUnit receipt",
     )
     inspect_archive.set_defaults(handler=_inspect_ci_artifact)
+    pack = commands.add_parser(
+        "pack-junit-reports",
+        help="Prepare or reproduce a small report-only ZIP from separate JUnit XML files",
+    )
+    pack.add_argument(
+        "reports", nargs="+", metavar="XML",
+        help="Up to 32 ordinary JUnit files in member order, 1 MiB each and 4 MiB total",
+    )
+    pack.add_argument(
+        "--opaque-ids", action="store_true",
+        help="Pseudonymize all cases. Otherwise review names before sharing.",
+    )
+    destination = pack.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--output", help="New report-only ZIP")
+    destination.add_argument("--check", help="Compare prepared bytes with an existing ZIP")
+    pack.set_defaults(handler=_pack_junit_reports)
     prepare_junit = commands.add_parser(
         "prepare-junit-report",
         help="Strip JUnit diagnostics for a report-only artifact without running tests",
