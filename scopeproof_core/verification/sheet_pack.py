@@ -26,9 +26,9 @@ from scopeproof_core.storage.discovery import DISCOVERY_PAGE_SIZE
 from scopeproof_core.storage.json_store import JsonReviewStore
 from scopeproof_core.storage.requirement_trace import EvidencePair, compare_selected_checks
 from scopeproof_core.storage.review_handoff import handoff_from_sources
-from scopeproof_core.verification.check_ideas import CheckIdea, QuestionFocus, scenario_guides
+from scopeproof_core.verification.check_ideas import CheckIdea, scenario_guides
 from scopeproof_core.verification.interaction_guide import QUESTIONS, InteractionGuide
-from scopeproof_core.verification.plan import sentence_spans, verification_plans
+from scopeproof_core.verification.plan import verification_plans
 from scopeproof_core.verification.reassessment import RecheckRow, compare_for_rechecks
 from scopeproof_core.verification.recovery import (
     RecoveryChecklist,
@@ -39,6 +39,7 @@ from scopeproof_core.verification.replan_returns import ReturnOrigin
 from scopeproof_core.verification.rule_pairs import RuleComparison, SentencePair
 from scopeproof_core.verification.session import (
     MAX_CHECKS,
+    QuestionRef,
     ScenarioMenu,
     VerificationSheet,
     export_worksheet,
@@ -67,27 +68,13 @@ class _Reassessment(_Entry):
     changes: tuple[RecheckRow, ...] = Field(min_length=1, max_length=MAX_CHECKS)
 
 
-class _Question(_Entry):
-    """A position in confirmed wording. Receipts never contain the actual quote."""
-
-    criterion_id: str = Field(pattern=r"^AC-\d{2,}$")
-    sentence: int = Field(gt=0)
-    focus: QuestionFocus
-
-    def resolve(self, text: str) -> CheckIdea:
-        for number, (start, end) in enumerate(sentence_spans(text), 1):
-            if number == self.sentence:
-                return CheckIdea(quote=text[start:end].strip(), focus=self.focus)
-        raise ValueError("The selected question no longer matches this requirement.")
-
-
 class _Issued(_Entry):
     interaction: InteractionGuide | None = Field(default=None, exclude_if=lambda v: v is None)
     scenarios: tuple[Annotated[str, Field(pattern=r"^AC-\d{2,}\.[1-9][0-9]*$")], ...] = Field(
         default=(), max_length=20 * MAX_CHECKS, exclude_if=lambda rows: not rows,
     )
     from_return: ReturnOrigin | None = Field(default=None, exclude_if=lambda v: v is None)
-    questions: tuple[_Question, ...] = Field(
+    questions: tuple[QuestionRef, ...] = Field(
         default=(), max_length=MAX_CHECKS, exclude_if=lambda rows: not rows,
     )
     reassessment: _Reassessment | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -244,13 +231,7 @@ class SheetPlan(_PlanFields):
                 idea = ideas.get((row.review_id, check.criterion_id))
                 if idea is None:
                     continue
-                text = check.requirement
-                # Both request readers require a complete sentence from this exact check.
-                number = next(n for n, (a, b) in enumerate(sentence_spans(text), 1)
-                              if text[a:b].strip() == idea.quote)
-                chosen.append(_Question(
-                    criterion_id=check.criterion_id, sentence=number, focus=idea.focus,
-                ))
+                chosen.append(QuestionRef.from_idea(check.criterion_id, check.requirement, idea))
             refs[row.review_id] = tuple(chosen)
         return self._rebuild(sources, reviewer, refs, {})
 
@@ -313,15 +294,8 @@ class SheetPlan(_PlanFields):
             refs = []
             for check in selected.values():
                 if check.extra:
-                    text = check.requirement
-                    sentence = next((
-                        n for n, (a, b) in enumerate(sentence_spans(text), 1)
-                        if text[a:b].strip() == check.extra.quote
-                    ), None)
-                    if sentence is None:
-                        raise ValueError("Review the original worksheet question separately.")
-                    refs.append(_Question(
-                        criterion_id=check.criterion_id, sentence=sentence, focus=check.extra.focus,
+                    refs.append(QuestionRef.from_idea(
+                        check.criterion_id, check.requirement, check.extra,
                     ))
             questions[key] = tuple(refs)
             scenarios[key] = tuple(
@@ -342,7 +316,7 @@ class SheetPlan(_PlanFields):
 
     def _rebuild(
         self, sources: Mapping[str, ReviewState], reviewer: str,
-        questions: Mapping[str, tuple[_Question, ...]], scenarios: Mapping[str, tuple[str, ...]],
+        questions: Mapping[str, tuple[QuestionRef, ...]], scenarios: Mapping[str, tuple[str, ...]],
         *, assignment_sha256: str | None = None,
         interactions: Mapping[str, InteractionGuide] | None = None,
     ) -> SheetPlan:
@@ -529,7 +503,7 @@ def _assemble(
     sources: Mapping[str, ReviewState], reviewer: str, choices: Sequence[tuple[str, str]],
     pins: Mapping[str, tuple[str, ...]], *, reports: Mapping[str, Sequence[bytes]] | None = None,
     reassessments: Sequence[tuple[str, str]] = (),
-    questions: Mapping[str, tuple[_Question, ...]] | None = None,
+    questions: Mapping[str, tuple[QuestionRef, ...]] | None = None,
     scenarios: Mapping[str, tuple[str, ...]] | None = None,
     interactions: Mapping[str, InteractionGuide] | None = None,
     assignment_sha256: str | None = None,

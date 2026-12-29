@@ -273,3 +273,82 @@ def test_changed_wording_missing_id_and_foreign_reviewer_cannot_supply_a_match()
         document["context"][field] = value
         with pytest.raises(ValueError):
             replan_session(target.bundle, "Local reviewer", json.dumps(document).encode())
+
+
+def paired_return():
+    from scopeproof_core.verification.check_ideas import CheckIdea, scenario_guides
+    from scopeproof_core.verification.interaction_guide import InteractionGuide
+
+    old = scenario_build("a" * 40)
+    ids = ("AC-02", "AC-01")
+    return filled_sheet(export_session(
+        old.bundle, "Local reviewer", ids, planned_ci=("f" * 64,),
+        guides={"AC-01": (scenario_guides(old.bundle.criteria[0].text)[0],)},
+        extras={"AC-02": CheckIdea(quote=old.bundle.criteria[1].text, focus="permission")},
+        interaction=InteractionGuide.for_pair(ids, "order"),
+    ))
+
+
+def test_reselect_questions_and_order_without_old_results(tmp_path, capsys):
+    store = JsonReviewStore(tmp_path / "reviews")
+    current = scenario_build("b" * 40)
+    path = store.save(current)
+    before = path.read_bytes()
+    earlier = tmp_path / "old.json"
+    earlier.write_bytes(paired_return())
+    args = ["verification-session", current.review.review_id, "--reviewer", "Local reviewer",
+            "--storage-dir", str(store.directory), "--replan", str(earlier)]
+    assert main(args) == 0
+    raw = capsys.readouterr().out
+    assert all(term not in raw for term in ("Never include", "local-run-15", "Observed a"))
+    preview = json.loads(raw)
+    assert preview["repeatable_questions"] == [
+        {"criterion_id": "AC-02", "sentence": 1, "focus": "permission"},
+    ]
+    pair, = preview["repeatable_interactions"]
+    assert pair["checks"] == ["AC-02", "AC-01"] and pair["focus"] == "order"
+    repeat = [*args, "--repeat-matches", preview["preview_sha256"]]
+    assert main(repeat) == 0
+    blank = json.loads(capsys.readouterr().out)
+    assert blank["schema_version"].endswith("-v1")
+    assert not any(c.get("extra") or c.get("interaction") for c in blank["checks"])
+    question = ["--repeat-question", "AC-02"]
+    interaction = ["--repeat-interaction", "1"]
+    for invalid in (
+        [*args, *question], [*repeat, *question, *question],
+        [*repeat, "--repeat-unfinished", *question], [*repeat, "--repeat-question", "AC-01"],
+        [*repeat, "--repeat-interaction", "0"], [*repeat, "--repeat-unfinished", *interaction],
+        [*repeat, "--repeat-check", "AC-01", "--repeat-check", "AC-02", *interaction],
+    ):
+        with pytest.raises(SystemExit):
+            main(invalid)
+    assert main([*repeat, *question, *interaction, "--repeat-case", "AC-01.1"]) == 0
+    result = capsys.readouterr().out
+    sheet = json.loads(result)
+    assert sheet["schema_version"].endswith("-v3") and not sheet.get("planned_ci")
+    assert sheet["context"]["head_sha"] == "b" * 40
+    a, b = sheet["checks"]
+    assert a["interaction"] == b["interaction"] == pair and b["scenarios"]
+    assert a["extra"] == {"quote": "Never include inactive rows.", "focus": "permission"}
+    assert not any(any(c["observation"].values()) for c in (a, b))
+    assert all(c.status == "Open" for c in review_session(
+        current.bundle, "Local reviewer", result.encode(),
+    ).checks)
+    earlier.write_bytes(earlier.read_bytes() + b"\n")
+    with pytest.raises(SystemExit):
+        main([*repeat, *interaction])
+    assert path.read_bytes() == before
+
+
+def test_replan_requires_current_criteria_and_both_members():
+    from scopeproof_core.verification.session import replan_session
+
+    changed = scenario_build("b" * 40, first="Save exports.")
+    plan = replan_session(changed.bundle, "Local reviewer", paired_return())
+    assert plan.matches == ("AC-02",)
+    assert not plan.repeatable_questions and not plan.repeatable_interactions
+    partial = json.loads(paired_return())
+    partial["checks"].pop()
+    current = scenario_build("c" * 40)
+    plan = replan_session(current.bundle, "Local reviewer", json.dumps(partial).encode())
+    assert plan.repeatable_questions and not plan.repeatable_interactions

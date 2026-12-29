@@ -133,3 +133,43 @@ def test_rewritten_requirement_needs_an_explicit_new_selection(monkeypatch):
     check, = json.loads(raw)["checks"]
     assert check["requirement"] == current.bundle.criteria[0].text
     assert "local-run-15" not in raw
+
+
+def test_repeat_selected_instructions_then_change_members(monkeypatch):
+    from tests.verification.test_session_replan import paired_return, scenario_build
+
+    files = _capture_downloads(monkeypatch, "Download fresh verification session")
+    store = JsonReviewStore(default_local_review_directory())
+    current = scenario_build("b" * 40)
+    saved = store.save(current)
+    before = saved.read_bytes()
+    app = _reopen(new_app(), current.review.review_id)
+    app.checkbox(key="show_verification_session").check().run()
+    field, = [f for f in app.file_uploader if f.label == "Return a verification session"]
+    field.set_value(("earlier.json", paired_return(), "application/json")).run()
+    assert not app.exception
+    plain = files[-1]
+    assert json.loads(plain())["schema_version"].endswith("-v1")
+    assert any("Optional question" in t.value for t in app.text)
+    assert any("Check AC-02 then AC-01" in t.value for t in app.text)
+    next(c for c in app.checkbox if c.label == "Repeat question for AC-02").check().run()
+    next(c for c in app.checkbox if c.label == "Repeat interaction AC-02 then AC-01").check().run()
+    assert not app.exception
+    with pytest.raises(DeferredExportUnavailable):
+        plain()
+    paired = files[-1]
+    sheet = json.loads(paired())
+    assert sheet["schema_version"].endswith("-v3") and not sheet.get("planned_ci")
+    a, b = sheet["checks"]
+    assert a["extra"]["focus"] == "permission"
+    assert a["interaction"] == b["interaction"] and not any(a["observation"].values())
+    next(m for m in app.multiselect if m.label == "Checks for a fresh session").set_value(
+        ["AC-01"],
+    ).run()
+    assert not app.exception
+    assert not any(
+        c.label.startswith(("Repeat interaction", "Repeat question")) for c in app.checkbox
+    )
+    with pytest.raises(DeferredExportUnavailable):
+        paired()
+    assert saved.read_bytes() == before

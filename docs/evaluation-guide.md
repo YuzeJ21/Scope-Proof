@@ -989,9 +989,16 @@ named current checks and any explicit `--repeat-check` selections. It
 cannot be combined with `--repeat-unfinished`.
 The preview lists earlier cases that can be regenerated from the same confirmed
 criteria. Add `--repeat-case AC-01.3` for a listed case on a selected check.
-In the workbench use **Select unfinished matches** and **Cases to repeat on
-this build**. A filled observation says nothing about its outcome. All new
-checks start blank and case guides are opt-in.
+For a listed question use `--repeat-question AC-02`. The preview gives its
+sentence number and focus without copying the requirement. Use
+`--repeat-interaction 1` for the first listed pair and select exactly its two
+checks in order. Both must still match. A change to any confirmed criterion
+retires these choices, even if one check still matches.
+
+In the workbench, inspect each optional question against the current evidence
+and choose which instructions to repeat. **Select unfinished matches** narrows
+the checklist to missing or incomplete observations. All new checks start
+blank. A filled observation says nothing about its outcome.
 
 Use the same current CI options on both commands. A changed file, review or
 CI input requires a new preview. Replanning cannot stage a returned result.

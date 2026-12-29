@@ -823,6 +823,7 @@ def _verification_session(args: argparse.Namespace) -> int:
         raise ValueError("--repeat-matches requires a --replan preview.")
     if (
         args.repeat_check or args.repeat_case or args.repeat_unfinished or args.repeat_as
+        or args.repeat_question or args.repeat_interaction is not None
     ) and args.repeat_matches is None:
         raise ValueError("Select repeats with --repeat-matches from a --replan preview.")
     sheet_path = args.replan or args.inspect
@@ -866,9 +867,10 @@ def _verification_session(args: argparse.Namespace) -> int:
                 selected = preview.select_checks(
                     args.repeat_check or (), args.repeat_as, unfinished=args.repeat_unfinished,
                 )
-                guides = preview.select_cases(args.repeat_matches, selected, args.repeat_case)
-                output = export_session(
-                    state.bundle, args.reviewer, selected, planned_ci=digests, guides=guides,
+                output = preview.fresh_session(
+                    state.bundle, args.reviewer, args.repeat_matches, selected,
+                    cases=args.repeat_case, questions=args.repeat_question,
+                    interaction=args.repeat_interaction,
                 )
         else:
             summary = review_session(
@@ -2658,6 +2660,14 @@ def _parser() -> argparse.ArgumentParser:
     session.add_argument(
         "--repeat-as", action="append", nargs=2, default=[], metavar=("EARLIER_ID", "CURRENT_ID"),
         help="Select a blank current check listed under the earlier ID in same_wording.",
+    )
+    session.add_argument(
+        "--repeat-question", action="append", default=[], metavar="ID",
+        help="Recreate a listed optional question on a matching check. Repeat per ID.",
+    )
+    session.add_argument(
+        "--repeat-interaction", type=int, metavar="N",
+        help="Recreate a listed interaction (starting at 1) with exactly its two checks in order.",
     )
     session.add_argument(
         "--repeat-case", action="append", default=[], metavar="ID.N",

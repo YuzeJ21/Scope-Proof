@@ -440,6 +440,24 @@ def _replan(
     )
     if not selected:
         return
+    selection = f"{key}_{'_'.join(selected)}"
+    questions = []
+    for ref in preview.repeatable_questions:
+        cid = ref.criterion_id
+        if cid in selected:
+            plan = plans[cid]
+            st.text(compare_question(plan, ref.resolve(plan.requirement)))
+            if st.checkbox(f"Repeat question for {cid}", key=f"repeat_question_{selection}_{cid}"):
+                questions.append(cid)
+    interaction = None
+    for number, guide in enumerate(preview.repeatable_interactions, 1):
+        direction = " then ".join(guide.checks)
+        if tuple(selected) != guide.checks:
+            st.caption(f"To repeat the interaction, select only {direction} in that order.")
+            continue
+        st.text(guide.question)
+        if st.checkbox(f"Repeat interaction {direction}", key=f"repeat_pair_{selection}"):
+            interaction = number
     options = {
         o.key: o.guide for o in preview.repeatable_cases if o.key.split(".")[0] in selected
     }
@@ -448,15 +466,15 @@ def _replan(
         cases = st.multiselect(
             "Cases to repeat on this build", list(options),
             format_func=lambda k: f"{k} · {options[k].label()}",
-            key=f"cases_{key}_{'_'.join(selected)}",
-            help="Recreate selected instructions from current requirements on a blank v2 sheet.",
+            key=f"cases_{selection}",
+            help="Recreate selected instructions from current requirements on a blank sheet.",
         )
         for option in cases:
             st.text(options[option].text())
     try:
-        sheet = export_session(
-            bundle, reviewer, selected, planned_ci=digests,
-            guides=preview.select_cases(preview.preview_sha256, selected, cases),
+        sheet = preview.fresh_session(
+            bundle, reviewer, preview.preview_sha256, selected, cases=cases, questions=questions,
+            interaction=interaction,
         )
     except ValueError:
         st.warning("Choose fewer checks or refresh the current review.")

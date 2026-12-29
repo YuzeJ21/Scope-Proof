@@ -22,11 +22,12 @@ from scopeproof_core.schemas.strict_json import require_unique_json_fields
 from scopeproof_core.verification.check_ideas import (
     CheckIdea,
     IdeaRequest,
+    QuestionFocus,
     ScenarioGuide,
     scenario_guides,
 )
 from scopeproof_core.verification.interaction_guide import InteractionGuide
-from scopeproof_core.verification.plan import VerificationPlan, verification_plans
+from scopeproof_core.verification.plan import VerificationPlan, sentence_spans, verification_plans
 
 MAX_SESSION_BYTES = 512 * 1024
 MAX_CHECKS = 50
@@ -346,6 +347,27 @@ class RepeatCheck(_Record):
     same_wording: tuple[WordingLead, ...] = Field(default=(), exclude_if=lambda rows: not rows)
 
 
+class QuestionRef(_Record):
+    """A position in confirmed wording. Receipts never contain the actual quote."""
+
+    criterion_id: _Id
+    sentence: int = Field(gt=0)
+    focus: QuestionFocus
+
+    @classmethod
+    def from_idea(cls, cid: str, text: str, idea: CheckIdea) -> QuestionRef:
+        for number, (start, end) in enumerate(sentence_spans(text), 1):
+            if text[start:end].strip() == idea.quote:
+                return cls(criterion_id=cid, sentence=number, focus=idea.focus)
+        raise ValueError("Review the original worksheet question separately.")
+
+    def resolve(self, text: str) -> CheckIdea:
+        for number, (start, end) in enumerate(sentence_spans(text), 1):
+            if number == self.sentence:
+                return CheckIdea(quote=text[start:end].strip(), focus=self.focus)
+        raise ValueError("The selected question no longer matches this requirement.")
+
+
 class SessionReplan(_Record):
     """Compare only the supplied checklist with current work. Exclude all note content."""
 
@@ -355,6 +377,10 @@ class SessionReplan(_Record):
     matches: tuple[_Id, ...]
     unfinished_matches: tuple[_Id, ...]
     repeatable_cases: tuple[ScenarioOption, ...]
+    repeatable_questions: tuple[QuestionRef, ...] = Field(default=(), exclude_if=lambda v: not v)
+    repeatable_interactions: tuple[InteractionGuide, ...] = Field(
+        default=(), exclude_if=lambda v: not v,
+    )
     other_open: tuple[_Id, ...]
     current_ci: _Inputs
     preview_sha256: _Digest
@@ -379,6 +405,28 @@ class SessionReplan(_Record):
         if not selected or len(set(selected)) != len(selected):
             raise ValueError("Choose at least one open check and select each current ID once.")
         return selected
+
+    def fresh_session(
+        self, bundle: ReviewBundle, reviewer: str, digest: str, checks: Sequence[str], *,
+        cases: Sequence[str], questions: Sequence[str], interaction: int | None,
+    ) -> str:
+        """Recreate instructions only from a freshly computed preview and current wording."""
+        guides = self.select_cases(digest, checks, cases)
+        if self.current != session_context(bundle, reviewer):
+            raise ValueError("The current review changed. Preview again.")
+        refs = {q.criterion_id: q for q in self.repeatable_questions}
+        if len(set(questions)) != len(questions) or set(questions) - (refs.keys() & set(checks)):
+            raise ValueError("Choose each listed question once on a selected matching check.")
+        pair = None
+        if interaction is not None:
+            if not 1 <= interaction <= len(self.repeatable_interactions):
+                raise ValueError("Choose an interaction listed in the current preview.")
+            pair = self.repeatable_interactions[interaction - 1]
+        wording = {c.criterion_id: c.text for c in bundle.criteria}
+        return export_session(
+            bundle, reviewer, checks, planned_ci=self.current_ci, guides=guides, interaction=pair,
+            extras={cid: refs[cid].resolve(wording[cid]) for cid in questions},
+        )
 
     def select_cases(
         self, digest: str, checks: Sequence[str], cases: Sequence[str],
@@ -590,6 +638,8 @@ def replan_session(
     matches = []
     unfinished = []
     options = []
+    questions = []
+    same_criteria = previous.criteria_sha256 == current.criteria_sha256
     for row in sheet.checks:
         cid = row.criterion_id
         criterion = criteria.get(cid)
@@ -610,7 +660,9 @@ def replan_session(
                 unfinished.append(cid)
             # Regenerate instructions from confirmed wording, even for an exact match.
             # Other changed requirements can change the meaning of a selected case.
-            if row.scenarios and previous.criteria_sha256 == current.criteria_sha256:
+            if row.extra and same_criteria:
+                questions.append(QuestionRef.from_idea(cid, criterion.text, row.extra))
+            if row.scenarios and same_criteria:
                 options.extend(
                     ScenarioOption(key=f"{cid}.{n}", guide=guide)
                     for n, guide in enumerate(scenario_guides(criterion.text), 1)
@@ -633,8 +685,16 @@ def replan_session(
             ),
         ))
 
+    pairs = tuple(
+        InteractionGuide.for_pair(guide.checks, guide.focus)
+        for row in sheet.checks
+        if same_criteria and (guide := row.interaction) and row.criterion_id == guide.checks[0]
+        and all(cid in matches for cid in guide.checks)
+    )
     binding = json.dumps({
         "sheet": sha256(payload).hexdigest(), "current": current.model_dump(mode="json"),
+        "questions": [q.model_dump(mode="json") for q in questions],
+        "interactions": [g.model_dump(mode="json") for g in pairs],
         "analysis": sha256(bundle.model_dump_json().encode()).hexdigest(),
         "plans": [plan.model_dump(mode="json") for plan in plans.values()],
         "matches": matches, "current_ci": supplied_ci, "unfinished": unfinished,
@@ -643,14 +703,15 @@ def replan_session(
     return SessionReplan(
         previous=previous, current=current, checks=tuple(checks), matches=tuple(matches),
         unfinished_matches=tuple(unfinished), repeatable_cases=tuple(options),
+        repeatable_questions=tuple(questions), repeatable_interactions=pairs,
         other_open=tuple(cid for cid in plans if cid not in matches), current_ci=supplied_ci,
         preview_sha256=sha256(binding.encode()).hexdigest(),
         guidance=(
             "The supplied sheet describes a different review context. Check IDs, wording, "
             "required levels and questions against the current review. A match only suggests "
             "a check to repeat. Same wording under another ID is a lead only. "
-            "Notes, extra questions, pairs and CI stay behind. "
-            "Choose any unrun cases again. Observation completeness does not verify a result."
+            "Earlier notes and CI stay behind. Select questions, ordered pairs and cases "
+            "again only after reviewing the current requirements. All checks start blank."
         ),
     )
 
