@@ -1,11 +1,12 @@
 """Compare two summaries of the same issued work. Never open a review named by an upload."""
 
 import json
+from collections.abc import Mapping, Sequence
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from scopeproof_core.schemas.models import HumanDecision, LocalReviewId
+from scopeproof_core.schemas.models import HumanDecision, LocalReviewId, ReviewState
 from scopeproof_core.schemas.strict_json import require_unique_json_fields
 from scopeproof_core.storage.review_handoff import MAX_HANDOFF_BYTES
 from scopeproof_core.verification.assignment_progress import (
@@ -13,7 +14,9 @@ from scopeproof_core.verification.assignment_progress import (
     CurrentStatus,
     ResponseStatus,
     TrackedCheck,
+    assignment_progress,
 )
+from scopeproof_core.verification.session import ObservationDraft, read_sheet
 
 
 class _Row(BaseModel, frozen=True, strict=True, extra="forbid", hide_input_in_errors=True):
@@ -177,4 +180,110 @@ def compare_progress(current: AssignmentProgress, raw: bytes) -> ProgressChanges
         previous_unrequested=len(earlier.checks) - len(previous),
         current_unrequested=len(current.checks) - len(rows),
         changes=tuple(changes), unchanged=len(rows) - len(changes),
+    )
+
+
+_AnswerField = Literal["artifact_reference", "scenario", "environment", "result", "limitations"]
+
+
+class ResponseChange(_Row):
+    review_id: LocalReviewId
+    criterion_id: str = Field(pattern=r"^AC-\d{2,}$")
+    decision: HumanDecision | None
+    current: CurrentStatus
+    earlier: ResponseStatus
+    latest: ResponseStatus
+    earlier_files: tuple[int, ...]
+    latest_files: tuple[int, ...]
+    action: Literal["Inspect separately", "Revisit decision", "Inspect response"]
+    added_fields: tuple[_AnswerField, ...]
+    changed_fields: tuple[_AnswerField, ...]
+    cleared_fields: tuple[_AnswerField, ...]
+    before: ObservationDraft | None = Field(default=None, exclude=True, repr=False)
+    after: ObservationDraft | None = Field(default=None, exclude=True, repr=False)
+
+
+class ResponseChanges(_Row):
+    format: Literal["scopeproof-response-changes-v1"] = "scopeproof-response-changes-v1"
+    issued_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    saved_fingerprints: dict[LocalReviewId, str]
+    unchanged: int = Field(ge=0)
+    absent_from_both: int = Field(ge=0)
+    earlier_unrequested: int = Field(ge=0)
+    latest_unrequested: int = Field(ge=0)
+    changes: tuple[ResponseChange, ...]
+    guidance: str = (
+        "Earlier and latest follow your selections. File numbers count from one within each "
+        "set. Only unique responses matching the issued check are compared field by field. "
+        "A missing file does not mean fields were cleared. The saved decision is current. "
+        "Neither response proves what ran, when it ran or which version informed a decision."
+    )
+
+    def export(self) -> str:
+        text = self.model_dump_json(indent=2)
+        if len(text.encode()) + 1 > MAX_HANDOFF_BYTES:
+            raise ValueError("Response changes exceed the 1 MiB handoff limit.")
+        return text
+
+
+def compare_responses(
+    sources: Mapping[str, ReviewState], reviewer: str, issued: bytes,
+    earlier: Sequence[bytes], latest: Sequence[bytes],
+) -> ResponseChanges:
+    """Identify changes after a return, including checks that can no longer be staged."""
+    if not earlier or not latest:
+        raise ValueError("Choose both earlier and latest response files.")
+    prior = assignment_progress(sources, reviewer, issued, earlier)
+    current = assignment_progress(sources, reviewer, issued, latest)
+    old, new = _assigned(prior), _assigned(current)
+    before, after = ([read_sheet(raw) for raw in files] for files in (earlier, latest))
+    changes = []
+    absent = unchanged = 0
+    for key, row in new.items():
+        first = old[key]
+        if not row.files and not first.files:
+            absent += 1
+            continue
+        disputed = (
+            first.response in ("Repeated", "Changed plan")
+            or row.response in ("Repeated", "Changed plan")
+            or row.current in ("Context changed", "Different review context")
+        )
+        a = b = None
+        added, changed, cleared = [], [], []
+        if not disputed and first.files and row.files:
+            a, b = (
+                next(c.observation for c in sheets[item.files[0] - 1].checks
+                     if c.criterion_id == row.criterion_id)
+                for sheets, item in ((before, first), (after, row))
+            )
+            for name, value in b.model_dump().items():
+                previous = getattr(a, name)
+                if value == previous:
+                    continue
+                if not value.strip() and previous.strip():
+                    cleared.append(name)
+                elif value.strip() and not previous.strip():
+                    added.append(name)
+                else:
+                    changed.append(name)
+            if not (added or changed or cleared):
+                unchanged += 1
+                continue
+        action = "Inspect response"
+        if disputed:
+            action = "Inspect separately"
+        elif row.decision or row.current == "Review closed":
+            action = "Revisit decision"
+        changes.append(ResponseChange(
+            review_id=row.review_id, criterion_id=row.criterion_id, current=row.current,
+            decision=row.decision, earlier=first.response, latest=row.response, action=action,
+            earlier_files=first.files, latest_files=row.files, before=a, after=b,
+            added_fields=tuple(added), changed_fields=tuple(changed), cleared_fields=tuple(cleared),
+        ))
+    return ResponseChanges(
+        issued_sha256=current.issued_sha256, saved_fingerprints=current.saved_fingerprints,
+        unchanged=unchanged, absent_from_both=absent, changes=tuple(changes),
+        earlier_unrequested=len(prior.checks) - len(old),
+        latest_unrequested=len(current.checks) - len(new),
     )

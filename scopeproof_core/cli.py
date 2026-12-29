@@ -183,7 +183,7 @@ from scopeproof_core.storage.requirement_trace import compare_selected_checks, t
 from scopeproof_core.storage.review_handoff import MAX_HANDOFF_BYTES, locked_handoff_sources
 from scopeproof_core.storage.shared_issues import issue_rewrites, shared_issues
 from scopeproof_core.verification.archive_titles import archive_name_request, search_archive_titles
-from scopeproof_core.verification.assignment_changes import compare_progress
+from scopeproof_core.verification.assignment_changes import compare_progress, compare_responses
 from scopeproof_core.verification.assignment_progress import (
     PrivateReturn,
     assignment_progress,
@@ -1694,6 +1694,21 @@ def _handoff(args: argparse.Namespace) -> int:
     trace_plan = _read_bounded_regular_file(
         Path(args.trace_reassessment), max_bytes=MAX_PLAN_BYTES, label="Reassessment plan",
     ) if args.trace_reassessment is not None else None
+    earlier_responses = ()
+    if args.earlier_response:
+        if (
+            args.track_worksheets is None or not args.received or args.compare_progress
+            or args.trace_reassessment or args.issue_assignments or args.compare_rerun
+            or len(args.earlier_response) > DISCOVERY_PAGE_SIZE
+        ):
+            raise ValueError(
+                "Compare earlier responses separately with --track-worksheets and --received."
+            )
+        limit = MAX_WORKBOOK_BYTES if len(args.earlier_response) == 1 else MAX_SESSION_BYTES
+        earlier_responses = returned_files([
+            _read_bounded_regular_file(Path(p), max_bytes=limit, label="Earlier response")
+            for p in args.earlier_response
+        ])
     if args.compare_progress is not None and args.track_worksheets is None:
         raise ValueError("Use --compare-progress with --track-worksheets and the original ZIP.")
     prior_progress = _read_bounded_regular_file(
@@ -1847,6 +1862,10 @@ def _handoff(args: argparse.Namespace) -> int:
         return 0
     with locked_handoff_sources(store, args.review_ids) as (packet, sources):
         planning_inputs = planned_ci_files(sources, planning_uploads)
+        if earlier_responses:
+            result = compare_responses(sources, args.reviewer, issued, earlier_responses, sheets)
+            _print_check(result.export())
+            return 0
         if args.track_worksheets is not None:
             progress = assignment_progress(
                 sources, args.reviewer, issued, sheets,
@@ -3388,6 +3407,10 @@ def _parser() -> argparse.ArgumentParser:
     handoff.add_argument(
         "--compare-progress", metavar="FILE",
         help="Compare the earlier --track-worksheets output for this same blank ZIP.",
+    )
+    handoff.add_argument(
+        "--earlier-response", action="append", metavar="FILE",
+        help="Compare earlier sheets or a return ZIP with --received for the same assignment.",
     )
     handoff.add_argument(
         "--received", action="append", metavar="FILE",

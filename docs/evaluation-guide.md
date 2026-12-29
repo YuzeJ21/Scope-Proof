@@ -713,6 +713,22 @@ Open the current requirement to inspect the local record. Use the original
 progress output for the next comparison. The differences alone cannot serve
 as a baseline. The earlier file must fit the 1 MiB handoff limit.
 
+To catch an edited result or a cleared limitation even after a decision,
+choose **Compare earlier responses** with both sets of original responses.
+Use **Show changed values privately** for one check or open the affected
+decision without staging an answer. The CLI equivalent for the summary is
+
+```sh
+scopeproof handoff REVIEW_A REVIEW_B --reviewer QA --track-worksheets issued.zip \
+  --received latest.zip --earlier-response earlier.zip
+```
+
+Repeat each response option for separate JSON sheets. You choose the
+order of the two sets. File numbers start at one in each set. The summary
+includes local IDs, fingerprints, status and field names. It omits answer
+values. A missing file cannot establish that someone cleared an answer.
+Inspect repeated returns and mismatched plans separately.
+
 To prepare a separate follow-up ZIP, include all received files and choose
 **Plan still-missing checks**. Only checks with no response that remain open
 on the same build are eligible. Restore any original CI manifests in the

@@ -66,7 +66,7 @@ from scopeproof_core.storage.review_handoff import (
     locked_review_handoff,
 )
 from scopeproof_core.storage.shared_issues import SharedIssue, issue_rewrites, shared_issues
-from scopeproof_core.verification.assignment_changes import compare_progress
+from scopeproof_core.verification.assignment_changes import compare_progress, compare_responses
 from scopeproof_core.verification.assignment_progress import (
     AssignmentProgress,
     AssignmentResume,
@@ -328,6 +328,7 @@ def retire_handoff_download() -> None:
         "replan_pack_lease", "follow_up_pack_lease", "selected_evidence_lease", "resume_pack_lease",
         "review_handoff_lease", "overlap_repeat_lease", "sheet_pack_lease", "missing_pack_lease",
         "assignment_progress_lease", "issue_assignment_lease", "unassigned_pack_lease",
+        "response_changes_lease",
     ):
         lease = st.session_state.pop(name, None)
         if lease is not None:
@@ -3069,6 +3070,100 @@ def _resolve_return_conflicts(review: AssignmentUpdateReview) -> AssignmentUpdat
     return review.confirm([(rows[k].review_id, rows[k].criterion_id, pin) for k in retained])
 
 
+def _response_changes(
+    store: JsonReviewStore, expected: dict[str, str], sources: dict[str, ReviewState],
+    reviewer: str, issued: bytes, latest: tuple[bytes, ...],
+) -> InboxTarget | None:
+    if not latest or not st.toggle(
+        "Compare earlier responses", key="compare_responses",
+        help="Compare two sets of responses for the same assignment, including closed checks.",
+    ):
+        return None
+    st.caption(
+        "The returns selected above are the latest set. Choose earlier files separately. "
+        "The summary includes local IDs, fingerprints, field names and status. "
+        "It omits private values. No answers are staged."
+    )
+    uploads = st.file_uploader(
+        "Earlier response files", type=["json", "zip"], accept_multiple_files=True,
+        key=f"prior_responses_{sha256(issued).hexdigest()}", max_upload_size=6,
+    )
+    if not uploads:
+        return None
+    limit = MAX_WORKBOOK_BYTES if len(uploads) == 1 else MAX_SESSION_BYTES
+    if len(uploads) > DISCOVERY_PAGE_SIZE or any(f.size > limit for f in uploads):
+        st.warning("Choose up to ten earlier sheets or one original return ZIP.")
+        return None
+    earlier = returned_files([f.getvalue() for f in uploads])
+    report = compare_responses(sources, reviewer, issued, earlier, latest)
+    st.caption(report.guidance)
+    st.text(
+        f"{len(report.changes)} to inspect · {report.unchanged} unchanged · "
+        f"{report.absent_from_both} missing from both sets · "
+        f"Unrequested {report.earlier_unrequested} → {report.latest_unrequested}"
+    )
+    text = report.export() + "\n"
+    # Identical field names can mask entirely new values. Bind private visibility to both sets.
+    scope = sha256(text.encode())
+    for files in (earlier, latest):
+        scope.update(bytes([len(files)]))
+        for raw in files:
+            scope.update(sha256(raw).digest())
+    pin = scope.hexdigest()
+
+    def render() -> str:
+        try:
+            with locked_review_handoff(store, tuple(expected), expected=expected):
+                return text
+        except (ValueError, OSError):
+            raise DeferredExportUnavailable(_EXPIRED) from None
+
+    lease = st.session_state["response_changes_lease"] = Event()
+    st.download_button(
+        "Download response changes", data=_leased_download(render, lease, _EXPIRED),
+        file_name="scopeproof-response-changes.json", mime="application/json",
+        key=f"response_summary_{pin}", on_click="ignore",
+    )
+    if not report.changes:
+        return None
+    order = ("Revisit decision", "Inspect separately", "Inspect response")
+    rows = sorted(report.changes, key=lambda row: order.index(row.action))
+    decisions = sum(row.action == "Revisit decision" for row in rows)
+    if decisions:
+        st.warning(f"Revisit decision · {decisions} affected checks. No decision changed.")
+    st.dataframe([{
+        "Review": row.review_id, "Check": row.criterion_id, "Follow-up": row.action,
+        "Earlier": row.earlier, "Latest": row.latest,
+        "Earlier files": ", ".join(map(str, row.earlier_files)),
+        "Latest files": ", ".join(map(str, row.latest_files)),
+        "Added fields": ", ".join(row.added_fields),
+        "Changed fields": ", ".join(row.changed_fields),
+        "Cleared fields": ", ".join(row.cleared_fields),
+    } for row in rows], hide_index=True)
+    i = st.selectbox(
+        "Response change to inspect", range(len(rows)), key=f"response_choice_{pin}",
+        format_func=lambda n: f"{rows[n].review_id} · {rows[n].criterion_id} · {rows[n].action}",
+    )
+    row = rows[i]
+    if row.action == "Inspect separately":
+        st.warning("Check repeated returns, the original plan and review context separately.")
+        return None
+    if row.before and row.after and st.toggle(
+        "Show changed values privately", key=f"show_changes_{pin}_{i}",
+    ):
+        for name in (*row.changed_fields, *row.cleared_fields, *row.added_fields):
+            st.text(name.replace("_", " ").capitalize())
+            for label, draft in (("Earlier", row.before), ("Latest", row.after)):
+                st.caption(label)
+                st.code(getattr(draft, name) or "(empty)", language=None, wrap_lines=True)
+    if st.button(
+        "Open affected decision" if row.action == "Revisit decision" else "Open affected check",
+        key=f"open_response_{pin}_{i}", help="Open the saved requirement without staging a return.",
+    ):
+        return InboxTarget(row.review_id, row.criterion_id)
+    return None
+
+
 def _progress_history(
     store: JsonReviewStore, expected: dict[str, str], progress: AssignmentProgress,
 ) -> InboxTarget | None:
@@ -3399,6 +3494,8 @@ def _track_assignments(
     if request := _revisit_assigned_ci(
         sources, expected, reviewer, progress, issued, others, reports,
     ):
+        return request
+    if request := _response_changes(store, expected, sources, reviewer, issued, payloads):
         return request
     if request := _progress_history(store, expected, progress):
         return request

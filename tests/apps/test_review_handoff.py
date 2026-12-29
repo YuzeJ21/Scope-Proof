@@ -3348,3 +3348,50 @@ def test_prepare_unbound_xml_from_inbox_requires_an_independent_source(monkeypat
     assert receipt["opaque_ids"] and receipt["report_sha256"] != selected.report_sha256
     assert not any(c.label.startswith(_CONFIRM) and c.value for c in app.checkbox)
     assert all(store.load(k) == s for k, s in states.items())
+
+
+def test_private_return_comparison_expires_and_never_stages_an_answer(
+    monkeypatch, tmp_path, capsys,
+):
+    from scopeproof_core.cli import main
+    from tests.verification.test_assignment_progress import revised_responses
+
+    store = JsonReviewStore(default_local_review_directory())
+    states, issued, old, new, _ = revised_responses(store)
+    downloads = _capture_downloads(monkeypatch, "Download response changes")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(states)).run()
+    app.toggle(key="track_worksheets").set_value(True).run()
+    app.file_uploader(key="issued_worksheets").set_value(
+        ("issued.zip", issued, "application/zip"),
+    ).run()
+    app.text_input(key="handoff_reviewer").set_value("QA").run()
+    app.file_uploader(key="handoff_sheets").set_value([("new.json", new, "application/json")]).run()
+    app.toggle(key="compare_responses").set_value(True).run()
+    picker = next(u for u in app.file_uploader if u.label == "Earlier response files")
+    picker.set_value([("old.json", old, "application/json")]).run()
+    assert not app.exception and any("Revisit decision" in w.value for w in app.warning)
+    assert not any("Private opposite result" in c.value for c in app.code)
+    args = ["handoff", *states, "--storage-dir", str(store.directory), "--reviewer", "QA"]
+    for option, raw in (("--track-worksheets", issued), ("--received", new),
+                        ("--earlier-response", old)):
+        path = tmp_path / option[2:]
+        path.write_bytes(raw)
+        args.extend([option, str(path)])
+    assert main(args) == 0
+    assert downloads[-1]() == capsys.readouterr().out
+    next(t for t in app.toggle if t.label == "Show changed values privately").set_value(True).run()
+    assert any("Private opposite result" in c.value for c in app.code)
+    read = downloads[-1]
+    assert "Private opposite result" not in read()
+    altered = new.replace(b"Private opposite result", b"Other private result")
+    app.file_uploader(key="handoff_sheets").set_value(
+        [("new.json", altered, "application/json")],
+    ).run()
+    assert not any("Other private result" in c.value for c in app.code)
+    with pytest.raises(DeferredExportUnavailable):
+        read()
+    next(b for b in app.button if b.label == "Open affected decision").click().run()
+    assert not app.exception and app.session_state["selected_criterion"] == "AC-03"
+    assert "handoff_return" not in app.session_state
+    assert all(store.load(k) == s for k, s in states.items())

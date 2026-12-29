@@ -750,3 +750,59 @@ def test_same_build_conflict_across_two_confirmed_revisions_in_one_assignment():
     assert [(u.sheet_number, u.role, u.conflicts) for u in group.uses] == [
         (1, "current", ("AC-02",)), (2, "proposed", ("AC-01",)),
     ]
+
+
+def revised_responses(store):
+    states, plan, issued, first = progress_inputs(store)
+    other = filled_sheet(plan.sheets[1].sheet.export())
+    data = json.loads(first)
+    data["checks"][1]["observation"] = data["checks"][0]["observation"].copy()
+    old = json.dumps(data).encode()
+    data["checks"][1]["observation"].update(
+        result="Private opposite result", limitations="", environment="Another private system",
+    )
+    new = json.dumps(data).encode()
+    return states, issued, old, new, other
+
+
+def test_compare_return_fields_after_decision_without_recording_either_version(tmp_path, capsys):
+    store = JsonReviewStore(tmp_path / "saved")
+    states, issued, old, new, other = revised_responses(store)
+    paths = [tmp_path / str(n) for n in range(4)]
+    for path, raw in zip(paths, (issued, old, new, other), strict=True):
+        path.write_bytes(raw)
+    blank, a, b, c = map(str, paths)
+    args = ["handoff", *states, "--storage-dir", str(store.directory), "--reviewer", "QA",
+            "--track-worksheets", blank, "--earlier-response", a, "--earlier-response", c]
+    assert main([*args, "--received", c, "--received", b]) == 0
+    text = capsys.readouterr().out
+    assert not any(s in text for s in ("Private", "private", "missing header", "local-run-15"))
+    result = json.loads(text)
+    assert result["unchanged"] == 2
+    changed, = result["changes"]
+    assert changed["criterion_id"] == "AC-03" and changed["decision"] == "accepted"
+    assert changed["earlier_files"] == [1] and changed["latest_files"] == [2]
+    assert changed["earlier"] == changed["latest"] == "Observation supplied"
+    assert changed["changed_fields"] == ["environment", "result"]
+    assert changed["cleared_fields"] == ["limitations"] and not changed["added_fields"]
+    assert changed["action"] == "Revisit decision"
+
+    assert main([*args, "--received", b]) == 0
+    missing, = [r for r in json.loads(capsys.readouterr().out)["changes"]
+                if r["latest"] == "Missing"]
+    assert not missing["cleared_fields"]
+    assert main([*args, "--received", a, "--received", b]) == 0
+    repeated = json.loads(capsys.readouterr().out)["changes"][0]
+    assert repeated["action"] == "Inspect separately" and not repeated["changed_fields"]
+    altered = json.loads(new)
+    altered["checks"][1]["question"] += " Private instructions."
+    paths[2].write_text(json.dumps(altered))
+    assert main([*args, "--received", b]) == 0
+    changed = json.loads(capsys.readouterr().out)["changes"][0]
+    assert changed["latest"] == "Changed plan" and not changed["changed_fields"]
+    for bad in (args, [*args, "--received", b, "--compare-progress", a],
+                [*args, "--received", b, "--earlier-response", blank]):
+        with pytest.raises(SystemExit):
+            main(bad)
+        assert not capsys.readouterr().out
+    assert all(store.load(k) == s for k, s in states.items())
