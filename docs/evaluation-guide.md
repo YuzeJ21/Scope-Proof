@@ -440,6 +440,17 @@ before export. If only one member is missing on return, its fresh copy
 keeps the question and identifies the other check as outside the sheet.
 Record observations separately even when the setup is shared.
 
+**Consider local AI pairs** prepares a request from the selected wording
+on one worksheet. Review it before copying to a local assistant with tools
+disabled. Paste its JSON, inspect the two original checks and any CI
+follow-ups, then explicitly add one interaction or turn suggestions off.
+For the CLI, add `--pair-request REVIEW_A` to the blank plan command,
+replace it with `--pair-reply REVIEW_A pairs.json`, then add
+`--use-pair REVIEW_A 1 PREVIEW_SHA256` using the chosen option number
+and the pair preview’s digest. Issue the ZIP with the resulting plan
+digest. Changing another worksheet, the reviewer, or a planned CI input
+requires a fresh request. No model response or observation enters the ZIP.
+
 To add an optional question before downloading a ZIP, select **Consider
 local AI questions** and choose a worksheet. Review its wording before
 copying the request to a local assistant with tools disabled. Inspect each

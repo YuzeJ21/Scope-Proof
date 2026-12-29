@@ -28,6 +28,12 @@ from scopeproof_core.storage.requirement_trace import EvidencePair, compare_sele
 from scopeproof_core.storage.review_handoff import handoff_from_sources
 from scopeproof_core.verification.check_ideas import CheckIdea, scenario_guides
 from scopeproof_core.verification.interaction_guide import QUESTIONS, InteractionGuide
+from scopeproof_core.verification.interactions import (
+    Interaction,
+    InteractionMenu,
+    InteractionRequest,
+    interaction_menu,
+)
 from scopeproof_core.verification.plan import verification_plans
 from scopeproof_core.verification.reassessment import RecheckRow, compare_for_rechecks
 from scopeproof_core.verification.recovery import (
@@ -170,6 +176,43 @@ class SheetPlan(_PlanFields):
             if refs.interactions:
                 pairs[key] = refs.interactions[0]
         return self._rebuild(sources, reviewer, questions, scenarios, interactions=pairs)
+
+    def pair_request(self, key: str) -> InteractionRequest:
+        if self.rule or self.assignment_sha256 or any(s.interaction for s in self.sheets):
+            raise ValueError("Choose pairs on the original blank plan.")
+        base = self.idea_request(key)
+        if len(base.requirements) < 2:
+            raise ValueError("Choose at least two checks on this worksheet.")
+        return InteractionRequest(
+            context=sha256(b"pack-pairs-v1\0" + base.context.encode()).hexdigest(),
+            requirements=base.requirements,
+        )
+
+    def pair_menu(
+        self, sources: Mapping[str, ReviewState], key: str, raw: str,
+    ) -> InteractionMenu:
+        request = self.pair_request(key)
+        if (
+            sources.keys() != {r.review_id for r in self.reviews}
+            or any(JsonReviewStore.state_fingerprint(sources[r.review_id]) != r.state_fingerprint
+                   for r in self.reviews)
+            or not sources[key].bundle
+        ):
+            raise ValueError("Reopen the current worksheet selection before comparing pairs.")
+        row = next(r for r in self.sheets if r.review_id == key)
+        menu = interaction_menu(
+            row.sheet, verification_plans(sources[key].bundle), reply=raw, request=request,
+        )
+        if not row.recovery:
+            return menu
+        options = []
+        for option in menu.options:
+            details = _pair_follow_up(row.recovery, option.checks)
+            options.append(Interaction(
+                checks=option.checks, focus=option.focus,
+                guide="\n".join((option.guide, *details)),
+            ))
+        return InteractionMenu(context=menu.context, options=tuple(options))
 
     def with_interactions(
         self, sources: Mapping[str, ReviewState], reviewer: str,
@@ -397,6 +440,24 @@ class SheetPlan(_PlanFields):
                 raise ValueError("Worksheet changed. Review the selection again.")
             members.append((row.filename, raw))
         return worksheet_zip(members)
+
+
+def _pair_follow_up(recovery: RecoveryChecklist, checks: tuple[str, str]) -> list[str]:
+    """Project only the selected pair's warnings. Keep the full recovery list on its sheet."""
+    lines = [line for line in recovery.current_follow_up if line.partition(" · ")[0] in checks]
+    lines.extend(loss.line() for loss in recovery.lost_observations if loss.criterion_id in checks)
+    for gap in recovery.missing_attempts:
+        affected = [c for c in checks if c in gap.affected]
+        if affected:
+            lines.append(
+                f"{', '.join(affected)} · Run {gap.workflow_run} · "
+                f"Missing attempts {gap.first} through {gap.last}"
+            )
+    return [
+        "CI follow-up · Check test mappings separately. This cannot establish execution.",
+        *lines[:10],
+        *([f"{len(lines) - 10} more entries in the checklist."] if len(lines) > 10 else []),
+    ]
 
 
 def worksheet_manifest_targets(

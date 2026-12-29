@@ -544,3 +544,89 @@ def test_merge_two_earlier_decisions_into_one_blank_check_without_inheriting_eit
     reasons = row.reassessment.changes[0].reasons
     assert all(any(cid in s for s in reasons) for cid in ("AC-03", "AC-04"))
     assert not any(row.sheet.checks[0].observation.model_dump().values())
+
+
+def worksheet_pair_reply(prompt):
+    request = json.loads(prompt.splitlines()[-1])
+    assert set(request) == {"context", "requirements"}
+    assert len(request["requirements"]) == 2
+    return json.dumps({
+        "context": request["context"],
+        "pairs": [{"first": 2, "second": 1, "focus": "order"}],
+    })
+
+
+def test_assistant_pair_stays_local_and_expires_with_the_full_plan(tmp_path, capsys):
+    store = JsonReviewStore(tmp_path / "records")
+    records, manual = paired_plan(store)
+    key, peer = records
+    args = manual[:-5]
+    assert main([*args, "--pair-request", key]) == 0
+    prompt = capsys.readouterr().out
+    assert all(x not in prompt for x in (
+        "AC-01", key, peer, "Private QA", "category_filter", records[key].review.head_sha,
+    ))
+    reply = tmp_path / "pair.json"
+    raw = worksheet_pair_reply(prompt)
+    reply.write_text(raw)
+    inspect = [*args, "--pair-reply", key, str(reply)]
+    assert main(inspect) == 0
+    menu = json.loads(capsys.readouterr().out)
+    option, = menu["options"]
+    assert option["checks"] == ["AC-01", "AC-03"] and "reverse the order" in option["guide"]
+    assert "AC-02" not in option["guide"]
+    select = ["--use-pair", key, "1", menu["preview_sha256"]]
+    assert main([*inspect, *select]) == 0
+    receipt = capsys.readouterr().out
+    assert main(manual) == 0 and receipt == capsys.readouterr().out
+    assert json.loads(raw)["context"] not in receipt
+    path = tmp_path / "checks.zip"
+    issue = ["--sheet-zip", json.loads(receipt)["preview_sha256"], "--output", str(path)]
+    for extra in (
+        issue, [*select, *manual[-5:]], [*select, *select],
+        [*select, "--choose", peer, "AC-02"], [*select[:-1], "f" * 64],
+    ):
+        with pytest.raises(SystemExit):
+            main([*inspect, *extra])
+        assert not path.exists() and not capsys.readouterr().out
+    for changed in (raw + " ", raw.replace('"order"', '"overlap"'),
+                    raw.replace('"order"', '"order", "decision":"accepted"')):
+        reply.write_text(changed)
+        with pytest.raises(SystemExit):
+            main([*inspect, *select, *issue])
+        assert not path.exists() and not capsys.readouterr().out
+    reply.write_text(raw)
+    assert main([*inspect, *select, *issue]) == 0
+    with ZipFile(path) as z:
+        first, other = [read_sheet(z.read(n)) for n in z.namelist()]
+    assert all(c.interaction.checks == ("AC-01", "AC-03") for c in first.checks)
+    assert other.checks[0].interaction is None
+    assert not any(any(c.observation.model_dump().values()) for c in (*first.checks, *other.checks))
+    assert all(store.load(k) == s for k, s in records.items())
+
+
+def test_pair_reply_is_bound_to_peer_ci_and_shows_local_recovery():
+    from scopeproof_core.verification.sheet_pack import sheet_plan
+    from tests.verification.test_return_manifests import planned_returns
+
+    states, _, (current, other, previous) = planned_returns()
+    sources = {s.review.review_id: s for s in states}
+    a, b = sources
+
+    def plan(peer):
+        return sheet_plan(
+            sources, "Fixture QA", [(a, "AC-03"), (a, "AC-01"), (b, "AC-01")],
+            manifests={a: [previous, current], b: [peer]},
+        )
+
+    selected = plan(other)
+    prompt = selected.pair_request(a).prompt()
+    assert sha256(current).hexdigest() not in prompt and "category_filter" not in prompt
+    raw = worksheet_pair_reply(prompt)
+    guide = selected.pair_menu(sources, a, raw).options[0].guide
+    assert sha256(current).hexdigest() in guide and "CI follow-up" in guide
+    assert "category_filter" not in guide and "AC-02" not in guide
+    with pytest.raises(ValueError, match="selection changed"):
+        plan(other + b"\n").pair_menu(sources, a, raw)
+    with pytest.raises(ValueError):
+        selected.pair_request(b)

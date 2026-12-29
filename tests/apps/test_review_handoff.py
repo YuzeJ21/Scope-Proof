@@ -2970,3 +2970,52 @@ def test_select_an_offline_build_pair_and_expire_the_download(monkeypatch, tmp_p
     assert not app.exception and not any("B · 2 without decisions" in t.value for t in app.text)
     with pytest.raises(DeferredExportUnavailable):
         read()
+
+
+def test_choose_a_local_assistant_pair_for_one_worksheet(monkeypatch, tmp_path, capsys):
+    from scopeproof_core.cli import main
+    from tests.verification.test_sheet_pack import paired_plan, worksheet_pair_reply
+
+    store = JsonReviewStore(default_local_review_directory())
+    records, manual = paired_plan(store)
+    key, _ = records
+    downloads = _capture_downloads(monkeypatch, "Download blank worksheets")
+    app = load_details(new_app())
+    app.multiselect(key="handoff_ids").set_value(list(records)).run()
+    app.toggle(key="plan_sheets").set_value(True).run()
+    app.text_input(key="pack_reviewer").set_value("Private QA").run()
+    for i, ids in enumerate((["AC-03", "AC-01"], ["AC-01"])):
+        picks = [m for m in app.multiselect if m.label.startswith("Checks for worksheet")]
+        picks[i].set_value(ids).run()
+    next(t for t in app.toggle if t.label == "Check requirements together").set_value(True).run()
+    next(t for t in app.toggle if t.label == f"Consider local AI pairs for {key}").set_value(
+        True,
+    ).run()
+    assert main([*manual[:-5], "--pair-request", key]) == 0
+    prompt = capsys.readouterr().out.strip()
+    assert any(c.value == prompt for c in app.code)
+    reply = worksheet_pair_reply(prompt)
+    field = next(t for t in app.text_area if t.label == f"Suggested pairs for {key} (JSON)")
+    field.set_value(reply).run()
+    assert not app.exception and not downloads
+    option = next(s for s in app.selectbox if s.label == f"Suggested interaction for {key}")
+    assert option.value is None
+    option.set_value(1).run()
+    assert any("reverse the order" in t.value for t in app.text)
+    assert not any(c.label.startswith("Include the selected wording") for c in app.checkbox)
+    next(c for c in app.checkbox if c.label == f"Add this interaction to {key}").check().run()
+    consent = next(c for c in app.checkbox if c.label.startswith("Include the selected wording"))
+    consent.check().run()
+    read = downloads[-1]
+    assert main(manual) == 0
+    pin = json.loads(capsys.readouterr().out)["preview_sha256"]
+    path = tmp_path / "manual.zip"
+    assert main([*manual, "--sheet-zip", pin, "--output", str(path)]) == 0
+    assert read() == path.read_bytes()
+    app.text_area(key=field.key).set_value(reply.replace('"order"', '"exception"')).run()
+    assert not app.exception
+    assert next(s for s in app.selectbox if s.label == f"Suggested interaction for {key}").value \
+        is None
+    with pytest.raises(DeferredExportUnavailable):
+        read()
+    assert all(store.load(k) == s for k, s in records.items())

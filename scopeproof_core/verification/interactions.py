@@ -107,6 +107,7 @@ def interaction_menu(
     sheet: VerificationSheet, plans: dict[str, VerificationPlan],
     statuses: Sequence[CriterionCIStatus] = (), *,
     manual: Pair | None = None, reply: str | None = None,
+    request: InteractionRequest | None = None,
 ) -> InteractionMenu:
     if (manual is None) == (reply is None):
         raise ValueError("Choose a manual pair or inspect a local reply.")
@@ -114,7 +115,10 @@ def interaction_menu(
         pairs = (manual,)
     else:
         assert reply is not None
-        pairs = interaction_request(sheet).read(reply)
+        original = interaction_request(sheet)
+        if request and request.requirements != original.requirements:
+            raise ValueError("The selected checks changed. Copy the current request again.")
+        pairs = (request or original).read(reply)
     pin = sha256(b"interaction-preview-v1\0" + sha256(sheet.export().encode()).digest())
     if reply is not None:
         pin.update(sha256(reply.encode()).digest())
@@ -143,6 +147,8 @@ def interaction_menu(
             "Keep observations and artifact references separate. A shared test cannot verify "
             "both requirements by itself.",
             *([shared.guidance, *reasons] if reasons else [
+                "No shared source identified. Inspect CI mappings separately."
+                if sheet.planned_ci and not statuses else
                 "No shared source or current test mapping identified. Check each independently.",
             ]),
             *(f"Planned CI input · {digest}" for digest in sheet.planned_ci),

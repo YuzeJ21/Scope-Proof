@@ -72,6 +72,8 @@ the guided form in the same workbench or resume a partial file without
 loading the PR. Compare optional local assistant questions with the full
 confirmed wording and evidence. Carry selected questions through the session
 while keeping each result and decision separate.
+Preview optional interaction suggestions per worksheet against the full
+plan. Keep CI follow-ups local and select the order before issuing checks.
 
 Explore overlapping rules, exceptions and order effects between two open
 checks, even without a shared citation. Review a manually selected pair

@@ -1453,6 +1453,31 @@ def _worksheet_replies(args: argparse.Namespace) -> dict[str, tuple[str, list[st
     }
 
 
+def _worksheet_pair_replies(args: argparse.Namespace) -> dict[str, str]:
+    if not (args.pair_request is not None or args.pair_reply or args.use_pair):
+        return {}
+    files = dict(args.pair_reply)
+    chosen = {key for key, _, _ in args.use_pair}
+    if (
+        not args.plan_checks or args.from_assignment is not None
+        or (args.from_returns and not args.repeat_on)
+        or (args.pair_request is not None and files)
+        or files.keys() - set(args.review_ids) or len(files) != len(args.pair_reply)
+        or len(files) > DISCOVERY_PAGE_SIZE or "-" in files.values()
+        or len(chosen) != len(args.use_pair) or (chosen and chosen != files.keys())
+        or any(n not in {"1", "2", "3", "4", "5"} for _, n, _ in args.use_pair)
+    ):
+        raise ValueError("Use one pair reply file and one previewed choice per worksheet.")
+    if not chosen and (
+        len(files) > 1 or args.check_together or args.sheet_zip is not None or args.output
+        or args.idea_request is not None or args.idea_reply or args.batch_ideas or args.use_question
+        or args.preview_scenarios is not None or args.scenario or args.repeat_instructions
+        or args.candidate_zip is not None
+    ):
+        raise ValueError("Request or preview one pair reply on the original blank plan first.")
+    return {key: _read_idea_reply(path, None) for key, path in files.items()}
+
+
 def _output_plan(plan: SheetPlan | PrivateReturn, args: argparse.Namespace) -> None:
     if isinstance(plan, SheetPlan) and args.candidate_zip is not None:
         payload = _read_bounded_regular_file(
@@ -1614,6 +1639,7 @@ def _handoff(args: argparse.Namespace) -> int:
         ])
     elif args.repeat_on or args.unfinished_only:
         raise ValueError("Use --repeat-on or --unfinished-only with --from-returns.")
+    pair_replies = _worksheet_pair_replies(args)
     combined_reply = None
     if args.batch_ideas or args.batch_reply is not None:
         combined_reply = _combined_worksheet_reply(args)
@@ -1866,7 +1892,19 @@ def _handoff(args: argparse.Namespace) -> int:
                     reassessments=[(a, b) for a, b in args.from_reassessment], origins=origins,
                     recheck_links=[(key, old, new) for key, old, new in args.recheck_link],
                 )
-            plan = plan.with_interactions(sources, args.reviewer, args.check_together)
+            if args.pair_request is not None:
+                _print_check(plan.pair_request(args.pair_request).prompt())
+                return 0
+            if pair_replies and not args.use_pair:
+                key, raw = next(iter(pair_replies.items()))
+                _print_check(plan.pair_menu(sources, key, raw).model_dump_json(indent=2))
+                return 0
+            selections = list(args.check_together)
+            for key, number, digest in args.use_pair:
+                pairs = plan.pair_menu(sources, key, pair_replies[key])
+                choice = pairs.select(int(number), digest)
+                selections.append((key, *choice.checks, choice.focus))
+            plan = plan.with_interactions(sources, args.reviewer, selections)
             if args.idea_request is not None:
                 _print_check(plan.idea_request(args.idea_request).prompt())
                 return 0
@@ -3388,6 +3426,19 @@ def _parser() -> argparse.ArgumentParser:
     handoff.add_argument(
         "--unfinished-only", action="store_true",
         help="With --repeat-on, propose only matching checks with unfinished observations",
+    )
+    handoff.add_argument(
+        "--pair-request", metavar="REVIEW",
+        help="Print a wording-only interaction request for one worksheet on the blank plan",
+    )
+    handoff.add_argument(
+        "--pair-reply", nargs=2, action="append", default=[], metavar=("REVIEW", "FILE"),
+        help="Preview a local pair suggestion file before selecting an interaction",
+    )
+    handoff.add_argument(
+        "--use-pair", nargs=3, action="append", default=[],
+        metavar=("REVIEW", "NUMBER", "PREVIEW_SHA256"),
+        help="Select one previewed interaction per reply. Repeat with another worksheet.",
     )
     handoff.add_argument(
         "--check-together", nargs=4, action="append", default=[],

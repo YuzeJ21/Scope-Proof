@@ -919,6 +919,44 @@ def _plan_sheets(
     _offer_sheets(store, sources, expected, reviewer, plan)
 
 
+def _suggest_worksheet_pair(
+    plan: SheetPlan, sources: dict[str, ReviewState], key: str, token: str,
+) -> tuple[str, str, str, str] | None:
+    st.caption(
+        "Review the wording for sensitive details before copying to a local assistant with "
+        "tools disabled. ScopeProof sends nothing. The reply can suggest an order and focus "
+        "only. Turn off suggestions to choose manually."
+    )
+    request = plan.pair_request(key)
+    st.code(request.prompt(), language=None, wrap_lines=True)
+    raw = st.text_area(
+        f"Suggested pairs for {key} (JSON)", max_chars=MAX_REPLY_BYTES + 1,
+        key=f"worksheet_pair_reply_{token}_{key}",
+    )
+    if not raw.strip():
+        return None
+    menu = plan.pair_menu(sources, key, raw)
+    if not menu.options:
+        st.info("No interactions suggested. Choose manually or continue without a pair.")
+        return None
+    labels = {
+        i: f"{o.checks[0]} then {o.checks[1]} · {o.focus}"
+        for i, o in enumerate(menu.options, 1)
+    }
+    pin = f"{token}_{key}_{menu.preview_sha256}"
+    number = st.selectbox(
+        f"Suggested interaction for {key}", list(labels), format_func=labels.get,
+        index=None, key=f"worksheet_pair_option_{pin}",
+    )
+    if number is None:
+        return None
+    st.text(menu.options[number - 1].guide)
+    if not st.checkbox(f"Add this interaction to {key}", key=f"add_pair_{pin}_{number}"):
+        return None
+    guide = menu.select(number, menu.preview_sha256)
+    return key, *guide.checks, guide.focus
+
+
 def _worksheet_interactions(
     sources: dict[str, ReviewState], reviewer: str, plan: SheetPlan, batch: str,
 ) -> SheetPlan:
@@ -934,6 +972,13 @@ def _worksheet_interactions(
     pending = False
     for row in eligible:
         rid = row.review_id
+        if st.toggle(f"Consider local AI pairs for {rid}", key=f"pack_pair_{pin}_{rid}"):
+            chosen = _suggest_worksheet_pair(plan, sources, rid, pin)
+            if chosen:
+                selections.append(chosen)
+            else:
+                pending = True
+            continue
         labels = {c.criterion_id: f"{c.criterion_id} · {c.requirement}" for c in row.sheet.checks}
         ids = st.multiselect(
             f"Checks to combine for {rid}", list(row.criteria), format_func=labels.__getitem__,
