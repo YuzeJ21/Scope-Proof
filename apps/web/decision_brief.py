@@ -13,7 +13,12 @@ from apps.web.verification_session import offer_question_worksheet
 from scopeproof_core.reporting.final_decision import export_final_decision, final_decision_brief
 from scopeproof_core.reporting.requirement_timeline import export_requirement_timeline
 from scopeproof_core.reviews.ci_continuation import MAX_CI_CONTINUATION_BYTES
-from scopeproof_core.reviews.decision_inputs import MAX_DECISION_FILES, locate_decision_inputs
+from scopeproof_core.reviews.decision_inputs import (
+    MAX_DECISION_FILES,
+    RequirementAtDecision,
+    locate_decision_inputs,
+    traceable_ids,
+)
 from scopeproof_core.reviews.history_catalog import build_decision_history
 from scopeproof_core.schemas.models import ReviewBundle, ReviewState, source_text_sha256
 from scopeproof_core.storage.review_handoff import MAX_HANDOFF_BYTES
@@ -166,6 +171,33 @@ def _show_final_decision(
     )
 
 
+def _show_decision_trace(trace: RequirementAtDecision) -> None:
+    label = (
+        f"Event {trace.decision_event} · {trace.decision.value.replace('_', ' ')}"
+        if trace.decision else "No earlier decision recorded in this revision"
+    )
+    st.text(
+        f"{trace.criterion_id} · {trace.definition.replace('_', ' ')} · {label}\n"
+        f"Final event recorded {trace.recorded_at.isoformat()} · "
+        f"Analysis commit {trace.head or 'unknown'}"
+    )
+    if trace.changed_fields:
+        st.text("Changed fields · " + ", ".join(trace.changed_fields))
+    for report in trace.reports:
+        lines = []
+        for n, test in enumerate(report.tests, 1):
+            rows = [
+                f"{name.replace('_', ' ')} rows " + ", ".join(map(str, numbers))
+                for name in ("passed", "failed", "skipped", "other_head")
+                if (numbers := getattr(test, name))
+            ]
+            lines.append(
+                f"{report.role.title()} #{n} · {test.status.capitalize()} · "
+                + (" · ".join(rows) or "No reported result")
+            )
+        st.text("\n".join(lines) or f"{report.role.title()} · No mapped tests")
+
+
 def _locate_files(
     state: ReviewState, key: str, prepare: Callable[..., Callable[[], str]], review_expired: Event,
 ) -> None:
@@ -187,8 +219,16 @@ def _locate_files(
     ):
         st.warning("Choose up to ten original manifests or saved comparisons within their limits.")
         return
+    cid = st.selectbox(
+        "Trace a requirement across decisions", traceable_ids(state), index=None,
+        placeholder="Optional · Select a recorded ID", key=f"decision_trace_{key}",
+        help="Compare each revision with the confirmed current definition. Test positions "
+        "restart in each file. Missing files or unresolved links hide the affected report rows.",
+    )
     try:
-        result = locate_decision_inputs(state, tuple(f.getvalue() for f in uploads))
+        result = locate_decision_inputs(
+            state, tuple(f.getvalue() for f in uploads), criterion_id=cid,
+        )
         raw = result.export()
     except ValueError:
         st.warning("Check the original files and saved record or inspect individual decisions.")
@@ -232,6 +272,8 @@ def _locate_files(
                 f"{item.role.title()} · " + (", ".join(f"File {n}" for n in item.files) or missing)
                 for item in row.inputs
             ))
+        if row.trace:
+            _show_decision_trace(row.trace)
         for warning in row.warnings:
             st.warning(warning)
     lease = st.session_state["decision_inputs_lease"] = Event()

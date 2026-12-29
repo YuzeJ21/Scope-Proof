@@ -456,6 +456,8 @@ Locate the original manifests or saved pairs for multiple decisions in one
 batch with `locate-decision-ci` or **Locate files cited by final decisions**.
 Inspect missing roles, changed links and conflicting results independently
 for each recorded event, including superseded and revoked decisions.
+Trace one requirement ID through the same files. Compare its definition
+and prior decision at each final action alongside numbered report rows.
 For a known retained revision, `check-ci-note` can compare the original
 CI inputs with a specific historical decision using the same fingerprint.
 In offline HTML, current decisions link directly to their recorded events. HTML and Markdown compare each decision

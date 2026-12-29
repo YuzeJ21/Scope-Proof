@@ -1,16 +1,18 @@
 """Find the exact original inputs cited by final decisions across saved revisions."""
 
+import re
 from collections import defaultdict
+from datetime import datetime
 from hashlib import sha256
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from scopeproof_core.gates.validation import validated_review_state
 from scopeproof_core.reporting.ci_comparison import note_result_warnings
-from scopeproof_core.reporting.ci_snapshot import build_ci_status_snapshot
+from scopeproof_core.reporting.ci_snapshot import CIStatusSnapshot, build_ci_status_snapshot
 from scopeproof_core.resolution_events import acceptance_order_notes
-from scopeproof_core.reviews.ci_comparison import compare_ci_status
+from scopeproof_core.reviews.ci_comparison import CIStatusComparison, compare_ci_status
 from scopeproof_core.reviews.ci_continuation import (
     MAX_CI_CONTINUATION_BYTES,
     load_ci_continuation,
@@ -18,9 +20,13 @@ from scopeproof_core.reviews.ci_continuation import (
 )
 from scopeproof_core.reviews.ci_note import NoteReference, final_decision_label
 from scopeproof_core.reviews.ci_status import MAX_CI_STATUS_BYTES, load_ci_status_manifest
+from scopeproof_core.reviews.criteria_comparison import changed_criterion_fields
 from scopeproof_core.reviews.historical_analysis import Fingerprint
 from scopeproof_core.reviews.lifecycle import ResolutionEventStatus, resolution_event_statuses
+from scopeproof_core.reviews.requirement_links import Observation, observations_by_test
 from scopeproof_core.schemas.models import (
+    EXACT_HEAD_PATTERN,
+    HumanDecision,
     LocalReviewId,
     ReviewBundle,
     ReviewState,
@@ -50,6 +56,56 @@ class InputLocation(_Row):
     files: tuple[_File, ...]
 
 
+class ReportPositions(_Row):
+    role: Literal["previous", "current", "supplied"]
+    tests: tuple[Observation, ...] = Field(max_length=512)
+    disputed: tuple[Annotated[int, Field(ge=1, le=512)], ...]
+
+
+class RequirementAtDecision(_Row):
+    criterion_id: str = Field(pattern=r"^AC-[0-9]{2,}$")
+    recorded_at: datetime
+    head: Annotated[str, Field(pattern=EXACT_HEAD_PATTERN)] | None
+    definition: Literal[
+        "unavailable", "absent_in_revision", "active_revision", "current_unconfirmed",
+        "removed", "changed", "same_fields",
+    ]
+    changed_fields: tuple[str, ...]
+    decision_event: Annotated[int, Field(gt=0)] | None
+    decision: HumanDecision | None
+    reports: tuple[ReportPositions, ...] = Field(max_length=2)
+    guidance: str = (
+        "Saved order within this revision. The analysis head is not proof of the tested "
+        "checkout. Test positions restart in each file. A reused ID can mean something else."
+    )
+
+
+def _positions(
+    source: CIStatusComparison | CIStatusSnapshot, cid: str,
+) -> tuple[ReportPositions, ...]:
+    if isinstance(source, CIStatusComparison):
+        reports = (("previous", source.previous_snapshot), ("current", source.current_snapshot))
+        conflicts = {item.test_id for item in source.conflicting_observations()}
+    else:
+        reports = (("supplied", source),)
+        conflicts = set()
+    result = []
+    for role, snapshot in reports:
+        names = snapshot.manifest.expected_tests.get(cid, ())
+        tests = observations_by_test(snapshot, set(names))
+        result.append(ReportPositions(
+            role=role, tests=tuple(
+                tests[name].model_copy(update={"status": "conflict"}) if name in conflicts
+                else tests[name] for name in names
+            ),
+            disputed=tuple(
+                n for n, name in enumerate(names, 1)
+                if name in conflicts or tests[name].status == "conflict"
+            ),
+        ))
+    return tuple(result)
+
+
 class DecisionLocation(_Row):
     event_number: int = Field(gt=0)
     revision: int = Field(ge=0)
@@ -61,10 +117,11 @@ class DecisionLocation(_Row):
     inputs: tuple[InputLocation, ...] = ()
     comparisons: tuple[_File, ...] = ()
     warnings: tuple[str, ...] = ()
+    trace: RequirementAtDecision | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class DecisionInputs(_Row):
-    format: Literal["scopeproof-decision-inputs-v1"] = "scopeproof-decision-inputs-v1"
+    format: Literal["scopeproof-decision-inputs-v1", "scopeproof-decision-inputs-v2"]
     guidance: Literal[_GUIDANCE] = _GUIDANCE
     review_id: LocalReviewId
     state_fingerprint: Fingerprint
@@ -73,7 +130,25 @@ class DecisionInputs(_Row):
     unreadable: tuple[_File, ...]
     unreferenced: tuple[_File, ...]
 
+    @model_validator(mode="after")
+    def _trace_scope(self) -> "DecisionInputs":
+        traced = self.format == "scopeproof-decision-inputs-v2"
+        if any((event.trace is not None) != traced for event in self.events):
+            raise ValueError("Keep the selected trace on every event in this index.")
+        if len({e.trace.criterion_id for e in self.events if e.trace}) > 1:
+            raise ValueError("Choose one requirement ID across all events.")
+        if any(e.trace and e.trace.reports and e.lookup != "located" for e in self.events):
+            raise ValueError("Report positions require complete cited inputs.")
+        return self
+
     def export(self) -> str:
+        # The same large report may be cited repeatedly. Bound expansion before joining.
+        if self.format == "scopeproof-decision-inputs-v2":
+            remaining = MAX_CI_STATUS_BYTES
+            for event in self.events:
+                remaining -= len(event.model_dump_json().encode())
+                if remaining < 0:
+                    raise ValueError("Trace exceeds 1 MiB. Inspect decisions separately.")
         raw = self.model_dump_json() + "\n"
         if len(raw.encode()) > MAX_CI_STATUS_BYTES:
             raise ValueError("Decision input listing exceeds 1 MiB. Inspect events individually.")
@@ -83,7 +158,11 @@ class DecisionInputs(_Row):
 class _Files:
     """Never extract a saved comparison for use outside its own revision and input order."""
 
-    def __init__(self, files: tuple[bytes, ...], analyses: dict[int, ReviewBundle]):
+    def __init__(
+        self, files: tuple[bytes, ...], analyses: dict[int, ReviewBundle], cid: str | None,
+    ):
+        self.cid = cid
+        self.positions = {}
         self.manifests = defaultdict(list)
         self.comparisons = defaultdict(list)
         self.unreadable = []
@@ -102,6 +181,8 @@ class _Files:
                     key = revision, (pair.previous_sha256, pair.current_sha256)
                     self.comparisons[key].append(n)
                     self.warnings[key] = note_result_warnings(pair)
+                    if cid:
+                        self.positions[key] = _positions(pair, cid)
                 except ValueError:
                     self.unreadable.append(n)
             else:
@@ -132,6 +213,8 @@ class _Files:
                         manifest_payload=reports[0], source="local-file",
                     )
                 self.warnings[key] = note_result_warnings(source)
+                if self.cid:
+                    self.positions[key] = _positions(source, self.cid)
             except ValueError:
                 self.warnings[key] = None
         if self.warnings[key] is None:
@@ -145,7 +228,50 @@ class _Files:
         )
 
 
-def locate_decision_inputs(state: ReviewState, files: tuple[bytes, ...]) -> DecisionInputs:
+def traceable_ids(state: ReviewState) -> tuple[str, ...]:
+    bundles = ([state.bundle] if state.bundle else []) + list(reversed(state.analysis_history))
+    return tuple(dict.fromkeys(
+        c.criterion_id for bundle in bundles
+        if bundle.review.can_analyze and bundle.criteria_revision_number != "unknown"
+        for c in bundle.criteria
+    ))
+
+
+def _trace(
+    state: ReviewState, cid: str, n: int, bundle: ReviewBundle | None, previous: int | None,
+    reports: tuple[ReportPositions, ...],
+) -> RequirementAtDecision:
+    final = state.resolution_events[n - 1]
+    changes = ()
+    current = next((c for c in state.criteria_revision.criteria if c.criterion_id == cid), None)
+    if bundle is None:
+        definition = "unavailable"
+    elif not (earlier := next((c for c in bundle.criteria if c.criterion_id == cid), None)):
+        definition = "absent_in_revision"
+    elif final.criteria_revision_number == state.criteria_revision.number:
+        definition = "active_revision"
+    elif not state.criteria_revision.confirmed:
+        definition = "current_unconfirmed"
+    elif current is None:
+        definition = "removed"
+    else:
+        changes = tuple(changed_criterion_fields(earlier, current))
+        definition = "changed" if changes else "same_fields"
+    return RequirementAtDecision(
+        criterion_id=cid, recorded_at=final.timestamp,
+        head=bundle.review.head_sha if (
+            bundle and re.fullmatch(EXACT_HEAD_PATTERN, bundle.review.head_sha)
+        ) else None,
+        definition=definition, changed_fields=changes,
+        decision_event=previous,
+        decision=state.resolution_events[previous - 1].decision if previous else None,
+        reports=() if definition in ("unavailable", "absent_in_revision") else reports,
+    )
+
+
+def locate_decision_inputs(
+    state: ReviewState, files: tuple[bytes, ...], *, criterion_id: str | None = None,
+) -> DecisionInputs:
     if not 1 <= len(files) <= MAX_DECISION_FILES or any(
         len(raw) > MAX_CI_CONTINUATION_BYTES for raw in files
     ):
@@ -160,15 +286,20 @@ def locate_decision_inputs(state: ReviewState, files: tuple[bytes, ...]) -> Deci
     analyses = {rev: state.analysis_history[n - 1] for rev, n in retained.items()}
     if state.bundle and state.criteria_revision.confirmed and state.bundle.review.can_analyze:
         analyses[current] = state.bundle
-    index = _Files(files, analyses)
+    if criterion_id is not None and criterion_id not in traceable_ids(state):
+        raise ValueError("Choose an ID from a confirmed current or retained analysis.")
+    index = _Files(files, analyses, criterion_id)
+    decisions = {}
     order = acceptance_order_notes(state.resolution_events)
     statuses = resolution_event_statuses(state.resolution_events, current)
     rows = []
     prior = {}
     for n, event in enumerate(state.resolution_events, 1):
-        if event.criterion_id is not None:
-            continue
         revision = event.criteria_revision_number
+        if event.criterion_id is not None:
+            if event.criterion_id == criterion_id:
+                decisions[revision] = n
+            continue
         bundle = analyses.get(revision)
         ref = NoteReference.from_comment(event.comment)
         if ref is None:
@@ -182,6 +313,13 @@ def locate_decision_inputs(state: ReviewState, files: tuple[bytes, ...]) -> Deci
             data = {"lookup": "context_mismatch"}
         else:
             data = index.locate(ref, bundle)
+        if criterion_id:
+            positions = ()
+            if ref and data["lookup"] == "located":
+                positions = index.positions[revision, ref.inputs]
+            data["trace"] = _trace(
+                state, criterion_id, n, bundle, decisions.get(revision), positions,
+            )
         rows.append(DecisionLocation(
             event_number=n, revision=revision, history_position=retained.get(revision),
             status=statuses[n - 1], action=final_decision_label(event, prior.get(revision)),
@@ -189,6 +327,7 @@ def locate_decision_inputs(state: ReviewState, files: tuple[bytes, ...]) -> Deci
         ))
         prior[revision] = event
     return DecisionInputs(
+        format="scopeproof-decision-inputs-v2" if criterion_id else "scopeproof-decision-inputs-v1",
         review_id=state.review.review_id,
         state_fingerprint=JsonReviewStore.state_fingerprint(state),
         file_count=len(files), events=tuple(rows), unreadable=tuple(index.unreadable),

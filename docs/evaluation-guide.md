@@ -2882,6 +2882,15 @@ A decision that cites changed links still needs its source reports or
 mapping template in `check-ci-note`. A match on an earlier acceptance
 cannot override a later revocation.
 
+To follow one ID without uploading again, choose **Trace a requirement
+across decisions** or add `--criterion AC-01`. This version 2 index shows
+the last recorded decision on that ID before each final action in the same
+revision. A change to the current definition is flagged separately.
+Inspect the cited input positions and report rows, including opposing
+results and explicit skips. Numbers restart in each file. A matching ID
+cannot establish the same requirement or test across revisions. When cited
+inputs or original mapping sources are missing, the trace withholds results.
+
 To compare snapshots, select **All events** in **Resolution history** and
 choose **Download decision history JSON** at each point. Alternatively save
 the unfiltered output of `scopeproof decision-history REVIEW_ID`. These files

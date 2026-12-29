@@ -93,3 +93,49 @@ def test_require_change_sources_and_never_validate_a_stale_head_from_a_note(tmp_
     assert result.events[-1].action == "final acceptance flag set to false"
     assert result.events[0].status == "superseded"
     assert result.events[-1].status == "current"
+
+
+def test_trace_decision_at_event_and_redact_clashing_outcomes(tmp_path):
+    from scopeproof_core.schemas.models import HumanDecision
+
+    _, state, a, b, saved = retained_files(tmp_path)
+    state = append_resolution(state, ResolutionEvent(
+        criterion_id="AC-01", decision=HumanDecision.CHANGE_REQUIRED, comment="Private change",
+    ))
+    state = append_resolution(state, ResolutionEvent(final_acceptance=False))
+    before = state.model_dump_json()
+    result = locate_decision_inputs(state, (b, a), criterion_id="AC-01")
+    old, revoked, fresh = (e.trace for e in result.events)
+    assert old.decision_event == revoked.decision_event == 1
+    assert old.decision == "accepted_exception" and "text" in old.changed_fields
+    assert old.definition == "changed" and old.head == state.analysis_history[0].review.head_sha
+    assert fresh.decision_event == 4 and fresh.decision == "change_required"
+    assert fresh.definition == "active_revision" and not fresh.reports
+    assert not revoked.reports
+    previous, current = old.reports
+    assert previous.tests[0].failed == (1,) and current.tests[0].passed == (1,)
+    assert previous.disputed == current.disputed == (1,)
+    assert current.tests[0].status == previous.tests[0].status == "conflict"
+    pair = locate_decision_inputs(state, (saved,), criterion_id="AC-01")
+    assert pair.events[0].trace == old
+    assert DecisionInputs.model_validate_json(result.export()) == result
+    for private in ("private", "export csv", "https:", sha256(a).hexdigest()):
+        assert private not in result.export().lower()
+    assert state.model_dump_json() == before
+
+
+def test_trace_requires_complete_inputs_and_resolved_link_citations(tmp_path):
+    _, record, _, current = _decision_inputs(tmp_path, pair=False)
+    state = JsonReviewStore(record.parent).load(record.stem)
+    raw = current.read_bytes()
+    digest = sha256(raw).hexdigest()
+    note = NoteReference.for_inputs(state.bundle, (digest,), links_sha256="f" * 64)
+    state = append_resolution(state, ResolutionEvent(final_acceptance=False, comment=note.text()))
+    result = locate_decision_inputs(state, (raw,), criterion_id="AC-01")
+    assert result.events[0].trace.reports[0].tests[0].passed == (1,)
+    assert not result.events[1].trace.reports
+    assert result.events[1].lookup == "mapping_sources_required"
+    with pytest.raises(ValueError):
+        locate_decision_inputs(state, (raw,), criterion_id="AC-99")
+    mismatch = locate_decision_inputs(state, (raw + b" ",), criterion_id="AC-01")
+    assert not mismatch.events[0].trace.reports

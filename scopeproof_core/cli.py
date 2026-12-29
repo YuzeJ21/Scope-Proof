@@ -1425,7 +1425,8 @@ def _locate_decision_ci(args: argparse.Namespace) -> int:
         if state.review.review_id != args.review_id:
             raise ValueError("Choose the original saved review.")
         _require_saved_fingerprint(state, args.expected_state_fingerprint)
-        _print_check(locate_decision_inputs(state, files).export().rstrip("\n"))
+        result = locate_decision_inputs(state, files, criterion_id=args.criterion)
+        _print_check(result.export().rstrip("\n"))
     return 0
 
 
@@ -2933,6 +2934,7 @@ def _parser() -> argparse.ArgumentParser:
     locate.add_argument("review_id")
     locate.add_argument("inputs", nargs="+", metavar="FILE", help="Up to ten files in any order")
     locate.add_argument("--storage-dir", default=".scopeproof/reviews")
+    locate.add_argument("--criterion", help="Trace one criterion at each final event")
     _add_fingerprint_argument(locate)
     locate.set_defaults(handler=_locate_decision_ci)
 

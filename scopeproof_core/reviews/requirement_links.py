@@ -106,7 +106,7 @@ def _inspect(
     return source, snapshot, criterion.criterion_text
 
 
-def _observations(
+def observations_by_test(
     snapshot: CIStatusSnapshot, selected: set[str],
 ) -> dict[str, Observation]:
     manifest = snapshot.manifest
@@ -146,8 +146,8 @@ def compare_test_links(
     old = left.manifest.expected_tests.get(first_id, [])
     new = right.manifest.expected_tests.get(second_id, [])
     names = dict.fromkeys([*old, *new])
-    prior = _observations(left, set(names))
-    current = _observations(right, set(names))
+    prior = observations_by_test(left, set(names))
+    current = observations_by_test(right, set(names))
     rows = []
     for name in names:
         if name not in old:
