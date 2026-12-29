@@ -95,7 +95,57 @@ class FileRecordChange(_Row):
     checks: tuple[CheckChange, ...] = ()
 
 
-class FileComparison(_Row):
+def _related(a: HandoffRecord | FileBuild, b: HandoffRecord | FileBuild) -> bool:
+    return (
+        a.repository.casefold() == b.repository.casefold() and a.pr_number == b.pr_number
+        and a.input_origin == b.input_origin and a.state_fingerprint != b.state_fingerprint
+    )
+
+
+class _Comparison(_Row):
+    def export(self) -> str:
+        raw = self.model_dump_json(indent=2) + "\n"
+        if len(raw.encode()) > MAX_HANDOFF_BYTES:
+            raise ValueError("Comparison exceeds 1 MiB. Export smaller selections.")
+        return raw
+
+
+class BuildCheck(FileCheck):
+    criterion_id: str = Field(pattern=r"^AC-\d{2,}$")
+
+
+class InspectedBuild(FileBuild):
+    review_id: LocalReviewId
+    checks: tuple[BuildCheck, ...]
+
+    @classmethod
+    def of(cls, row: HandoffRecord) -> "InspectedBuild":
+        checks = ()
+        if row.criteria_confirmed and row.has_active_analysis:
+            checks = tuple(
+                BuildCheck(criterion_id=c.criterion_id, **FileCheck.of(c).model_dump())
+                for c in row.criteria
+            )
+        return cls(
+            review_id=row.review_id, checks=checks, **FileBuild.of(row).model_dump(),
+        )
+
+
+class BuildInspection(_Comparison):
+    format: Literal["scopeproof-handoff-builds-v1"] = "scopeproof-handoff-builds-v1"
+    a_sha256: _Digest
+    b_sha256: _Digest
+    a: InspectedBuild
+    b: InspectedBuild
+    scope_changes: tuple[str, ...]
+    guidance: str = (
+        "Unverified summaries in file order. Check IDs belong to each build independently. "
+        "Matching numbers cannot establish matching requirements. Reopen each original "
+        "record to verify the wording, evidence and decisions. No acceptance transfers."
+    )
+
+
+class FileComparison(_Comparison):
     format: Literal["scopeproof-handoff-files-v1"] = "scopeproof-handoff-files-v1"
     a_sha256: _Digest
     b_sha256: _Digest
@@ -106,11 +156,11 @@ class FileComparison(_Row):
         "prove evidence, identity or freshness. Reopen the original reviews for decisions."
     )
 
-    def export(self) -> str:
-        raw = self.model_dump_json(indent=2) + "\n"
-        if len(raw.encode()) > MAX_HANDOFF_BYTES:
-            raise ValueError("Comparison exceeds 1 MiB. Export smaller selections.")
-        return raw
+    def build_pairs(self) -> list[tuple[str, str]]:
+        return [
+            (a.review_id, b.review_id) for a in self.records if a.a
+            for b in self.records if b.b and _related(a.a, b.b)
+        ]
 
 
 def _difference(key: str, a: HandoffRecord | None, b: HandoffRecord | None) -> FileRecordChange:
@@ -154,13 +204,33 @@ def _difference(key: str, a: HandoffRecord | None, b: HandoffRecord | None) -> F
     )
 
 
-def compare_handoffs(file_a: bytes, file_b: bytes) -> FileComparison:
+def _read_files(
+    file_a: bytes, file_b: bytes,
+) -> tuple[dict[str, HandoffRecord], dict[str, HandoffRecord]]:
     left = {r.review_id: r for r in ReviewHandoff.read(file_a).records}
     right = {r.review_id: r for r in ReviewHandoff.read(file_b).records}
     seen = {}
     for row in (*left.values(), *right.values()):
         if seen.setdefault(row.state_fingerprint, row) != row:
             raise ValueError("Different records claim the same fingerprint. Check both files.")
+    return left, right
+
+
+def inspect_handoff_builds(
+    file_a: bytes, file_b: bytes, id_a: str, id_b: str,
+) -> BuildInspection:
+    left, right = _read_files(file_a, file_b)
+    a, b = left.get(id_a), right.get(id_b)
+    if not a or not b or not _related(a, b):
+        raise ValueError("Choose distinct records for one repository, PR and origin in A and B.")
+    return BuildInspection(
+        a_sha256=sha256(file_a).hexdigest(), b_sha256=sha256(file_b).hexdigest(),
+        a=InspectedBuild.of(a), b=InspectedBuild.of(b), scope_changes=scope_changes(a, b),
+    )
+
+
+def compare_handoffs(file_a: bytes, file_b: bytes) -> FileComparison:
+    left, right = _read_files(file_a, file_b)
     return FileComparison(
         a_sha256=sha256(file_a).hexdigest(), b_sha256=sha256(file_b).hexdigest(),
         records=tuple(

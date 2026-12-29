@@ -93,3 +93,65 @@ def test_changes_to_unassigned_reports_and_inconsistent_files(tmp_path, capsys):
             main(["compare-handoffs", str(a), str(b)])
         output = capsys.readouterr()
         assert not output.out and "secret" not in output.err
+
+
+def test_offline_build_inspection_separates_decisions_across_ids(tmp_path, capsys):
+    left, right, first, second, kept = comparison_inputs(tmp_path / "source")
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    a.write_bytes(left)
+    data = json.loads(right)
+    new = next(r for r in data["records"] if r["review_id"] == second)
+    new["criteria"][0]["follow_up"] = ["Confidential text"]
+    new["criteria"][0]["report_issues"] = [{
+        "import_id": "import-1", "artifact_sha256": "a" * 64, "failures": 1,
+        "errors": 0, "skipped": 2, "counts_differ": False, "check_assertions": True,
+    }]
+    b.write_bytes(json.dumps(data).encode())
+    args = ["compare-handoffs", str(a), str(b), "--inspect-builds"]
+    with patch.object(JsonReviewStore, "__init__", side_effect=AssertionError):
+        assert main([*args, first, second]) == 0
+    raw = capsys.readouterr().out
+    assert "Confidential" not in raw and kept not in raw
+    report = json.loads(raw)
+    assert report["a_sha256"] == sha256(left).hexdigest()
+    assert report["b_sha256"] == sha256(b.read_bytes()).hexdigest()
+    assert "head_sha" in report["scope_changes"]
+    old, current = report["a"], report["b"]
+    assert old["review_id"] == first and current["review_id"] == second
+    assert old["checks"][0]["decision"] == "accepted"
+    assert [c["decision"] for c in current["checks"]] == [None, None]
+    assert current["checks"][0]["report_issues"][0]["failures"] == 1
+    assert current["checks"][0]["follow_up_count"] == 1
+    assert "changes" not in report and "checks" not in report
+    with pytest.raises(SystemExit):
+        main([*args, second, first])
+    assert not capsys.readouterr().out
+
+
+def test_build_choices_require_same_pr_and_origin_and_consistent_files(tmp_path):
+    from scopeproof_core.storage.handoff_files import compare_handoffs, inspect_handoff_builds
+
+    left, right, first, second, _ = comparison_inputs(tmp_path / "source")
+    data = json.loads(right)
+    new = next(r for r in data["records"] if r["review_id"] == second)
+    another = dict(new, review_id="another-build", state_fingerprint="e" * 64)
+    data["records"].append(another)
+    other = json.dumps(data).encode()
+    choices = compare_handoffs(left, other).build_pairs()
+    assert (first, second) in choices and (first, "another-build") in choices
+    for change in (
+        {"pr_number": 50000}, {"repository": "another/project"},
+        {"input_origin": "live_public_github"},
+    ):
+        modified = json.dumps({"format": data["format"], "scope": data["scope"],
+                               "records": [dict(new, **change)]}).encode()
+        assert (first, second) not in compare_handoffs(left, modified).build_pairs()
+        with pytest.raises(ValueError):
+            inspect_handoff_builds(left, modified, first, second)
+    another["state_fingerprint"] = new["state_fingerprint"]
+    with pytest.raises(ValueError, match="fingerprint"):
+        inspect_handoff_builds(left, json.dumps(data).encode(), first, second)
+    new["criteria_confirmed"] = False
+    data["records"] = [new]
+    result = inspect_handoff_builds(left, json.dumps(data).encode(), first, second)
+    assert not result.b.checks and not result.b.criteria_confirmed

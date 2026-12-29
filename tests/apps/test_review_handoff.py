@@ -2940,3 +2940,33 @@ def test_revisit_a_report_claiming_execution_for_a_skipped_job():
         assert app.session_state["handoff_inspection"].manifests == (raw,)
         assert app.session_state["review_state"] == state
         assert record.read_bytes() == before
+
+
+def test_select_an_offline_build_pair_and_expire_the_download(monkeypatch, tmp_path, capsys):
+    from scopeproof_core.cli import main
+    from tests.storage.test_handoff_files import comparison_inputs
+
+    left, right, first, second, _ = comparison_inputs(tmp_path / "source")
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    a.write_bytes(left)
+    b.write_bytes(right)
+    downloads = _capture_downloads(monkeypatch, "Download build inspection")
+    app = new_app()
+    app.toggle(key="compare_handoff_files").set_value(True).run()
+    app.file_uploader(key="handoff_file_a").set_value(("a.json", left, "application/json")).run()
+    app.file_uploader(key="handoff_file_b").set_value(("b.json", right, "application/json")).run()
+    assert not downloads and not app.exception
+    picker = next(s for s in app.selectbox if s.label == "Inspect builds for the same PR")
+    assert any(first in o and second in o for o in picker.options)
+    picker.set_value((first, second)).run()
+    assert not app.exception and not app.session_state["review_state"]
+    assert any("A · AC-01 · accepted" in t.value for t in app.text)
+    assert any("B · AC-01 · No decision" in t.value for t in app.text)
+    assert any("B · 2 without decisions" in t.value for t in app.text)
+    assert main(["compare-handoffs", str(a), str(b), "--inspect-builds", first, second]) == 0
+    read = downloads[-1]
+    assert read() == capsys.readouterr().out
+    app.file_uploader(key="handoff_file_b").set_value(("b.json", left, "application/json")).run()
+    assert not app.exception and not any("B · 2 without decisions" in t.value for t in app.text)
+    with pytest.raises(DeferredExportUnavailable):
+        read()

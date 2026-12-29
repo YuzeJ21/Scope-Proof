@@ -137,6 +137,14 @@ and active analyses. **Download file comparison** includes both input
 digests, review identifiers and the changed check summaries. Verify the
 original records before acting. Neither file can restore acceptance.
 
+When the PR appears under different review IDs or revisions, use
+**Inspect builds for the same PR** or add `--inspect-builds ID_A ID_B`.
+Choose the IDs in file order. Both must describe the same repository,
+PR and source type. Check each build’s recorded decisions, outstanding
+checks and JUnit warnings separately. **Download build inspection** keeps
+both file digests and only those two records. A repeated check number
+does not establish that the requirement stayed the same.
+
 Use **Prepare blank worksheets** to choose open checks across several
 saved PRs. Review the exact wording, then opt in to a private ZIP with one
 JSON worksheet per chosen review. Open the original ZIP in **Fill a

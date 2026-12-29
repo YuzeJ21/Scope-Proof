@@ -13,7 +13,9 @@ from scopeproof_core.storage.handoff_files import (
     FileBuild,
     FileCheck,
     FileRecordChange,
+    InspectedBuild,
     compare_handoffs,
+    inspect_handoff_builds,
 )
 from scopeproof_core.storage.review_handoff import ReportIssue
 
@@ -171,6 +173,26 @@ def _history_files() -> None:
     )
 
 
+def _build_checks(label: str, side: InspectedBuild, token: str) -> None:
+    _build(f"{label} · {side.review_id}", side)
+    if not side.criteria_confirmed or not side.has_active_analysis:
+        st.warning("Checks unavailable. Confirm criteria and inspect an active analysis.")
+        return
+    if not side.checks:
+        st.text(f"{label} · No checks listed in this summary")
+        return
+    st.text(
+        f"{label} · {sum(c.decision is None for c in side.checks)} without decisions · "
+        f"{sum(bool(c.follow_up_count) for c in side.checks)} with follow-ups · "
+        f"{sum(bool(c.report_issues) for c in side.checks)} with JUnit warnings"
+    )
+    for title, decided in (("Recorded decisions", True), ("Awaiting decisions", False)):
+        _page(f"{label} · {title}", token, [
+            f"{label} · {c.criterion_id} · {_check(c)}" for c in side.checks
+            if (c.decision is not None) == decided
+        ])
+
+
 def render_handoff_files() -> None:
     _history_files()
     if not st.toggle(
@@ -188,8 +210,8 @@ def render_handoff_files() -> None:
     if any(f is None for f in uploads):
         return
     try:
-        result = compare_handoffs(uploads[0].getvalue(), uploads[1].getvalue())
-        raw = result.export()
+        a, b = (file.getvalue() for file in uploads)
+        result = compare_handoffs(a, b)
     except ValueError as error:
         st.warning(str(error))
         return
@@ -201,13 +223,50 @@ def render_handoff_files() -> None:
         f"{title} {count}" for status, title in _STATUS.items()
         if (count := sum(r.status == status for r in result.records))
     ))
+    pairs = {}
+    for first, second in result.build_pairs():
+        source = records[first].a
+        target = records[second].b
+        pairs[first, second] = (
+            f"{source.repository} #{source.pr_number} · A {first} "
+            f"({(source.head_sha or 'unknown')[:10]}) · B {second} "
+            f"({(target.head_sha or 'unknown')[:10]})"
+        )
+    selected = None
+    if pairs:
+        selected = st.selectbox(
+            "Inspect builds for the same PR", list(pairs), index=None, format_func=pairs.get,
+            placeholder="Optional · Choose one record from each file", key=f"file_pair_{token}",
+        )
+    try:
+        if selected:
+            pair = inspect_handoff_builds(a, b, *selected)
+            raw = pair.export()
+        else:
+            raw = result.export()
+    except ValueError as error:
+        st.warning(str(error))
+        return
+    lease = st.session_state["file_comparison_lease"] = Event()
+    if selected:
+        st.caption(pair.guidance)
+        if pair.scope_changes:
+            st.text("Scope differs · " + ", ".join(f.replace("_", " ") for f in pair.scope_changes))
+        pair_key = f"{token}_{list(pairs).index(selected)}"
+        for name, side in (("A", pair.a), ("B", pair.b)):
+            _build_checks(name, side, pair_key)
+        st.download_button(
+            "Download build inspection",
+            _leased_download(lambda: raw, lease, "Inspection expired. Choose both builds again."),
+            file_name="scopeproof-handoff-builds.json", mime="application/json",
+            key=f"file_builds_{pair_key}", on_click="ignore",
+        )
+        return
     key = st.selectbox(
         "Review in file comparison", ids, format_func=lambda k: _label(records[k]),
         key=f"file_record_{token}",
     )
     _inspect(records[key], token)
-    lease = Event()
-    st.session_state["file_comparison_lease"] = lease
     st.download_button(
         "Download file comparison",
         data=_leased_download(lambda: raw, lease, "Comparison expired. Choose both files again."),

@@ -107,6 +107,8 @@ changes, keep the retained decisions visible, account for added and omitted
 builds and explicitly choose a local pair for fresh checks. Without local
 records, compare two exported summaries offline. Inspect changed human
 decisions and report warnings within each matching review scope.
+Choose two builds of the same PR across offline files, including different
+review IDs. Inspect recorded decisions and outstanding checks separately.
 
 Before assigning checks, search JUnit titles by sentence across selected
 PRs without a mapping. Flag ambiguous matches and conflicting case results

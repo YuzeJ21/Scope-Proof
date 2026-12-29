@@ -176,7 +176,7 @@ from scopeproof_core.storage.discovery import (
     review_inbox,
 )
 from scopeproof_core.storage.evidence_reuse import shared_evidence
-from scopeproof_core.storage.handoff_files import compare_handoffs
+from scopeproof_core.storage.handoff_files import compare_handoffs, inspect_handoff_builds
 from scopeproof_core.storage.json_store import JsonReviewStore
 from scopeproof_core.storage.reassessment_queue import decision_queue
 from scopeproof_core.storage.requirement_trace import compare_selected_checks, trace_requirement
@@ -1519,7 +1519,12 @@ def _compare_handoffs(args: argparse.Namespace) -> int:
             Path(path), max_bytes=MAX_HANDOFF_BYTES, label="Review handoff",
         )
 
-    _print_check(compare_handoffs(read(args.file_a), read(args.file_b)).export().rstrip("\n"))
+    a, b = read(args.file_a), read(args.file_b)
+    report = (
+        inspect_handoff_builds(a, b, *args.inspect_builds) if args.inspect_builds
+        else compare_handoffs(a, b)
+    )
+    _print_check(report.export().rstrip("\n"))
     return 0
 
 
@@ -3162,6 +3167,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     files.add_argument("file_a", metavar="A.json")
     files.add_argument("file_b", metavar="B.json")
+    files.add_argument(
+        "--inspect-builds", nargs=2, metavar=("ID_A", "ID_B"),
+        help="Inspect decisions and outstanding checks separately for two builds of one PR",
+    )
     files.set_defaults(handler=_compare_handoffs)
 
     histories = commands.add_parser(
