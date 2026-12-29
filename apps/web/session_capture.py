@@ -1,8 +1,10 @@
 """Offline observation capture. No review store, network client, gate or model call."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from hashlib import sha256
 from threading import Event
+from typing import TypeVar
 from uuid import uuid4
 
 import streamlit as st
@@ -35,6 +37,8 @@ from scopeproof_core.verification.session import (
 )
 from scopeproof_core.verification.worksheet_archive import MAX_WORKBOOK_BYTES, WorksheetArchive
 from scopeproof_core.verification.worksheet_ci import (
+    RerunChoice,
+    RerunChoicesRequired,
     WorkbookCI,
     WorkbookInputs,
     WorkbookReruns,
@@ -523,6 +527,37 @@ def render_rerun_details(
         )
 
 
+_Result = TypeVar("_Result")
+
+
+def choose_rerun_sheets(
+    compare: Callable[[tuple[RerunChoice, ...]], _Result], key: str,
+) -> _Result | None:
+    """Show destinations only after validating the original assignment and candidate reports."""
+    try:
+        return compare(())
+    except RerunChoicesRequired as menu:
+        st.warning(
+            "Some reports match several worksheets. Check the original job and commit, "
+            "then choose one worksheet for each file. A choice only routes the comparison."
+        )
+        choices = []
+        for number, labels in menu.candidates.items():
+            st.text(f"File {number} · SHA-256 {menu.digests[number]}")
+            chosen = st.selectbox(
+                f"Worksheet for proposed file {number}", list(labels), index=None,
+                format_func=labels.__getitem__, key=f"rerun_sheet_{key}_{menu.preview}_{number}",
+            )
+            if chosen is not None:
+                choices.append(RerunChoice(
+                    file_number=number, sheet_number=chosen, preview_sha256=menu.preview,
+                ))
+        if len(choices) != len(menu.candidates):
+            st.caption("Choose each worksheet to compare the batch.")
+            return None
+    return compare(tuple(choices))
+
+
 def _batch_reruns(
     editor: _Editor, inputs: WorkbookInputs | None, archive: ReportArchive | None,
 ) -> tuple[bool, WorkbookReruns | None]:
@@ -541,9 +576,15 @@ def _batch_reruns(
         if len(uploads) > len(book.sheets):
             raise ValueError("Choose up to one new report for each worksheet in the ZIP.")
         check_upload_sizes([f.size for f in uploads], len(book.sheets))
-        result = compare_workbook_reruns(
-            book, inputs, [f.getvalue() for f in uploads], archive=archive,
+        updates = [f.getvalue() for f in uploads]
+        result = choose_rerun_sheets(
+            lambda choices: compare_workbook_reruns(
+                book, inputs, updates, archive=archive, choices=choices,
+            ),
+            editor.ci_key,
         )
+        if result is None:
+            return True, None
     except ValueError as error:
         st.warning(str(error))
         st.caption("No reruns compared. Clear these files to compare one worksheet directly.")
@@ -561,6 +602,7 @@ def _batch_reruns(
         st.text(
             f"Worksheet {match.sheet_number} · Proposed file {match.file_number} · "
             f"{ctx.repository} #{ctx.pr_number} · {ctx.head_sha[:12]}"
+            + (" · Reviewer selected" if match.reviewer_selected else "")
         )
         with st.expander(f"Inspect proposed CI for worksheet {match.sheet_number}"):
             index = editor.index if match.sheet_number == editor.position + 1 else 0

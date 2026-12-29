@@ -268,3 +268,54 @@ def test_reconcile_reruns_across_split_issue_assignments(tmp_path, capsys):
             main(invalid)
         assert not capsys.readouterr().out
     assert all(store.load(k) == state for k, state in states.items())
+
+
+def test_route_same_build_proposal_between_assignments_and_check_the_saved_selection(
+    tmp_path, capsys,
+):
+    from tests.github.test_selected_public_sources import ticket_review
+    from tests.storage.test_ci_queue import cited_run
+    from tests.verification.test_worksheet_ci import rerun_preview
+
+    store = JsonReviewStore(tmp_path / "reviews")
+    states = split_reviews()
+    states["twin"] = ticket_review("twin", 1)
+    for state in states.values():
+        store.save(state)
+    original = cited_run(states["a"], "https://ci.example.org/first", cid="AC-02")
+    other = cited_run(states["twin"], "https://ci.example.org/second", cid="AC-02")
+    proposed = cited_run(states["a"], "https://ci.example.org/next", "failed", cid="AC-02")
+
+    def issue(files):
+        plan = sheet_plan(states, "QA", [(k, "AC-02") for k in files], manifests=files)
+        return plan.archive(plan.preview_sha256)
+
+    files = {"a": [original], "twin": [other]}
+    args = split_ci_args(store, states, (
+        issue({"a": [original]}), issue({"twin": [other]}), other, original, proposed,
+    ), tmp_path)
+    pin = rerun_preview(args, capsys)
+    assert main([*args, "--rerun-sheet", "1", "2", pin]) == 0
+    first, second = json.loads(capsys.readouterr().out)["ci_inputs"]
+    assert first["file_number"] is None and "reviewer_selected" not in first
+    assert second["review_id"] == "twin" and second["reviewer_selected"]
+    path = tmp_path / "issued.zip"
+    path.write_bytes(issue(files))
+    single = [*args[:args.index("--issue-assignments")], "--track-worksheets", str(path),
+              *args[-6:]]
+    pin = rerun_preview(single, capsys)
+    chosen = [*single, "--rerun-sheet", "1", "1", pin]
+    assert main(chosen) == 0
+    progress = json.loads(capsys.readouterr().out)
+    assert progress["checks"][0]["rerun"]["reviewer_selected"]
+    assert "reviewer_selected" not in progress["checks"][1]["rerun"]
+    before = tmp_path / "prior.json"
+    before.write_text(json.dumps(progress))
+    assert main([*chosen, "--compare-progress", str(before)]) == 0
+    assert not json.loads(capsys.readouterr().out)["changes"]
+    del progress["checks"][0]["rerun"]["reviewer_selected"]
+    before.write_text(json.dumps(progress))
+    with pytest.raises(SystemExit):
+        main([*chosen, "--compare-progress", str(before)])
+    assert not capsys.readouterr().out
+    assert all(store.load(k) == s for k, s in states.items())

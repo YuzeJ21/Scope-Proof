@@ -262,6 +262,7 @@ from scopeproof_core.verification.worksheet_archive import (
     returned_files,
 )
 from scopeproof_core.verification.worksheet_ci import (
+    RerunChoice,
     compare_workbook_reruns,
     compare_worksheet_rerun,
     inspect_worksheet_ci,
@@ -718,11 +719,28 @@ def _plan_session(
     )
 
 
+def _rerun_choices(args: argparse.Namespace) -> tuple[RerunChoice, ...]:
+    if not args.rerun_sheet:
+        return ()
+    if not args.compare_rerun or len(args.rerun_sheet) > len(args.compare_rerun):
+        raise ValueError("Choose a worksheet only for an ambiguous --compare-rerun file.")
+    try:
+        return tuple(
+            RerunChoice(file_number=int(n), sheet_number=int(s), preview_sha256=digest)
+            for n, s, digest in args.rerun_sheet
+        )
+    except ValueError:
+        raise ValueError("Choose file and worksheet numbers from the current preview.") from None
+
+
 def _worksheet_ci(args: argparse.Namespace) -> int:
     raw = _read_bounded_regular_file(
         Path(args.worksheet), max_bytes=MAX_WORKBOOK_BYTES, label="Verification worksheet",
     )
     archive = raw.startswith(b"PK")
+    routes = _rerun_choices(args)
+    if routes and (not archive or args.sheet_number is not None):
+        raise ValueError("Use --rerun-sheet for an ambiguous worksheet ZIP batch only.")
     book = WorksheetArchive.read(raw) if archive else WorksheetArchive(sheets=(read_sheet(raw),))
     if not all(sheet.for_reviewer(args.reviewer) for sheet in book.sheets):
         raise ValueError("Use the same reviewer as the original verification session.")
@@ -778,7 +796,8 @@ def _worksheet_ci(args: argparse.Namespace) -> int:
             Path(args.candidate_zip), max_bytes=MAX_CI_ARTIFACT_BYTES, label="Candidate ZIP",
         )) if args.candidate_zip is not None else None
         result = (
-            compare_workbook_reruns(book, sources, candidates, archive=reports) if batch
+            compare_workbook_reruns(book, sources, candidates, archive=reports, choices=routes)
+            if batch
             else compare_worksheet_rerun(
                 book.sheets[number - 1], sources.files[number - 1], candidates[0], archive=reports,
             )
@@ -1555,6 +1574,7 @@ def _compare_handoffs(args: argparse.Namespace) -> int:
 
 
 def _handoff(args: argparse.Namespace) -> int:
+    routes = _rerun_choices(args)
     rule_zip = args.candidate_zip is not None and args.plan_side is not None
     plan_zip = args.candidate_zip is not None and args.plan_checks
     if args.candidate_zip is not None and not (args.check_run or rule_zip or plan_zip):
@@ -1828,12 +1848,13 @@ def _handoff(args: argparse.Namespace) -> int:
                 sources, args.reviewer, issued, sheets,
                 manifests=() if other_zips else return_uploads,
                 reruns=() if other_zips else proposals, reassessment_plan=trace_plan,
+                choices=() if other_zips else routes,
             )
             if args.issue_assignments:
                 _print_check(compare_issued(
                     sources, args.reviewer, issued, sheets, progress, other_zips,
                     manifests=return_uploads if other_zips else (),
-                    reruns=proposals if other_zips else (),
+                    reruns=proposals if other_zips else (), choices=routes if other_zips else (),
                 ).export())
                 return 0
             report = (
@@ -3523,6 +3544,11 @@ def _parser() -> argparse.ArgumentParser:
         help="Compare one proposed CI file per issued review with --track-worksheets "
              "and original --manifest inputs. Does not attach evidence.",
     )
+    for command in (worksheet_ci, handoff):
+        command.add_argument(
+            "--rerun-sheet", nargs=3, action="append", metavar=("FILE_NO", "SHEET_NO", "PREVIEW"),
+            help="Assign each ambiguous proposal to one matching worksheet in the current batch.",
+        )
     handoff.set_defaults(handler=_handoff)
     delete = commands.add_parser("delete", help="Delete one saved local review")
     delete.add_argument("review_id")

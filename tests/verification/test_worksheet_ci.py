@@ -565,3 +565,82 @@ def test_partial_rerun_with_no_original_retests_still_finds_a_regression():
     assert result.next_retests.unmapped == ("AC-03",)
     item, = result.next_retests.tests
     assert "Conflicting outcomes" in item.reasons and item.original_number is None
+
+
+def ambiguous_pack():
+    from scopeproof_core.verification.session import read_sheet
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+
+    book, pair, other, _, _ = pack_reruns()
+    sheet, separate = WorksheetArchive.read(book).sheets
+    clone = json.loads(sheet.export())
+    clone["context"]["review_id"] = "another"
+    duplicate = read_sheet(json.dumps(clone).encode())
+    batch = WorksheetArchive(sheets=(sheet, duplicate, separate))
+    return batch.return_zip(), pair, other, proposed_rerun()[2]
+
+
+def rerun_preview(args, capsys):
+    import re
+
+    with pytest.raises(SystemExit):
+        main(args)
+    output = capsys.readouterr()
+    assert not output.out and "several worksheets" in output.err
+    assert not any(s in output.err for s in ("private_", "github.com", "another"))
+    return re.search(r"preview ([0-9a-f]{64})", output.err).group(1)
+
+
+def test_choose_only_ambiguous_reruns_with_the_current_batch_digest(tmp_path, capsys):
+    book, pair, other, proposed = ambiguous_pack()
+    paths = [tmp_path / str(i) for i in range(6)]
+    _, originals = offline_inputs()
+    for p, data in zip(paths, (book, pair, other, proposed, *originals), strict=True):
+        p.write_bytes(data)
+    zip_path, original, separate, update, earlier, current = map(str, paths)
+    args = ["worksheet-ci", zip_path, "--reviewer", "QA", "--manifest", original,
+            "--manifest", separate, "--compare-rerun", update]
+    # The saved pair restores sheet 1 alone. Sheet 2 remains a candidate.
+    pin = rerun_preview(args, capsys)
+    assert main([*args, "--rerun-sheet", "1", "1", pin]) == 0
+    report = json.loads(capsys.readouterr().out)
+    match, = report["matches"]
+    assert match["reviewer_selected"] and match["sheet_number"] == 1
+    assert report["missing_originals"] == [2] and report["without_reruns"] == [2, 3]
+    loose = [*args[:5], earlier, "--manifest", current, *args[6:]]
+    fresh = rerun_preview(loose, capsys)
+    assert fresh != pin
+    chosen = ["--rerun-sheet", "1", "2", fresh]
+    assert main([*loose, *chosen]) == 0
+    assert json.loads(capsys.readouterr().out)["matches"][0]["sheet_number"] == 2
+    for bad in (
+        [*args, "--rerun-sheet", "1", "2", pin], [*loose, *chosen, *chosen],
+        [*loose, "--rerun-sheet", "1", "3", fresh], [*loose, *chosen, "--sheet-number", "1"],
+        [*loose, "--rerun-sheet", "1", "1", pin], [*loose[:-2], *chosen],
+        [*loose, "--rerun-sheet", "2", "1", fresh],
+    ):
+        with pytest.raises(SystemExit):
+            main(bad)
+        assert not capsys.readouterr().out
+    extra = tmp_path / "second"
+    extra.write_bytes(proposed.replace(b'"failed"', b'"passed"'))
+    batch = [*loose, "--compare-rerun", str(extra)]
+    both = rerun_preview(batch, capsys)
+    selected = ["--rerun-sheet", "1", "2", both, "--rerun-sheet", "2", "1", both]
+    assert main([*batch, *selected]) == 0
+    items = json.loads(capsys.readouterr().out)["matches"]
+    assert {(m["file_number"], m["sheet_number"]) for m in items} == {(1, 2), (2, 1)}
+    for invalid in (selected[:4], [*selected[:6], "2", both], selected[:4] * 2):
+        with pytest.raises(SystemExit):
+            main([*batch, *invalid])
+        assert not capsys.readouterr().out
+    extra.write_bytes(proposed + b"\n")
+    with pytest.raises(SystemExit):
+        main(batch)
+    assert "each distinct proposal once" in capsys.readouterr().err
+    for change in (proposed + b"\n", proposed_rerun()[3]):
+        paths[3].write_bytes(change)
+        with pytest.raises(SystemExit):
+            main([*loose, *chosen])
+        assert not capsys.readouterr().out
+    assert paths[0].read_bytes() == book

@@ -448,7 +448,7 @@ class WorksheetRerun(BaseModel, frozen=True, strict=True, extra="forbid"):
 
 def _proposed_manifest(
     sheets: Sequence[VerificationSheet], raw: bytes,
-) -> tuple[int, CIStatusManifest, str]:
+) -> tuple[list[int], CIStatusManifest, str]:
     # Match against every worksheet, even if some originals are missing. Supplying fewer
     # original files must never disambiguate two reviews of the same PR and build.
     identity = previous = None
@@ -469,17 +469,12 @@ def _proposed_manifest(
             and previous.sha256 == sheet.planned_ci[-1]
         ))
     ]
-    if len(matches) > 1:
-        raise ValueError(
-            "This report matches several worksheets. Choose a specific worksheet or "
-            "use a saved comparison starting from the assigned CI file."
-        )
     if not matches:
         raise ValueError(
             "Choose a manifest for this PR, commit and criteria or a saved comparison "
             "starting from the assigned CI file."
         )
-    return matches[0], manifest, sha256(raw).hexdigest()
+    return matches, manifest, sha256(raw).hexdigest()
 
 
 def compare_worksheet_rerun(
@@ -570,7 +565,74 @@ def _compare_proposal(
     )
 
 
+class RerunChoice(BaseModel, frozen=True, strict=True, extra="forbid", hide_input_in_errors=True):
+    file_number: _Number
+    sheet_number: _Number
+    preview_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class RerunChoicesRequired(ValueError):
+    """Local choices only. Keep names, private instructions and results out of the error."""
+
+    def __init__(
+        self, preview: str, candidates: dict[int, dict[int, str]], digests: dict[int, str],
+    ):
+        self.preview = preview
+        self.candidates = candidates
+        self.digests = digests
+        options = ". ".join(
+            f"File {n} matches several worksheets ({', '.join(map(str, rows))})"
+            for n, rows in candidates.items()
+        )
+        super().__init__(
+            f"{options}. Choose one worksheet per ambiguous file using preview {preview}. "
+            "Use --rerun-sheet FILE_NUMBER SHEET_NUMBER PREVIEW_SHA256 or a saved comparison."
+        )
+
+
+def _reviewer_choices(
+    book: WorksheetArchive, inputs: WorkbookInputs, updates: Sequence[bytes],
+    ambiguous: dict[int, list[int]], choices: Sequence[RerunChoice],
+) -> dict[int, int]:
+    if not ambiguous and not choices:
+        return {}
+    # Sheet order and instructions matter. Editing observations cannot redirect a proposal.
+    pin = sha256(b"worksheet-reruns-v1")
+    for sheet, files in zip(book.sheets, inputs.files, strict=True):
+        plan = sheet.model_dump_json(exclude={"checks": {"__all__": {"observation"}}})
+        pin.update(sha256(plan.encode()).digest())
+        pin.update(bytes([bool(files)]))
+    digests = {}
+    for n, raw in enumerate(updates, 1):
+        digest = sha256(raw)
+        pin.update(digest.digest())
+        digests[n] = digest.hexdigest()
+    preview = pin.hexdigest()
+    if not choices:
+        candidates = {}
+        for n, indexes in ambiguous.items():
+            labels = {}
+            for i in indexes:
+                ctx = book.sheets[i].context
+                label = (
+                    f"Worksheet {i + 1} · {ctx.review_id} · PR #{ctx.pr_number} · "
+                    f"{ctx.head_sha[:12]}"
+                )
+                labels[i + 1] = label + ("" if inputs.files[i] else " · Missing original CI")
+            candidates[n] = labels
+        raise RerunChoicesRequired(preview, candidates, digests)
+    selected = {c.file_number: c.sheet_number - 1 for c in choices}
+    if (
+        len(selected) != len(choices) or selected.keys() != ambiguous.keys()
+        or any(c.preview_sha256 != preview for c in choices)
+        or any(i not in ambiguous[n] for n, i in selected.items())
+    ):
+        raise ValueError("Reopen the rerun preview and choose each ambiguous file exactly once.")
+    return selected
+
+
 class RerunMatch(BaseModel, frozen=True, strict=True, extra="forbid"):
+    reviewer_selected: bool = Field(default=False, exclude_if=lambda value: not value)
     sheet_number: _Number
     file_number: _Number
     report: WorksheetRerun
@@ -591,18 +653,34 @@ class WorkbookReruns(BaseModel, frozen=True, strict=True, extra="forbid"):
 
 def compare_workbook_reruns(
     book: WorksheetArchive, inputs: WorkbookInputs, updates: Sequence[bytes], *,
-    archive: ReportArchive | None = None,
+    archive: ReportArchive | None = None, choices: Sequence[RerunChoice] = (),
 ) -> WorkbookReruns:
-    """Match a batch once, failing the entire preview for ambiguous or incompatible inputs."""
+    """Require a fresh reviewer selection for every ambiguous input before comparing any."""
     size = len(book.sheets)
     if not 1 <= len(updates) <= size or len(inputs.files) != size:
         raise ValueError("Choose up to one new report for each worksheet in the ZIP.")
     check_upload_sizes([len(raw) for raw in updates], size)
-    matches = {}
-    comparisons = {}
+    parsed = []
+    ambiguous = {}
     for number, raw in enumerate(updates, 1):
         try:
-            i, proposed, digest = _proposed_manifest(book.sheets, raw)
+            rows = _proposed_manifest(book.sheets, raw)
+        except ValueError as error:
+            raise ValueError(f"Proposed input {number} · {error}") from None
+        if len(rows[0]) > 1:
+            ambiguous[number] = rows[0]
+        parsed.append(rows)
+    if any(
+        parsed[n - 1][1] == row[1]
+        for n in ambiguous for m, row in enumerate(parsed, 1) if n != m
+    ):
+        raise ValueError("Choose each distinct proposal once. Check repeated reports separately.")
+    selected = _reviewer_choices(book, inputs, updates, ambiguous, choices)
+    matches = {}
+    comparisons = {}
+    for number, (indexes, proposed, digest) in enumerate(parsed, 1):
+        try:
+            i = selected.get(number, indexes[0])
             if i in matches:
                 raise ValueError("Choose only one new report per worksheet.")
             if not inputs.files[i]:
@@ -611,7 +689,7 @@ def compare_workbook_reruns(
             original = pinned_reports(sheet, inputs.files[i])
             comparisons[i] = original.for_comparison(sheet, i + 1, proposed)
             matches[i] = RerunMatch(
-                sheet_number=i + 1, file_number=number,
+                sheet_number=i + 1, file_number=number, reviewer_selected=number in selected,
                 report=_compare_proposal(sheet, original, proposed, digest, archive),
             )
         except ValueError as error:

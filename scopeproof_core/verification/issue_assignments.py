@@ -28,7 +28,11 @@ from scopeproof_core.verification.assignment_progress import (
 from scopeproof_core.verification.plan import verification_plans
 from scopeproof_core.verification.sheet_pack import SheetPlan, sheet_plan
 from scopeproof_core.verification.worksheet_archive import MAX_WORKBOOK_BYTES, WorksheetArchive
-from scopeproof_core.verification.worksheet_ci import compare_workbook_reruns, workbook_inputs
+from scopeproof_core.verification.worksheet_ci import (
+    RerunChoice,
+    compare_workbook_reruns,
+    workbook_inputs,
+)
 
 
 class _Row(BaseModel, strict=True, frozen=True, extra="forbid", hide_input_in_errors=True):
@@ -65,6 +69,7 @@ class IssueGroup(_Row):
 
 
 class IssueInputs(_Row):
+    reviewer_selected: bool = Field(default=False, exclude_if=lambda value: not value)
     zip_number: int = Field(ge=1, le=DISCOVERY_PAGE_SIZE)
     sheet_number: int = Field(ge=1, le=DISCOVERY_PAGE_SIZE)
     review_id: LocalReviewId
@@ -112,6 +117,7 @@ def compare_issued(
     sources: Mapping[str, ReviewState], reviewer: str, issued: bytes, files: Sequence[bytes],
     progress: AssignmentProgress, others: Sequence[bytes], *,
     manifests: Sequence[bytes] = (), reruns: Sequence[bytes] = (),
+    choices: Sequence[RerunChoice] = (),
 ) -> IssueAssignments:
     """Preserve the total blank worksheet budget. Match each return to each original separately."""
     if (
@@ -133,7 +139,7 @@ def compare_issued(
         if count > DISCOVERY_PAGE_SIZE:
             raise ValueError("Choose at most ten blank worksheets across all ZIPs.")
         summaries.append(extra)
-    if not manifests and not reruns:
+    if not manifests and not reruns and not choices:
         return issue_assignments(sources, *summaries)
     if not manifests or not reruns or progress.reruns:
         raise ValueError("Compare the original CI inputs and proposals together across all ZIPs.")
@@ -147,7 +153,9 @@ def compare_issued(
     if len({s.context.review_id for _, s in members}) != len(members):
         raise ValueError("Select one sheet per review for CI. Inspect overlapping ZIPs separately.")
     book = WorksheetArchive(sheets=tuple(s for _, s in members))
-    comparison = compare_workbook_reruns(book, workbook_inputs(book, manifests), reruns)
+    comparison = compare_workbook_reruns(
+        book, workbook_inputs(book, manifests), reruns, choices=choices,
+    )
     checks = [
         c for batch in summaries for c in batch.checks if c.current != "Outside assignment"
     ]
@@ -158,6 +166,7 @@ def compare_issued(
         planned_ci=sheet.planned_ci, missing_originals=i in comparison.missing_originals,
         file_number=matched[i].file_number if i in matched else None,
         proposed_sha256=matched[i].report.proposed_sha256 if i in matched else None,
+        reviewer_selected=i in matched and matched[i].reviewer_selected,
     ) for i, (n, sheet) in enumerate(members, 1))
     return issue_assignments(
         sources, *summaries, ci_inputs=inputs, shared_sources=comparison.shared_sources,

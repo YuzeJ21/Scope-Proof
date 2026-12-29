@@ -89,6 +89,7 @@ def _proposals(
         if (
             not row.rerun or row.rerun.sheet_number != n
             or row.rerun.file_number != (match.file_number if match else None)
+            or row.rerun.reviewer_selected != bool(match and match.reviewer_selected)
             or (match and not any(r.criterion_id == row.criterion_id for r in match.report.checks))
         ):
             raise ValueError
@@ -127,6 +128,8 @@ def _differences(
                 reasons.append("Proposed report changed")
             else:
                 reasons.append("Proposed report supplied" if after else "Proposed report missing")
+        if old.rerun.reviewer_selected != now.rerun.reviewer_selected:
+            reasons.append("Worksheet selection method changed")
         if old.rerun.signals != now.rerun.signals or old.rerun.action != now.rerun.action:
             reasons.append("CI follow-up changed")
     return tuple(reasons)

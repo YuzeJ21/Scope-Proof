@@ -12,7 +12,11 @@ from apps.web.issue_assignments import render_issue_assignments
 from apps.web.replan_wording import offer_wording_leads
 from apps.web.report_candidates import render_rule_reports, render_scan
 from apps.web.requirement_links import render_test_links
-from apps.web.session_capture import render_rerun_details, render_shared_ci_rows
+from apps.web.session_capture import (
+    choose_rerun_sheets,
+    render_rerun_details,
+    render_shared_ci_rows,
+)
 from apps.web.source_attachment import block_source_context, source_authority_guard
 from scopeproof_core.github.attempt_check import inspect_selected_attempts
 from scopeproof_core.github.client import GitHubIngestionError, PrivateOrInaccessibleRepository
@@ -3179,11 +3183,20 @@ def _track_assignments(
         raise ValueError("Choose a reassessment plan up to 1 MiB.")
     reports = [f.getvalue() for f in originals]
     updates = [f.getvalue() for f in proposals]
-    progress = assignment_progress(
-        sources, reviewer, issued, payloads,
-        manifests=() if others else reports, reruns=() if others else updates,
-        reassessment_plan=reference.getvalue() if reference is not None else None,
+    scope = sha256(repr(sorted(expected.items())).encode())
+    for data in (issued, *others, *payloads):
+        scope.update(sha256(data).digest())
+    progress = choose_rerun_sheets(
+        lambda routes: assignment_progress(
+            sources, reviewer, issued, payloads,
+            manifests=() if others else reports, reruns=() if others else updates,
+            reassessment_plan=reference.getvalue() if reference is not None else None,
+            choices=routes,
+        ),
+        scope.hexdigest(),
     )
+    if progress is None:
+        return None
     st.caption(progress.guidance)
     if request := _trace_decisions(progress):
         return request
@@ -3201,11 +3214,18 @@ def _track_assignments(
     ):
         st.warning("Check changed or disputed entries separately against the original records.")
     if across_issues:
-        comparison = compare_issued(
-            sources, reviewer, issued, payloads, progress, others,
-            manifests=reports if others else (), reruns=updates if others else (),
+        comparison = choose_rerun_sheets(
+            lambda routes: compare_issued(
+                sources, reviewer, issued, payloads, progress, others,
+                manifests=reports if others else (), reruns=updates if others else (),
+                choices=routes,
+            ),
+            scope.hexdigest(),
         )
+        if comparison is None:
+            return None
         selection = sha256(progress.model_dump_json().encode())
+        selection.update(comparison.model_dump_json().encode())
         for raw in (*payloads, *others, *reports, *updates):
             selection.update(sha256(raw).digest())
         token = selection.hexdigest()

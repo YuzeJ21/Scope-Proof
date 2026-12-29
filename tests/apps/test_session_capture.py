@@ -879,3 +879,46 @@ def test_received_pack_comparison_expires_and_never_fills_a_draft(monkeypatch, t
         read()
     assert _field(app, "What did you check?").value == "Keep this draft"
     assert not _field(app, "What did you observe?").value
+
+
+def test_explicit_rerun_choice_expires_when_the_report_changes_and_never_enters_a_return(
+    monkeypatch,
+):
+    from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+    from tests.verification.test_worksheet_ci import ambiguous_pack, offline_inputs
+
+    book, _, _, proposed = ambiguous_pack()
+    returns = _capture_downloads(monkeypatch, "Download return ZIP")
+    app = new_app()
+    _open(app, book)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    _field(app, "What did you check?").set_value("Keep this draft").run()
+
+    def upload(label, reports):
+        picker = next(u for u in app.file_uploader if u.label == label)
+        picker.set_value([("same.json", d, "application/json") for d in reports]).run()
+        assert not app.exception
+
+    upload("Original CI files for this ZIP", offline_inputs()[1])
+    label = "Compare new CI reports across worksheets"
+    upload(label, [proposed])
+
+    def picker():
+        return next(s for s in app.selectbox if s.label == "Worksheet for proposed file 1")
+
+    assert picker().value is None and len(picker().options) == 2
+    assert not any("Proposed file 1" in t.value for t in app.text)
+    picker().set_value(2).run()
+    assert any("Worksheet 2 · Proposed file 1" in t.value and "Reviewer selected" in t.value
+               for t in app.text)
+    _field(app, "What did you check?").set_value("Updated draft").run()
+    assert picker().value == 2
+    upload(label, [proposed + b"\n"])
+    assert picker().value is None
+    assert not any("Proposed file 1" in t.value for t in app.text)
+    _click(app, "Prepare return ZIP")
+    next(w for w in app.checkbox if w.label.startswith("Include all worksheets")).check().run()
+    result = WorksheetArchive.read(returns[-1](), returns_only=True)
+    assert result.sheets[0].checks[0].observation.scenario == "Updated draft"
+    assert result.sheets[1:] == WorksheetArchive.read(book).sheets[1:]

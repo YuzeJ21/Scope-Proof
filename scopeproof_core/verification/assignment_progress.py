@@ -25,6 +25,7 @@ from scopeproof_core.verification.session import (
 from scopeproof_core.verification.sheet_pack import SheetPlan, assignment_checks, sheet_plan
 from scopeproof_core.verification.worksheet_archive import WorksheetArchive
 from scopeproof_core.verification.worksheet_ci import (
+    RerunChoice,
     WorkbookReruns,
     compare_workbook_reruns,
     workbook_inputs,
@@ -58,6 +59,7 @@ class ObservationReview(_Row):
 
 
 class AssignmentRerun(_Row):
+    reviewer_selected: bool = Field(default=False, exclude_if=lambda value: not value)
     sheet_number: int = Field(ge=1, le=DISCOVERY_PAGE_SIZE)
     file_number: int | None = Field(ge=1, le=DISCOVERY_PAGE_SIZE)
     action: Literal[
@@ -67,7 +69,8 @@ class AssignmentRerun(_Row):
     signals: tuple[str, ...]
 
     def label(self) -> str:
-        return " · ".join((self.action, *self.signals))
+        selection = ("Reviewer selected",) if self.reviewer_selected else ()
+        return " · ".join((self.action, *selection, *self.signals))
 
 
 ResponseStatus = Literal[
@@ -272,6 +275,7 @@ def _track_reruns(
             link = AssignmentRerun(
                 sheet_number=n, file_number=match.file_number if match else None,
                 action=action, signals=tuple(signals),
+                reviewer_selected=bool(match and match.reviewer_selected),
             )
             tracked[key, cid] = row.model_copy(update={"rerun": link})
     return list(tracked.values())
@@ -280,11 +284,11 @@ def _track_reruns(
 def assignment_progress(
     sources: Mapping[str, ReviewState], reviewer: str, issued: bytes, files: Sequence[bytes],
     *, manifests: Sequence[bytes] = (), reruns: Sequence[bytes] = (),
-    reassessment_plan: bytes | None = None,
+    reassessment_plan: bytes | None = None, choices: Sequence[RerunChoice] = (),
 ) -> AssignmentProgress:
     if not 1 <= len(sources) <= DISCOVERY_PAGE_SIZE or len(files) > DISCOVERY_PAGE_SIZE:
         raise ValueError("Choose up to ten saved records and ten returns.")
-    if bool(manifests) != bool(reruns):
+    if bool(manifests) != bool(reruns) or (choices and not reruns):
         raise ValueError("Choose the original assignment CI files and proposed reruns together.")
     book = WorksheetArchive.read(issued, issued_only=True)
     originals = book.sheets
@@ -319,7 +323,9 @@ def assignment_progress(
         ))
     comparison = None
     if reruns:
-        comparison = compare_workbook_reruns(book, workbook_inputs(book, manifests), reruns)
+        comparison = compare_workbook_reruns(
+            book, workbook_inputs(book, manifests), reruns, choices=choices,
+        )
         checks = _track_reruns(book, sources, checks, comparison)
     return AssignmentProgress(
         reassessment=trace_reassessment(sources, reviewer, reassessment_plan, issued, book)

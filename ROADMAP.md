@@ -137,7 +137,9 @@ observations intact and flag any changed answer before download.
 Compare progress for the same issued ZIP across work sessions. Find
 changed decisions and omitted inputs even when the return order changes.
 Inspect proposed CI beside a returned observation without attaching the
-proposal. Rebuild the retest list from the proposed mapping, including
+proposal. Route ambiguous reports explicitly across matching worksheets
+and issued ZIPs. Keep saved comparisons pinned to their original reviews.
+Rebuild the retest list from the proposed mapping, including
 tests that passed in the assignment and now fail.
 Open the original assigned CI from a rerun comparison. Keep the proposal
 separate and retire the comparison if a related build changes.

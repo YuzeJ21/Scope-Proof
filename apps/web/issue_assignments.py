@@ -57,6 +57,8 @@ def render_issue_assignments(
         for source in report.ci_inputs:
             if source.file_number is not None:
                 status = f"Proposed file {source.file_number} · SHA-256 {source.proposed_sha256}"
+                if source.reviewer_selected:
+                    status += " · Reviewer selected"
             elif not source.planned_ci:
                 status = "No CI planned"
             elif source.missing_originals:

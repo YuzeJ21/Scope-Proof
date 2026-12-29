@@ -1104,9 +1104,18 @@ For a pack, use **Compare new CI reports across worksheets** or repeat
 or continued comparison per affected worksheet. Numbers identify uploads
 in the order supplied. **Jump to a worksheet check** flags conflicts,
 lost results and changed mappings. Missing inputs never narrow an ambiguous
-match. Clear the batch and choose a specific worksheet if several reviews
-share a build. A mismatched file prevents the entire rerun preview. The
-original evidence remains available.
+match. A mismatched file prevents the entire rerun preview. The original
+evidence remains available.
+
+If several worksheets match, inspect each proposed file fingerprint and
+choose its worksheet from the matching reviews. The CLI lists eligible sheet
+numbers and a preview digest. Repeat the command with
+`--rerun-sheet FILE_NO SHEET_NO PREVIEW_SHA256` for each ambiguous file.
+The same option works when tracking issued worksheets across ZIPs. Count
+worksheets in ZIP order. A choice applies only to this batch. Changing the
+proposals or restored worksheets requires a fresh preview. You cannot redirect
+a saved comparison. **Reviewer selected** records a routing choice only.
+Check the job, tested commit and mapping independently.
 
 When different builds cite the same Actions job or report link, compare
 the previous, current and proposed row numbers across worksheets. A rerun
