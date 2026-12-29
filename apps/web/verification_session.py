@@ -50,7 +50,7 @@ def retire_session_download() -> None:
     for name in (
         "verification_session_lease", "fresh_session_lease", "observation_download",
         "ci_recovery_lease", "unfinished_session_lease", "interaction_lease",
-        "question_sheet_lease",
+        "question_sheet_lease", "workbook_receipt_lease", "sheet_receipt_lease",
     ):
         lease = st.session_state.pop(name, None)
         if lease is not None:

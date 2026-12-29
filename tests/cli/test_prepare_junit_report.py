@@ -631,3 +631,64 @@ def test_pack_refuses_invalid_oversized_or_reordered_inputs_without_replacing_fi
     with pytest.raises(SystemExit):
         main([*args, "--output", str(output)])
     assert output.read_bytes() == before
+
+
+@pytest.mark.parametrize("opaque", [False, True])
+def test_restore_packed_reports_by_unchanged_originals_and_multiplicity(tmp_path, capsys, opaque):
+    first, other = tmp_path / "first.xml", tmp_path / "other.xml"
+    first.write_bytes(_RAW)
+    other.write_bytes(_RAW.replace(b"<failure>private</failure>", b""))
+    target = tmp_path / "original.zip"
+    source = ["pack-junit-reports", str(first), str(other), str(first)]
+    mode = ["--opaque-ids"] if opaque else []
+    assert main([*source, *mode, "--output", str(target)]) == 0
+    receipt = tmp_path / "receipt.json"
+    original = capsys.readouterr().out
+    receipt.write_text(original)
+    args = ["pack-junit-reports", str(other), str(first), *mode, "--receipt", str(receipt)]
+    with pytest.raises(SystemExit):
+        main([*args, "--check", str(target)])
+    assert "Missing member positions 3" in capsys.readouterr().err
+    args[1:3] = [str(first), str(first), str(other)]
+    assert main([*args, "--check", str(target)]) == 0
+    assert capsys.readouterr().out == original
+    rebuilt = tmp_path / "rebuilt.zip"
+    assert main([*args, "--output", str(rebuilt)]) == 0
+    assert capsys.readouterr().out == original and rebuilt.read_bytes() == target.read_bytes()
+    changed = _RAW.replace(b"<system-out>private", b"<system-out>Private edit")
+    assert changed != _RAW
+    first.write_bytes(changed)
+    assert main([*source, *mode, "--check", str(target)]) == 0
+    assert capsys.readouterr().out != original
+    with pytest.raises(SystemExit):
+        main([*args, "--check", str(target)])
+    err = capsys.readouterr().err
+    assert "Missing member positions 1, 3" in err and "Unexpected inputs 1, 2" in err
+    assert "prepared bytes only" in err and "Private edit" not in err
+
+
+def test_pack_receipt_rejects_changed_counts_and_wrong_modes_without_writing(tmp_path, capsys):
+    from scopeproof_core.verification.junit_pack import MAX_PACK_RECEIPT_BYTES
+
+    source = tmp_path / "original.xml"
+    source.write_bytes(_RAW)
+    receipt, dest = tmp_path / "input.json", tmp_path / "new.zip"
+    args = ["pack-junit-reports", str(source), "--output", str(tmp_path / "original.zip")]
+    assert main(args) == 0
+    original = capsys.readouterr().out
+    data = json.loads(original)
+    use = ["pack-junit-reports", str(source), "--receipt", str(receipt), "--output", str(dest)]
+    for raw in (
+        original.replace("{", '{"opaque_ids":false,', 1),
+        original.ljust(MAX_PACK_RECEIPT_BYTES + 1),
+        json.dumps(dict(data, guidance="Private edit")), json.dumps(dict(data, opaque_ids=True)),
+        json.dumps(dict(data, archive_sha256="a" * 64)),
+        json.dumps(dict(data, members=[dict(data["members"][0], passed=200)])),
+        json.dumps(dict(data, repeated_tests=123)), json.dumps(dict(data, extra="Private edit")),
+        json.dumps({k: v for k, v in data.items() if k != "format"}),
+    ):
+        receipt.write_text(raw)
+        with pytest.raises(SystemExit):
+            main(use)
+        output = capsys.readouterr()
+        assert not output.out and "Private edit" not in output.err and not dest.exists()

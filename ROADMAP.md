@@ -195,7 +195,9 @@ Surface lost reports, changed mappings and contradictions
 without changing the return. Match incoming reports across the pack
 and jump to the checks affected by conflicts or changed mappings.
 Search a report ZIP across worksheets once, flag shared test IDs
-and inspect each build separately. Jump to a matching check for a possible
+and inspect each build separately. Recover member order from a local
+receipt and verify every original XML digest, including duplicates and
+changes hidden by diagnostic removal. Jump to a matching check for a possible
 missing Actions attempt, later rerun or parallel job without switching drafts. Compare skips, missing positions and
 contradictions with the original mappings while keeping drafts intact.
 Copy a job link

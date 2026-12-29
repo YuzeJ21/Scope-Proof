@@ -216,7 +216,12 @@ from scopeproof_core.verification.interactions import (
     interaction_request,
 )
 from scopeproof_core.verification.issue_assignments import compare_issued, plan_unassigned
-from scopeproof_core.verification.junit_pack import check_report_count, pack_junit_reports
+from scopeproof_core.verification.junit_pack import (
+    MAX_PACK_RECEIPT_BYTES,
+    check_report_count,
+    pack_junit_reports,
+    restore_junit_pack,
+)
 from scopeproof_core.verification.plan import (
     VerificationPlan,
     boundary_choices,
@@ -2351,7 +2356,13 @@ def _pack_junit_reports(args: argparse.Namespace) -> int:
         )
         remaining -= len(raw)
         files.append(raw)
-    result = pack_junit_reports(files, opaque_ids=args.opaque_ids)
+    if args.receipt is not None:
+        receipt = _read_bounded_regular_file(
+            Path(args.receipt), max_bytes=MAX_PACK_RECEIPT_BYTES, label="JUnit pack receipt",
+        )
+        result, _ = restore_junit_pack(files, receipt, opaque_ids=args.opaque_ids)
+    else:
+        result = pack_junit_reports(files, opaque_ids=args.opaque_ids)
     if args.output is not None:
         atomic_create_bytes(destination, result.payload)
     else:
@@ -3524,6 +3535,10 @@ def _parser() -> argparse.ArgumentParser:
     pack.add_argument(
         "--opaque-ids", action="store_true",
         help="Pseudonymize all cases. Otherwise review names before sharing.",
+    )
+    pack.add_argument(
+        "--receipt", metavar="FILE",
+        help="Match all original XML hashes in any order and reproduce this exact pack receipt",
     )
     destination = pack.add_mutually_exclusive_group(required=True)
     destination.add_argument("--output", help="New report-only ZIP")

@@ -15,7 +15,12 @@ from scopeproof_core.reviews.ci_shared_sources import SharedCISource
 from scopeproof_core.schemas.models import ReviewBundle
 from scopeproof_core.verification.ci_files import check_upload_sizes
 from scopeproof_core.verification.handoff_returns import shared_references
-from scopeproof_core.verification.junit_pack import check_report_sizes, pack_junit_reports
+from scopeproof_core.verification.junit_pack import (
+    MAX_PACK_RECEIPT_BYTES,
+    check_report_sizes,
+    pack_junit_reports,
+    restore_junit_pack,
+)
 from scopeproof_core.verification.report_candidates import ReportArchive
 from scopeproof_core.verification.session import (
     CaseNote,
@@ -187,9 +192,26 @@ def _report_files(key: str, *, across: bool) -> ReportArchive | None:
         f"Prepare opaque test IDs {scope}", key=f"opaque_{key}",
         help="Use only when the mappings use the corresponding pseudonyms.",
     )
+    receipt = st.file_uploader(
+        "Original JUnit pack receipt", type=["json"], key=f"pack_receipt_{key}",
+        max_upload_size=1,
+        help="Optional. Restore member order by original XML fingerprints. Keep duplicate files.",
+    )
     try:
         check_report_sizes([u.size for u in uploads])
-        pack = pack_junit_reports((u.getvalue() for u in uploads), opaque_ids=opaque)
+        if receipt is None:
+            pack = pack_junit_reports((u.getvalue() for u in uploads), opaque_ids=opaque)
+            order = tuple(range(1, len(uploads) + 1))
+        else:
+            if receipt.size > MAX_PACK_RECEIPT_BYTES:
+                raise ValueError("Choose a JUnit pack receipt up to 32 KiB.")
+            pack, order = restore_junit_pack(
+                [u.getvalue() for u in uploads], receipt.getvalue(), opaque_ids=opaque,
+            )
+            st.caption(
+                "All original XML files match and the ZIP reproduces the supplied receipt. "
+                "Member numbers follow receipt order. Verify the source separately."
+            )
     except ValueError as error:
         st.warning(str(error))
         return None
@@ -199,12 +221,24 @@ def _report_files(key: str, *, across: bool) -> ReportArchive | None:
         noun = "test ID" if pack.conflicting_tests == 1 else "test IDs"
         st.warning(f"{pack.conflicting_tests} {noun} with opposing results. Inspect each job.")
     st.dataframe([{
-        "XML input": r.member, "Same prepared bytes as": str(r.same_bytes_as or ""),
+        "XML input": order[r.member - 1], "ZIP member": r.member,
+        "Same prepared bytes as": str(r.same_bytes_as or ""),
         "Passed": r.passed, "Failed or error": r.failed, "Skipped": r.skipped,
         "Passes with zero assertions": r.zero_assertion_passes,
         "Check warnings": r.warnings, "Original XML SHA-256": r.original_xml_sha256,
         "Prepared XML SHA-256": r.report_sha256,
     } for r in pack.members], hide_index=True)
+    # Retain only the validated, redacted receipt in the callback, never XML or ZIP data.
+    text = pack.model_dump_json(indent=2) + "\n"
+    lease = Event()
+    st.session_state["workbook_receipt_lease" if across else "sheet_receipt_lease"] = lease
+    st.download_button(
+        "Download JUnit pack receipt",
+        data=_leased_download(lambda: text, lease, "Inspect the original XML files again."),
+        key=f"receipt_{key}_{sha256(text.encode()).hexdigest()}", on_click="ignore",
+        file_name="scopeproof-junit-pack.json", mime="application/json",
+        help="Fingerprints, case counts and conflicts. No file names, test names or diagnostics.",
+    )
     return pack.archive
 
 

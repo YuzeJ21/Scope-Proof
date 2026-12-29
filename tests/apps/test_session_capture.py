@@ -778,6 +778,7 @@ def test_search_loose_reports_across_assignments_and_keep_conflicts_out_of_retur
 
     book, files, _ = mixed_workbook()
     downloads = _capture_downloads(monkeypatch, "Download return ZIP")
+    receipts = _capture_downloads(monkeypatch, "Download JUnit pack receipt")
     app = new_app()
     _open(app, book)
     _field(app, "Session reviewer").set_value("QA").run()
@@ -806,6 +807,24 @@ def test_search_loose_reports_across_assignments_and_keep_conflicts_out_of_retur
     table, = [d.value for d in app.dataframe if "ZIP report" in d.value]
     assert table["ZIP report"].tolist() == ["report-01.xml", "report-02.xml"]
     assert any("Candidate reports disagree" in w.value for w in app.warning)
+    read = receipts[-1]
+    receipt = read()
+    assert "private" not in receipt and "Private failure" not in receipt
+    selector = next(u for u in app.file_uploader if u.label == "Original JUnit pack receipt")
+    selector.set_value(("receipt.json", receipt.encode(), "application/json")).run()
+    upload([failed, xml])
+    with pytest.raises(DeferredExportUnavailable):
+        read()
+    match, = [d.value for d in app.dataframe if "Original XML SHA-256" in d.value]
+    assert match["XML input"].tolist() == [2, 1] and match["ZIP member"].tolist() == [1, 2]
+    assert receipts[-1]() == receipt
+    assert any("All original XML files match" in t.value for t in app.caption)
+    upload([failed.replace(b"Private failure", b"Edited details"), xml])
+    assert any("prepared bytes only" in w.value for w in app.warning)
+    assert not any("ZIP report" in d.value for d in app.dataframe)
+    assert not any("Original XML SHA-256" in d.value for d in app.dataframe)
+    selector = next(u for u in app.file_uploader if u.label == "Original JUnit pack receipt")
+    selector.set_value(None).run()
     upload([xml, b"<bad>"])
     assert any("Report 2" in w.value for w in app.warning)
     assert not any("ZIP report" in d.value for d in app.dataframe)

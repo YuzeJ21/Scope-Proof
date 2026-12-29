@@ -2520,16 +2520,25 @@ loose XML** while working on one worksheet or a pack to inspect them in
 memory. To make a separate report-only ZIP for offline use, run
 
 ```sh
-scopeproof pack-junit-reports unit.xml integration.xml --output reports.zip
-scopeproof pack-junit-reports unit.xml integration.xml --check reports.zip
+scopeproof pack-junit-reports unit.xml integration.xml --output reports.zip > receipt.json
+scopeproof pack-junit-reports integration.xml unit.xml --receipt receipt.json --check reports.zip
 ```
 
 The inputs become `report-01.xml`, `report-02.xml` and so on. Each command
 prints a receipt with the original and prepared fingerprints, duplicate
-members and counts of repeated or conflicting test IDs. The second command
-checks the prepared bytes. Compare the original XML hashes separately since
-diagnostics are removed. Use the same order and ID mode for both commands.
-Review retained names before sharing or add `--opaque-ids` to both.
+members and counts of repeated or conflicting test IDs. Keep the receipt
+with the original reports. **Download JUnit pack receipt** in the worksheet
+editor produces the same JSON. To restore the pack, supply **Original JUnit
+pack receipt** and select the XML files in any order, including all copies.
+The second command also checks the original XML hashes, restores order and
+recomputes the entire receipt. Use `--output rebuilt.zip` instead of
+`--check reports.zip` if the old ZIP is unavailable.
+
+Without a receipt, `--check` compares prepared bytes in input order.
+Changed diagnostics can produce identical prepared reports. Use the same
+ID mode when restoring. Review retained names before sharing or add
+`--opaque-ids` to both commands. A matching receipt cannot authenticate
+an upload or establish the tested commit.
 
 Keep each file within 1 MiB and the batch within 32 reports and 4 MiB,
 including the final ZIP overhead. One rejected input stops the whole batch.

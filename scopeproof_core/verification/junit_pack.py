@@ -1,6 +1,8 @@
 """Build a deterministic, report-only ZIP from individually bounded JUnit files."""
 
+from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
+from hashlib import sha256
 from io import BytesIO
 from typing import Annotated, Literal
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
@@ -13,7 +15,10 @@ from scopeproof_core.importers.ci_artifact import (
     prepare_junit_with_fingerprints,
 )
 from scopeproof_core.reviews.ci_status import MAX_CI_STATUS_BYTES
+from scopeproof_core.schemas.strict_json import require_unique_json_fields
 from scopeproof_core.verification.report_candidates import ReportArchive
+
+MAX_PACK_RECEIPT_BYTES = 32 * 1024
 
 _Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 _Count = Annotated[int, Field(ge=0, le=512)]
@@ -31,7 +36,7 @@ class PreparedMember(BaseModel, strict=True, frozen=True, extra="forbid"):
     warnings: bool
 
 
-class JUnitPack(BaseModel, strict=True, frozen=True, extra="forbid"):
+class JUnitPackReceipt(BaseModel, strict=True, frozen=True, extra="forbid"):
     format: Literal["scopeproof-junit-pack-v1"] = "scopeproof-junit-pack-v1"
     archive_sha256: _Digest
     opaque_ids: bool
@@ -44,6 +49,24 @@ class JUnitPack(BaseModel, strict=True, frozen=True, extra="forbid"):
         "original jobs, tested commits and mappings separately. This locally prepared archive "
         "cannot establish the origin of an Actions download or verify an execution."
     )
+
+    @classmethod
+    def read(cls, raw: bytes) -> "JUnitPackReceipt":
+        try:
+            if not 0 < len(raw) <= MAX_PACK_RECEIPT_BYTES:
+                raise ValueError
+            require_unique_json_fields(raw, artifact="JUnit pack receipt")
+            result = cls.model_validate_json(raw)
+            if result.model_fields_set != cls.model_fields.keys() or any(
+                m.member != i for i, m in enumerate(result.members, 1)
+            ):
+                raise ValueError
+            return result
+        except (ValueError, RecursionError):
+            raise ValueError("Use a complete JUnit pack receipt up to 32 KiB.") from None
+
+
+class JUnitPack(JUnitPackReceipt):
     payload: bytes = Field(exclude=True, repr=False, max_length=MAX_CI_ARTIFACT_BYTES)
     archive: ReportArchive = Field(exclude=True, repr=False)
 
@@ -113,3 +136,50 @@ def pack_junit_reports(files: Iterable[bytes], *, opaque_ids: bool = False) -> J
         repeated_tests=len(repeated), payload=payload, archive=archive,
         conflicting_tests=sum({"passed", "failed"} <= values for values in outcomes.values()),
     )
+
+
+def restore_junit_pack(
+    files: Sequence[bytes], receipt: bytes, *, opaque_ids: bool,
+) -> tuple[JUnitPack, tuple[int, ...]]:
+    """Match each original exactly once. The receipt cannot supply names, results or ID mode."""
+    check_report_sizes([len(raw) for raw in files])
+    saved = JUnitPackReceipt.read(receipt)
+    if saved.opaque_ids != opaque_ids:
+        raise ValueError("The selected ID mode differs from the receipt. Check the original mode.")
+    available = defaultdict(deque)
+    for i, raw in enumerate(files, 1):
+        available[sha256(raw).hexdigest()].append(i)
+    order = []
+    missing = []
+    for item in saved.members:
+        positions = available[item.original_xml_sha256]
+        if positions:
+            order.append(positions.popleft())
+        else:
+            missing.append(item)
+    unexpected = sorted(n for entries in available.values() for n in entries)
+    if missing or unexpected:
+        details = []
+        if missing:
+            details.append("Missing member positions " + ", ".join(str(m.member) for m in missing))
+        if unexpected:
+            details.append("Unexpected inputs " + ", ".join(map(str, unexpected)))
+        if missing and unexpected:
+            # Stripping diagnostics can produce identical reports from distinct originals.
+            # This extra comparison explains a mismatch and never repairs it.
+            unmatched = {m.report_sha256 for m in missing}
+            same = []
+            for i in unexpected:
+                try:
+                    _, pin = prepare_junit_with_fingerprints(files[i - 1], opaque_ids=opaque_ids)
+                except ValueError:
+                    continue
+                if pin.report_sha256 in unmatched:
+                    same.append(str(i))
+            if same:
+                details.append("Matching prepared bytes only at inputs " + ", ".join(same))
+        raise ValueError(". ".join(details) + ". Choose the exact original XML files.")
+    rebuilt = pack_junit_reports((files[n - 1] for n in order), opaque_ids=opaque_ids)
+    if rebuilt.model_dump() != saved.model_dump():
+        raise ValueError("The original XML matches but the rebuilt ZIP or receipt differs.")
+    return rebuilt, tuple(order)
