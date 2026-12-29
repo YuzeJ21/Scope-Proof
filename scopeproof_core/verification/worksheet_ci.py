@@ -7,29 +7,22 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, computed_field
 
-from scopeproof_core.reviews.ci_comparison import ConflictingObservation, report_conflicts
 from scopeproof_core.reviews.ci_continuation import parse_ci_continuation
 from scopeproof_core.reviews.ci_history import (
-    attempt_source_key,
     changed_job_sources,
     missing_actions_attempts,
     reused_sources_by_run_id,
     source_link_warning,
 )
-from scopeproof_core.reviews.ci_shared_sources import ReportSet, SharedCISource, shared_sources
+from scopeproof_core.reviews.ci_shared_sources import SharedCISource, shared_sources
 from scopeproof_core.reviews.ci_status import (
     MAX_CI_STATUS_BYTES,
     MAX_TESTS_PER_CRITERION,
     CIStatusManifest,
     load_ci_status_manifest,
-    project_ci_statuses,
 )
 from scopeproof_core.verification.ci_files import check_upload_sizes
-from scopeproof_core.verification.recovery import (
-    RecoveryChecklist,
-    RecoverySource,
-    recovery_checklist,
-)
+from scopeproof_core.verification.recovery import RecoveryChecklist
 from scopeproof_core.verification.report_candidates import (
     Positions,
     RecoveryLead,
@@ -43,6 +36,14 @@ from scopeproof_core.verification.report_candidates import (
 )
 from scopeproof_core.verification.session import MAX_CHECKS, VerificationSheet
 from scopeproof_core.verification.worksheet_archive import WorksheetArchive
+from scopeproof_core.verification.worksheet_reports import (
+    PinnedReports,
+    matches_sheet,
+    pinned_reports,
+    report_rows_for_test,
+    worksheet_citation,
+)
+from scopeproof_core.verification.worksheet_retests import RetestTrace, trace_retests
 
 _Row = Annotated[int, Field(ge=1, le=100)]
 
@@ -70,19 +71,6 @@ class WorksheetCI(BaseModel, frozen=True, strict=True, extra="forbid"):
     candidates: ReportCandidates | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
-def report_rows_for_test(
-    manifest: CIStatusManifest, test: str, head: str,
-) -> dict[str, tuple[int, ...]]:
-    reports: dict[str, list[int]] = {
-        "passed_rows": [], "failed_rows": [], "skipped_rows": [], "other_commit_rows": [],
-    }
-    for n, run in enumerate(manifest.runs, 1):
-        if test in run.outcomes:
-            outcome = run.outcomes[test] if run.head_sha == head else "other_commit"
-            reports[outcome + "_rows"].append(n)
-    return {key: tuple(numbers) for key, numbers in reports.items()}
-
-
 def _positions(
     manifest: CIStatusManifest, other: CIStatusManifest | None, cid: str, head: str,
 ) -> tuple[TestPosition, ...]:
@@ -96,64 +84,6 @@ def _positions(
             corresponding_position=indexes.get(test),
         ))
     return tuple(rows)
-
-
-@dataclass(frozen=True)
-class _Reports:
-    previous: CIStatusManifest | None
-    current: CIStatusManifest
-    sources: tuple[RecoverySource, ...]
-    conflicts: tuple[ConflictingObservation, ...]
-
-    def for_comparison(
-        self, sheet: VerificationSheet, number: int, proposed: CIStatusManifest | None = None,
-    ) -> ReportSet:
-        return ReportSet(
-            key=number, head=sheet.context.head_sha, previous=self.previous,
-            current=self.current, proposed=proposed,
-            selected=frozenset(c.criterion_id for c in sheet.checks),
-        )
-
-    def recovery(self, sheet: VerificationSheet, cid: str) -> RecoveryChecklist:
-        statuses = project_ci_statuses([cid], sheet.context.head_sha, self.current)
-        return recovery_checklist(sheet, self.sources, tuple(statuses), self.conflicts, only=cid)
-
-
-def _matches_sheet(sheet: VerificationSheet, manifest: CIStatusManifest) -> bool:
-    context = sheet.context
-    return (
-        manifest.repository.casefold() == context.repository.casefold()
-        and manifest.pr_number == context.pr_number
-        and manifest.criteria_sha256 == context.criteria_sha256
-        and any(run.head_sha == context.head_sha for run in manifest.runs)
-    )
-
-
-def pinned_reports(sheet: VerificationSheet, payloads: Sequence[bytes]) -> _Reports:
-    pins = sheet.planned_ci
-    if not 1 <= len(payloads) <= 2 or any(len(data) > MAX_CI_STATUS_BYTES for data in payloads):
-        raise ValueError("Select one or two original CI files up to 1 MiB each.")
-    raw = {sha256(data).hexdigest(): data for data in payloads}
-    if len(raw) != len(payloads) or raw.keys() != set(pins):
-        raise ValueError("Choose each original CI file exactly once. Check the fingerprints.")
-    head = sheet.context.head_sha
-    try:
-        manifests = [load_ci_status_manifest(raw[digest]) for digest in pins]
-        if any(not _matches_sheet(sheet, m) for m in manifests):
-            raise ValueError
-    except ValueError:
-        raise ValueError(
-            "Check the original manifest format, PR, requirements and commit against the worksheet."
-        ) from None
-    current = manifests[-1]
-    previous = manifests[0] if len(manifests) == 2 else None
-    if previous:
-        sources = RecoverySource.from_pair(previous, current, pins[0], pins[1], head)
-        conflicts = report_conflicts(previous, current, head)
-    else:
-        sources = (RecoverySource.capture(current, pins[0], head),)
-        conflicts = ()
-    return _Reports(previous, current, sources, conflicts)
 
 
 def inspect_worksheet_ci(
@@ -365,7 +295,7 @@ class WorkbookReportIndex(BaseModel, frozen=True, strict=True, extra="forbid"):
 class _SearchTarget:
     criteria: tuple[str, ...]
     head: str
-    reports: _Reports
+    reports: PinnedReports
 
 
 @dataclass(frozen=True, repr=False)
@@ -490,12 +420,16 @@ class WorksheetRerun(BaseModel, frozen=True, strict=True, extra="forbid"):
     planned_ci: tuple[_Digest, ...] = Field(min_length=1, max_length=2)
     plan_sha256: tuple[_Digest, ...] = Field(min_length=1, max_length=MAX_CHECKS)
     proposed_sha256: _Digest
+    retest_plan_sha256: _Digest | None = Field(default=None, exclude_if=lambda v: v is None)
+    retests: tuple[RetestTrace, ...] = Field(default=(), exclude_if=lambda v: not v)
     check_sources: tuple[_Row, ...]
     checks: tuple[RerunCheck, ...] = Field(min_length=1, max_length=MAX_CHECKS)
     guidance: str = (
         "Preview only. Assigned means the last original CI input. Proposed test numbers use the "
         "new mapping. Compare by corresponding positions. Conflicts include all original files. "
         "A missing original result means the same source no longer reports it here. "
+        "Retest rows follow the original worksheet list. Repeated and revised rows cite a "
+        "source seen in the original files. A different citation does not prove new execution. "
         "Check source, checkout and mappings separately. File order cannot establish chronology. "
         "No evidence, worksheet or decision was updated."
     )
@@ -518,7 +452,7 @@ def _proposed_manifest(
     except ValueError:
         raise ValueError("Choose a valid new manifest or continued CI comparison.") from None
     matches = [
-        i for i, sheet in enumerate(sheets) if _matches_sheet(sheet, manifest)
+        i for i, sheet in enumerate(sheets) if matches_sheet(sheet, manifest)
         and (identity is None or (
             _review_identity(sheet) == identity and sheet.planned_ci
             and previous.sha256 == sheet.planned_ci[-1]
@@ -547,7 +481,7 @@ def compare_worksheet_rerun(
 
 
 def _compare_proposal(
-    sheet: VerificationSheet, reports: _Reports, proposed: CIStatusManifest, digest: str,
+    sheet: VerificationSheet, reports: PinnedReports, proposed: CIStatusManifest, digest: str,
 ) -> WorksheetRerun:
     if proposed == reports.current or proposed == reports.previous:
         raise ValueError("Choose a different report from the original worksheet inputs.")
@@ -569,11 +503,11 @@ def _compare_proposal(
     rows = [(i, r) for i, r in enumerate(proposed.runs, 1) if r.head_sha == head]
     observed = {}
     for _, run in rows:
-        observed.setdefault(attempt_source_key(run), set()).update(run.outcomes.items())
+        observed.setdefault(worksheet_citation(run), set()).update(run.outcomes.items())
     changes = {}
     for i, run in enumerate(assigned.runs, 1):
         if run.head_sha == head:
-            prior = observed.get(attempt_source_key(run), set())
+            prior = observed.get(worksheet_citation(run), set())
             changes[i] = {test for test, _ in run.outcomes.items() - prior}
     gaps = missing_actions_attempts(proposed, head)
     checks = []
@@ -598,7 +532,9 @@ def _compare_proposal(
             proposed_rows=tuple(i for i, r in rows if not after.isdisjoint(r.outcomes)),
             attempt_gaps=sum(cid in g.reported_criteria for g in gaps),
         ))
+    pin, retests = trace_retests(sheet, reports, proposed, conflicts)
     return WorksheetRerun(
+        retest_plan_sha256=pin, retests=retests,
         planned_ci=sheet.planned_ci, plan_sha256=tuple(c.plan_sha256 for c in sheet.checks),
         proposed_sha256=digest, checks=tuple(checks),
         check_sources=tuple(

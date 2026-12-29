@@ -409,3 +409,77 @@ def test_plan_retests_for_one_sheet_from_a_saved_pair(tmp_path, capsys):
     assert main([*args, "--sheet-number", "1", *token]) == 0
     names = capsys.readouterr().out.splitlines()
     assert "category_filter" in names and "private_other_test" not in names
+
+
+def retest_follow_up():
+    sheet, files = retest_inputs()
+    data = json.loads(files[-1])
+    initial, later, stale = data["runs"]
+    # Reorder the mapping, remove one test, move a shared link and add a new citation.
+    data["expected_tests"] = {
+        "AC-01": ["skip_and_pass", "private_conflict"],
+        "AC-03": ["skipped_case", "stale_case", "shared_failure", "unselected_case"],
+    }
+    root = f"https://github.com/{data['repository']}/actions/runs/77/attempts/"
+    data["runs"] = [
+        dict(initial, run_id="repackaged", source_url=root + "1/job/14#step:7",
+             outcomes={"private_conflict": "passed", "shared_failure": "passed"}),
+        dict(later, run_id="replacement", source_url=root + "4/job/15",
+             outcomes={"skipped_case": "passed", "skip_and_pass": "passed"}),
+        dict(initial, run_id="extra", source_url=root + "5/job/81",
+             outcomes={"shared_failure": "failed", "skip_and_pass": "skipped"}),
+        dict(stale, outcomes={"stale_case": "passed"}),
+    ]
+    return sheet, files, json.dumps(data).encode()
+
+
+def test_compare_the_retest_list_with_repeated_changed_and_distinct_citations(tmp_path, capsys):
+    sheet, files, proposed = retest_follow_up()
+    path, rerun = tmp_path / "checks", tmp_path / "rerun"
+    path.write_bytes(sheet)
+    rerun.write_bytes(proposed)
+    args = ["worksheet-ci", str(path), "--reviewer", "QA"]
+    for i, data in enumerate(files):
+        f = tmp_path / str(i)
+        f.write_bytes(data)
+        args.extend(["--manifest", str(f)])
+    assert main([*args, "--plan-retests"]) == 0
+    planned = json.loads(capsys.readouterr().out)
+    assert main([*args, "--compare-rerun", str(rerun)]) == 0
+    raw = capsys.readouterr().out
+    assert not any(s in raw for s in ("shared_failure", "private", "https:", "repackaged", "QA"))
+    result = json.loads(raw)
+    assert result["retest_plan_sha256"] == planned["preview_sha256"]
+    rows = result["retests"]
+    assert [row["assigned_links"] for row in rows] == [t["links"] for t in planned["tests"]]
+    same, changed, skipped, removed, stale, revised = rows
+    assert same["repeated_rows"] == [1] and same["proposed_links"] == ["AC-01.2"]
+    assert same["conflicting"] and not same["different_source_rows"]
+    assert changed["assigned_links"] == ["AC-01.2", "AC-03.2"]
+    assert changed["proposed_links"] == ["AC-03.3"] and changed["conflicting"]
+    assert changed["revised_rows"] == [1] and changed["different_source_rows"] == [3]
+    assert changed["reported"]["failed_rows"] == [3]
+    assert skipped["repeated_rows"] == [2] and skipped["reported"]["skipped_rows"] == [3]
+    assert not removed["proposed_links"] and not removed["different_source_rows"]
+    assert stale["reported"]["other_commit_rows"] == [4] and not stale["repeated_rows"]
+    assert revised["revised_rows"] == [2] and not revised["different_source_rows"]
+    assert path.read_bytes() == sheet
+
+
+def test_whole_attempt_anchor_changes_cannot_make_a_different_execution():
+    from scopeproof_core.verification.session import read_sheet
+    from scopeproof_core.verification.worksheet_ci import compare_worksheet_rerun
+
+    state, _, current = gap_sources()
+    data = json.loads(current)
+    root = f"https://github.com/{data['repository']}/actions/runs/77/attempts/1"
+    data["runs"] = [dict(data["runs"][0], source_url=root + "#old")]
+    raw = json.dumps(data).encode()
+    sheet = read_sheet(export_session(
+        state.bundle, "QA", ["AC-01"], planned_ci=(sha256(raw).hexdigest(),),
+    ).encode())
+    data["runs"][0].update(source_url=root + "#later", run_id="new-label")
+    report = compare_worksheet_rerun(sheet, [raw], json.dumps(data).encode())
+    row = report.retests[0]
+    assert row.repeated_rows == (1,) and not row.different_source_rows
+    assert not report.checks[0].lost_rows

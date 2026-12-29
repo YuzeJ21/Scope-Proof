@@ -170,7 +170,10 @@ reports from the same ZIP without uploading it again.
 During offline verification, plan retests from one worksheet's original
 reports. Group shared test positions, inspect skips alongside passes and
 check lost executions separately. Reveal exact IDs for local lookup only
-on request. Compare a proposed rerun with the original assignment. Surface lost reports, changed mappings and contradictions
+on request. Compare a proposed rerun with the original assignment. Follow
+the retest list across changed mappings and distinguish repeated results
+from changed claims on an existing source or a different citation.
+Surface lost reports, changed mappings and contradictions
 without changing the return. Match incoming reports across the pack
 and jump to the checks affected by conflicts or changed mappings.
 Search a report ZIP across worksheets once, flag shared test IDs

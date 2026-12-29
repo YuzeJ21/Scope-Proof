@@ -290,6 +290,23 @@ def _rerun_details(report: WorksheetRerun, index: int) -> None:
         )
     for check in report.checks:
         st.text(check.summary())
+    if report.retests:
+        st.markdown("**Follow the original retest list**")
+        st.caption(
+            "Numbers in the source columns refer to proposed report rows on this commit. "
+            "A revised claim includes a test newly listed on an existing source. "
+            "Check missing links and conflicting outcomes even if the new report shows a pass."
+        )
+        st.dataframe([{
+            "Assigned retest": ", ".join(row.assigned_links),
+            "Original reason": " · ".join(row.reasons),
+            "Proposed positions": ", ".join(row.proposed_links) or "No selected link",
+            "Reported rows": row.reported.label(),
+            "Conflicting outcomes": "Inspect" if row.conflicting else "",
+            "Repeated source and result": ", ".join(map(str, row.repeated_rows)),
+            "Changed claim on existing source": ", ".join(map(str, row.revised_rows)),
+            "Different source": ", ".join(map(str, row.different_source_rows)),
+        } for row in report.retests], hide_index=True)
     focus = report.checks[index]
     if focus.proposed_to_assigned:
         st.text(

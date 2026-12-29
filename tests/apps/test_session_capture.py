@@ -649,3 +649,32 @@ def test_inspect_retest_ids_locally_and_leave_the_return_untouched(monkeypatch):
     result = downloads[-1]()
     assert "shared_failure" not in str(result) and "private_conflict" not in str(result)
     assert json.loads(result)["checks"][0]["observation"]["scenario"] == "Keep my draft"
+
+
+def test_inspect_retest_sources_without_changing_the_active_draft():
+    from tests.verification.test_worksheet_ci import retest_follow_up
+
+    worksheet, files, proposed = retest_follow_up()
+    app = new_app()
+    _open(app, worksheet)
+    _field(app, "Session reviewer").set_value("QA").run()
+    _click(app, "Open checks")
+    _field(app, "What did you check?").set_value("Keep this draft").run()
+    label = "Original CI files for this worksheet"
+    original = next(u for u in app.file_uploader if u.label == label)
+    original.set_value([
+        (str(i) + ".json", b, "application/json") for i, b in enumerate(files)
+    ]).run()
+    field = next(u for u in app.file_uploader if u.label == "Compare a new CI report")
+    field.set_value(("rerun.json", proposed, "application/json")).run()
+    assert not app.exception
+    table, = [d.value for d in app.dataframe if "Assigned retest" in d.value]
+    assert len(table) == 6
+    assert table["Repeated source and result"].iloc[0] == "1"
+    assert table["Changed claim on existing source"].iloc[1] == "1"
+    assert table["Different source"].iloc[1] == "3"
+    assert "AC-03.3" in table["Proposed positions"].iloc[1]
+    assert "Other commit" in table["Reported rows"].iloc[4]
+    assert "shared_failure" not in str(table)
+    assert _field(app, "What did you check?").value == "Keep this draft"
+    assert not _field(app, "What did you observe?").value

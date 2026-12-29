@@ -15,7 +15,12 @@ from scopeproof_core.reviews.ci_status import (
 )
 from scopeproof_core.verification.recovery import RecoveryChecklist, recovery_checklist
 from scopeproof_core.verification.session import VerificationSheet
-from scopeproof_core.verification.worksheet_ci import pinned_reports, report_rows_for_test
+from scopeproof_core.verification.worksheet_reports import (
+    PinnedReports,
+    pinned_reports,
+    report_rows_for_test,
+    worksheet_citation,
+)
 
 _Position = Annotated[str, Field(pattern=r"^AC-[0-9]{2,}\.[1-9][0-9]*$")]
 _Row = Annotated[int, Field(ge=1, le=100)]
@@ -93,7 +98,12 @@ def _links(manifest: CIStatusManifest, ids: tuple[str, ...]) -> dict[str, list[s
 def plan_retests(
     sheet: VerificationSheet, files: Sequence[bytes], *, only: str | None = None,
 ) -> RetestSelection:
-    reports = pinned_reports(sheet, files)
+    return _selection(sheet, pinned_reports(sheet, files), only=only)
+
+
+def _selection(
+    sheet: VerificationSheet, reports: PinnedReports, *, only: str | None = None,
+) -> RetestSelection:
     current, previous = reports.current, reports.previous
     head = sheet.context.head_sha
     selected = tuple(c.criterion_id for c in sheet.checks)
@@ -140,3 +150,61 @@ def plan_retests(
     return RetestSelection(
         RetestPlan(tests=tuple(items), removed_links=removed, recovery=recovery), tuple(names),
     )
+
+
+class RetestTrace(_Entry):
+    """Compare one exact test ID with its earlier citations without releasing the ID."""
+
+    assigned_links: tuple[_Position, ...] = Field(min_length=1)
+    proposed_links: tuple[_Position, ...]
+    reasons: tuple[_Reason, ...] = Field(min_length=1)
+    reported: RetestRows
+    conflicting: bool
+    repeated_rows: tuple[_Row, ...]
+    revised_rows: tuple[_Row, ...]
+    different_source_rows: tuple[_Row, ...]
+
+
+def trace_retests(
+    sheet: VerificationSheet, reports: PinnedReports, proposed: CIStatusManifest,
+    conflicts: set[str],
+) -> tuple[str, tuple[RetestTrace, ...]]:
+    """Follow the assigned list even if a proposal moves, skips or removes its tests."""
+    selection = _selection(sheet, reports)
+    plan = selection.preview
+    if not plan.tests:
+        return plan.preview_sha256, ()
+    head = sheet.context.head_sha
+    links = _links(proposed, plan.recovery.selected)
+    # A renamed run or a new GitHub step anchor cannot establish an independent source.
+    prior = {}
+    for source in (reports.previous, reports.current):
+        if source:
+            for run in source.runs:
+                claims = prior.setdefault(worksheet_citation(run), {})
+                for name, result in run.outcomes.items():
+                    claims.setdefault(name, set()).add((run.head_sha, result))
+    rows = [
+        (i, run, worksheet_citation(run)) for i, run in enumerate(proposed.runs, 1)
+        if run.head_sha == head
+    ]
+    traces = []
+    for item, name in zip(plan.tests, selection._ids, strict=True):
+        repeated, revised, different = [], [], []
+        for i, run, key in rows:
+            if name not in run.outcomes:
+                continue
+            if key not in prior:
+                different.append(i)
+            elif prior[key].get(name) == {(head, run.outcomes[name])}:
+                repeated.append(i)
+            else:
+                revised.append(i)
+        traces.append(RetestTrace(
+            assigned_links=item.links, proposed_links=tuple(links.get(name, ())),
+            reasons=item.reasons, conflicting=name in conflicts,
+            reported=RetestRows(**report_rows_for_test(proposed, name, head)),
+            repeated_rows=tuple(repeated), revised_rows=tuple(revised),
+            different_source_rows=tuple(different),
+        ))
+    return plan.preview_sha256, tuple(traces)

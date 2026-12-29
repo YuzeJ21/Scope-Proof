@@ -893,10 +893,18 @@ Open **Check for CI changes since assignment**. Supply a new manifest
 for the same PR, criteria and commit or a comparison starting from the
 exact last assigned file. Inspect conflicting results across all inputs,
 dropped rows, mapping changes, skips and attempt gaps for each check.
+Use **Follow the original retest list** to find each assigned test in the
+proposed mappings. Check repeated results, changed claims on an existing
+source and rows citing a different source separately. Changing a job label
+or a step anchor cannot establish a new execution. A different source can
+still report a skip or duplicate an earlier result. Check the actual job.
+
 The proposed report stays separate from the assignment and return. In
 the command above, replace `--criterion AC-01` with
 `--compare-rerun updated.json`. To target one worksheet in a ZIP, also
-specify `--sheet-number`.
+specify `--sheet-number`. In the comparison, `retests` follows the original
+worksheet-wide plan order. Match `retest_plan_sha256` to the preview of
+`--plan-retests` without a criterion filter.
 
 For a pack, use **Compare new CI reports across worksheets** or repeat
 `--compare-rerun FILE` without a sheet number. Choose one proposed manifest
